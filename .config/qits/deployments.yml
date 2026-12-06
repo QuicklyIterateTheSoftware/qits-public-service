@@ -13,7 +13,7 @@ host: public
 public_name: true
 
 # A host needs a route. /public is this service's plain listener (:8080) on the private edge:
-# health and the OpenAPI document under /public/q. The public traffic does not come this way.
+# health under /public/q. The public traffic does not come this way.
 routes: /public
 health_path: /q/health/ready
 

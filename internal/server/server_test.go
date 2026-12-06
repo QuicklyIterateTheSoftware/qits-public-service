@@ -79,7 +79,7 @@ func TestThePlainListenerAnswersHealth(t *testing.T) {
 		t.Fatalf("ready without a certificate: %d", got)
 	}
 	ready.Store(true)
-	for _, path := range []string{"/q/health/ready", "/public/q/health/ready", "/q/health/live", "/q/openapi", "/public/q/openapi"} {
+	for _, path := range []string{"/q/health/ready", "/public/q/health/ready", "/q/health/live", "/public/q/health"} {
 		if got := get(path); got != http.StatusOK {
 			t.Errorf("%s answered %d", path, got)
 		}

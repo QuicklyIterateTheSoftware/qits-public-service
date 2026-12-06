@@ -1,7 +1,8 @@
 // Package contracts_test holds this service's contracts to the platform's
-// contract tooling (qits-integrations-golib contracts): the OpenAPI document,
-// this service's own consumer pacts and the call guard. This service
-// declares; the library does the work.
+// contract tooling (qits-integrations-golib contracts): this service's own
+// consumer pacts and the call guard. It has no API of its own, so no OpenAPI
+// document and no golden masters. This service declares; the library does the
+// work.
 package contracts_test
 
 import (
@@ -16,17 +17,8 @@ import (
 	idpgoldenmasters "qits.wohlben.eu/qits-idp-golden-masters"
 	"qits.wohlben.eu/qits-integrations-golib/auth"
 	"qits.wohlben.eu/qits-integrations-golib/contracts"
-	"qits.wohlben.eu/qits-integrations-golib/health"
 	"qits.wohlben.eu/qits-public-service/internal/claims"
-	"qits.wohlben.eu/qits-public-service/internal/server"
 )
-
-// TestOpenAPI keeps docs/openapi.yml in step with the plain listener's routes.
-func TestOpenAPI(t *testing.T) {
-	contracts.CheckOpenAPI(t, contracts.OpenAPIOptions{Register: func(m contracts.Mux) {
-		server.RegisterPlain(m, &health.Registry{})
-	}})
-}
 
 // ownPacts are this service's calls to other services.
 func ownPacts(t *testing.T) []contracts.ConsumerPact {

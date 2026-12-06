@@ -5,8 +5,11 @@ archetype: go-service
 
 artifacts:
   - { type: docker, name: qits/qits-public, sbom: .sbom/sbom.json }
-  - { type: docs, name: "@apidocs/qits-public", path: docs/openapi.yml }
 
+# No docs artifact and no docs/openapi.yml: the service has no API of its own, and health probes
+# stay out of an OpenAPI document (as in qits-githost-goservice). Without the document the QA
+# golden-master coverage check reports not applicable.
+#
 # THE CONTRACTS. This service provides no REST API another service calls, so it has no provider
 # and no golden masters. Its own calls are pacts, packed as
 # eu.wohlben.qits:qits-public-service-pacts-<provider>: TestOwnPacts and the call guard

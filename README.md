@@ -11,7 +11,7 @@ It deploys as the application `qits-public` (image `qits/qits-public`).
 |---|---|---|
 | 8443 | Public TLS, HTTP/2 and HTTP/1.1. Forwards claimed paths; every other path answers 404. | The internet, through swarm's routing mesh on the published port (`9444` until the cutover, qits-3262 T9, then `443`). |
 | 9443 | Registration: TLS 1.3 with mTLS, ALPN `qits-public/1`, then yamux. | qits-private only (not published). It also closes every connection whose local address is outside `QITS_PUBLIC_REGISTER_NETWORKS`. |
-| 8080 | Plain HTTP: `/q/health`, `/q/health/live`, `/q/health/ready`, `/q/openapi`, and the same under `/public/q`. | qits-private only (not published). |
+| 8080 | Plain HTTP: `/q/health`, `/q/health/live`, `/q/health/ready`, and the same under `/public/q`. | qits-private only (not published). |
 
 Readiness is UP when the public certificate, qits-public's own workload certificate, the trust
 anchors and the claim table are all held.
@@ -136,7 +136,9 @@ The idp client (`QITS_RESOURCE_IDP_*`), telemetry, the workload certificate
 Declared in `.config/qits/release.yml`, checked by qits-integrations-golib `contracts`
 (`internal/contracts`):
 
-- **OpenAPI.** `docs/openapi.yml` documents the plain listener's routes (`TestOpenAPI`).
+- **No OpenAPI document, no golden masters.** The service has no API of its own; health probes stay
+  out of an OpenAPI document, as in qits-githost-goservice. Without `docs/openapi.yml` the CI
+  golden-master coverage check reports not applicable.
 - **Its own calls** (`TestOwnPacts`): the idp token (`auth`, the library's kit) and the claim table
   (`pacts/qits-public-service_qits-deployments-service.json`, state "a public claim table with one
   claim", operation `getPublicClaims`; written by hand until qits-deployments records a golden

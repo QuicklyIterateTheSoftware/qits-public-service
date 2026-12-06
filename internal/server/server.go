@@ -1,6 +1,6 @@
 // Package server builds the service's two HTTP listeners: the public TLS
 // listener (:8443, the only published port) and the plain listener (:8080)
-// for health and the OpenAPI document.
+// for health.
 package server
 
 import (
@@ -8,34 +8,20 @@ import (
 	"net/http"
 	"time"
 
-	"qits.wohlben.eu/qits-integrations-golib/apidocs"
 	"qits.wohlben.eu/qits-integrations-golib/health"
-	"qits.wohlben.eu/qits-public-service/docs"
 	"qits.wohlben.eu/qits-public-service/internal/certsource"
 )
 
-// Mux is what the plain routes are registered on. *http.ServeMux is one, and
-// so is the recorder of the OpenAPI check.
-type Mux interface {
-	Handle(pattern string, handler http.Handler)
-	HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request))
-}
-
-// RegisterPlain registers the plain listener's routes: health and the OpenAPI
-// document under /q, and the same under /public/q, the service's route on the
-// private edge.
-func RegisterPlain(mux Mux, probes *health.Registry) {
+// Plain is the plain listener's handler: health under /q, and the same under
+// /public/q, the service's route on the private edge. The service has no API
+// of its own, so it has no OpenAPI document; health probes stay out of one,
+// as in qits-githost-goservice.
+func Plain(probes *health.Registry) http.Handler {
 	q := http.NewServeMux()
 	probes.Register(q)
-	q.Handle("GET /q/openapi", apidocs.Handler(docs.OpenAPI))
+	mux := http.NewServeMux()
 	mux.Handle("/q/", q)
 	mux.Handle("/public/q/", http.StripPrefix("/public", q))
-}
-
-// Plain is the plain listener's handler.
-func Plain(probes *health.Registry) http.Handler {
-	mux := http.NewServeMux()
-	RegisterPlain(mux, probes)
 	return mux
 }
 

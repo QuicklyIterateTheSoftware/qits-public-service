@@ -16,7 +16,8 @@ No test skips: a test runs or fails.
 - **Only the public listener is published.** Never publish 8080 or 9443.
 - **Contracts are the library's.** Declare them in `.config/qits/release.yml` and call
   qits-integrations-golib `contracts` from `internal/contracts`. A new outbound call needs a pact row
-  (`TestEveryCallHasAPact`); a new plain route needs its operation in `docs/openapi.yml`.
+  (`TestEveryCallHasAPact`). Health probes stay out of any OpenAPI document. An API of its own would
+  need `docs/openapi.yml` (`contracts.CheckOpenAPI`) and a golden master for every operation.
 - **No auth bypass**, not even in tests: tests use a test CA and real certificates.
 - The module path is `qits.<QITS_DOMAIN>/qits-public-service`; the domain is never built into
   addresses, which come from the environment.
