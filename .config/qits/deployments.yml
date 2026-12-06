@@ -1,0 +1,45 @@
+# How qits-deployments deploys this repository. It reads this file from the git host at the built
+# sha, so the answer travels with the commit.
+#
+# THE APPLICATION is qits-public (image qits/qits-public, idp client <env>-qits-public, wire alias
+# <env>-qits-public): the claiming services dial tasks.<env>-qits-public:9443, and the workload
+# certificate this service presents there carries the DNS name <env>-qits-public.
+application: qits-public
+
+# THE PUBLIC NAME (qits-3262, reconcile of 2026-12-06): public.qits.<domain>. `public_name: true`
+# tells qits-dns to write this one host as a public CNAME to node.<domain>. It needs the
+# qits-deployments release that knows the key: an older deployer refuses the file.
+host: public
+public_name: true
+
+# A host needs a route. /public is this service's plain listener (:8080) on the private edge:
+# health and the OpenAPI document under /public/q. The public traffic does not come this way.
+routes: /public
+health_path: /q/health/ready
+
+# PRIVATE: on qits-private only. The public traffic comes through swarm's routing mesh on the
+# published port, which joins no second overlay. :9443 (registration) and :8080 are not
+# published, so only qits-private reaches them.
+exposure: private
+
+# THE PUBLIC PORT. 9444 is temporary, while qits-edge still holds 443 (qits-3262 T1). The cutover
+# (qits-3262 T9) makes this 443:8443.
+publishes: 9444:8443
+publish_mode: ingress
+
+# START-FIRST: the claiming services hold a session to every qits-public task, so the new task
+# serves within about 2 s of appearing in tasks.<env>-qits-public. On SIGTERM the old task stops
+# taking requests and lets the running ones finish for up to 110 s, inside the grace period.
+update_order: start-first
+stop_grace_period: 2m
+
+memory: 128m
+
+# Its own idp service client: the bearer for the claim table (qits-deployments) and for the
+# workload certificate and the trust anchors (qits-certificates).
+resources: idp:client
+
+# THE PUBLIC CERTIFICATE, until qits-3262 T10 takes it from qits-certificates: the edge's
+# Let's Encrypt store, read-only. The service reads current/lets-encrypt.{crt,key} and reloads
+# when the files change, checked every minute.
+volumes: shared:qits-edge-letsencrypt:/run/qits/tls:ro

@@ -1,0 +1,38 @@
+# qits-public's own routes, on its plain listener (:8080, not published). The same routes answer
+# under /public/q, the service's route on the private edge.
+#
+# The public listener (:8443) has no API of its own: it forwards each request whose path lies
+# under a claimed prefix to the service that claimed it, and answers 404 for every other path.
+# The registration listener (:9443, mTLS, yamux) is described in README.md.
+openapi: 3.1.0
+info:
+  title: qits-public API
+  version: "1"
+paths:
+  /q/health:
+    get:
+      operationId: getHealth
+      summary: Liveness and readiness checks together
+      responses:
+        "200": { description: Every check is UP }
+        "503": { description: A check is DOWN }
+  /q/health/live:
+    get:
+      operationId: getLiveness
+      summary: The liveness checks
+      responses:
+        "200": { description: Every check is UP }
+        "503": { description: A check is DOWN }
+  /q/health/ready:
+    get:
+      operationId: getReadiness
+      summary: "The readiness checks: the public certificate, the workload certificate, the claim table"
+      responses:
+        "200": { description: Every check is UP }
+        "503": { description: A check is DOWN }
+  /q/openapi:
+    get:
+      operationId: getOpenApi
+      summary: This document, as YAML, or as JSON for ?format=json
+      responses:
+        "200": { description: The document }

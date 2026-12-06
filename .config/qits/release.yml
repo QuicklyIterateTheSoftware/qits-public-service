@@ -1,0 +1,17 @@
+# How this repository releases: the packaged go-service recipe (qits-ci-service
+# ci/src/main/resources/release-archetypes/go-service.yml). QA vets and tests every module and
+# builds the image; a release pushes the image with its SBOM.
+archetype: go-service
+
+artifacts:
+  - { type: docker, name: qits/qits-public, sbom: .sbom/sbom.json }
+  - { type: docs, name: "@apidocs/qits-public", path: docs/openapi.yml }
+
+# THE CONTRACTS. This service provides no REST API another service calls, so it has no provider
+# and no golden masters. Its own calls are pacts, packed as
+# eu.wohlben.qits:qits-public-service-pacts-<provider>: TestOwnPacts and the call guard
+# TestEveryCallHasAPact (internal/contracts).
+contracts:
+  application: qits-public
+  pacts:
+    qits-idp-service: { packages: [maven] }
