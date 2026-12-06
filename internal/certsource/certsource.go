@@ -13,7 +13,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -100,16 +102,26 @@ func (s *FileSource) Load() (bool, error) {
 	return true, nil
 }
 
-// stampNow names the files' current state: size and modification time of
-// each, through any symlink (the certificate store swaps a `current` link).
+// stampNow names the files' current state: for each, the path it resolves
+// to through any symlink (the certificate store swaps a `current` link to a
+// new version directory), its inode, size and modification time. Size and
+// time alone can match for two files written in the same instant.
 func (s *FileSource) stampNow() (string, error) {
 	var stamp string
 	for _, f := range []string{s.CertFile, s.KeyFile} {
-		info, err := os.Stat(f)
+		real, err := filepath.EvalSymlinks(f)
 		if err != nil {
 			return "", fmt.Errorf("certsource: %w", err)
 		}
-		stamp += fmt.Sprintf("%d/%d;", info.Size(), info.ModTime().UnixNano())
+		info, err := os.Stat(real)
+		if err != nil {
+			return "", fmt.Errorf("certsource: %w", err)
+		}
+		var inode uint64
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			inode = st.Ino
+		}
+		stamp += fmt.Sprintf("%s/%d/%d/%d;", real, inode, info.Size(), info.ModTime().UnixNano())
 	}
 	return stamp, nil
 }
