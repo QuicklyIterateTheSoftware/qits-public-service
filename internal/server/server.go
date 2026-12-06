@@ -48,12 +48,17 @@ func NotFound() http.Handler {
 	})
 }
 
+// HSTS is the Strict-Transport-Security of the public host, set here alone:
+// a claiming service's own HSTS would act on every claimant's paths.
+const HSTS = "max-age=31536000"
+
 // SecurityHeaders sets what every public answer carries: no page of the
-// public host may be framed. It adds a policy of its own beside any the
-// service sent; a browser enforces every policy, so the service cannot loosen
-// it.
+// public host may be framed, and HSTS. The frame policy is added beside any
+// policy the service sent; a browser enforces every policy, so the service
+// cannot loosen it.
 func SecurityHeaders(h http.Header) {
 	h.Add("Content-Security-Policy", "frame-ancestors 'none'")
+	h.Set("Strict-Transport-Security", HSTS)
 }
 
 // PublicTLS is the public listener's TLS configuration: the certificate from

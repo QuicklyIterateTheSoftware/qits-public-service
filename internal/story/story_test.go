@@ -677,3 +677,49 @@ func TestServerSentEventsArriveAsTheyAreSent(t *testing.T) {
 	}
 	close(finish)
 }
+
+// Headers that act on the whole origin are dropped: one claimant may not
+// clear the others' storage, set the origin's HSTS, widen a service worker
+// beyond its prefix, or allow every origin with credentials.
+func TestHeadersThatActOnTheWholeOriginAreDropped(t *testing.T) {
+	e := start(t, options{})
+	c := e.dial(t, "qits-onboarding-service")
+	c.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Clear-Site-Data", `"*"`)
+		h.Set("Strict-Transport-Security", "max-age=0")
+		h.Set("Access-Control-Allow-Origin", "*")
+		h.Set("Access-Control-Allow-Credentials", "true")
+		switch r.URL.Path {
+		case "/onboarding/api/redeem/sw-wide":
+			h.Set("Service-Worker-Allowed", "/")
+		case "/onboarding/api/redeem/sw-inside":
+			h.Set("Service-Worker-Allowed", "/onboarding/api/redeem/")
+		case "/onboarding/api/redeem/cors-plain":
+			h.Del("Access-Control-Allow-Credentials")
+		}
+	}))
+	mustClaim(t, c, "/onboarding/api/redeem")
+
+	res, _ := e.get(t, "/onboarding/api/redeem/sw-wide", nil)
+	for _, name := range []string{"Clear-Site-Data", "Service-Worker-Allowed", "Access-Control-Allow-Origin", "Access-Control-Allow-Credentials"} {
+		if v := res.Header.Values(name); len(v) != 0 {
+			t.Errorf("%s passed: %q", name, v)
+		}
+	}
+	if v := res.Header.Values("Strict-Transport-Security"); len(v) != 1 || v[0] != server.HSTS {
+		t.Errorf("Strict-Transport-Security %q, want qits-public's alone", v)
+	}
+	res, _ = e.get(t, "/onboarding/api/redeem/sw-inside", nil)
+	if v := res.Header.Get("Service-Worker-Allowed"); v != "/onboarding/api/redeem/" {
+		t.Errorf("a scope inside the prefix was dropped: %q", v)
+	}
+	res, _ = e.get(t, "/onboarding/api/redeem/cors-plain", nil)
+	if v := res.Header.Get("Access-Control-Allow-Origin"); v != "*" {
+		t.Errorf("a wildcard origin without credentials was dropped: %q", v)
+	}
+	res, _ = e.get(t, "/nobody", nil)
+	if v := res.Header.Get("Strict-Transport-Security"); v != server.HSTS {
+		t.Errorf("a 404 carries Strict-Transport-Security %q", v)
+	}
+}

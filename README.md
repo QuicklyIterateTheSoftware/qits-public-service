@@ -61,7 +61,11 @@ A claiming service dials `tasks.<env>-qits-public:9443` and keeps one session pe
 - `Set-Cookie` passes only with a `Path` inside the prefix and no `Domain`; others are dropped with a
   WARN.
 - Every public answer carries `Content-Security-Policy: frame-ancestors 'none'`, beside any policy
-  the service sends.
+  the service sends, and qits-public's own `Strict-Transport-Security: max-age=31536000`.
+- Response headers that act on the whole origin are dropped, because every claimant shares it:
+  `Clear-Site-Data`, the service's `Strict-Transport-Security`, `Service-Worker-Allowed` unless its
+  scope is inside the claimed prefix, and `Access-Control-Allow-Origin: *` together with
+  `Access-Control-Allow-Credentials: true` (both dropped).
 - WebSocket upgrades and server-sent events pass (`httputil.ReverseProxy`).
 - A path under a granted prefix with no session answers 503 with `Retry-After`. For its first 30 s
   a new task holds such a request for up to 10 s first, so a qits-public redeploy loses nothing
@@ -79,6 +83,14 @@ read keeps the pair it holds. Readiness is DOWN until a pair is loaded.
 The reader is behind the interface `certsource.CertSource` (`GetCertificate(*tls.ClientHelloInfo)`),
 the shape of qits-integrations-golib `tlsserve.CertSource`. The qits-3258 package `tlscert` replaces
 `FileSource` there; `certsource` moves to the library when `tlsserve` exists.
+
+## Known limit: one origin
+
+Every claimant is served from the one origin `public.qits.<domain>`. The browser's same-origin
+policy does not separate paths: a script on a page of one claimant can read another claimant's
+responses, and their cookies and storage, in the browser. The header and cookie rules above narrow
+this but cannot close it. So public paths must serve APIs that take bearers, not pages with
+scripts. A claimant that needs pages needs its own origin, which this design does not give.
 
 ## Settings
 

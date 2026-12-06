@@ -177,6 +177,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 		Transport:     transport,
 		FlushInterval: -1,
 		ModifyResponse: func(res *http.Response) error {
+			h.originHeaders(res.Header, prefix, sess)
 			h.cookies(res.Header, prefix, sess)
 			return nil
 		},
@@ -197,6 +198,35 @@ func strip(h http.Header) {
 		if lower == "forwarded" || strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-qits-") {
 			delete(h, name)
 		}
+	}
+}
+
+// originHeaders drops the response headers that act on the whole origin.
+// Every claimant shares the one origin public.qits.<domain>, so no claimant
+// may clear another's storage, set the origin's HSTS (qits-public sets it),
+// widen a service worker's scope beyond its prefix, or allow every origin
+// with credentials.
+func (h *Handler) originHeaders(header http.Header, prefix string, sess *routing.Session) {
+	drop := func(name, why string) {
+		if header.Get(name) == "" {
+			return
+		}
+		header.Del(name)
+		if _, seen := h.warned.LoadOrStore(sess.ID+"\x00header\x00"+name, true); !seen {
+			h.log().Warn("dropped a response header that acts on the whole origin",
+				"session", sess.ID, "prefix", prefix, "header", name, "why", why)
+		}
+	}
+	drop("Clear-Site-Data", "it would clear every claimant's storage")
+	// No warning: qits-public sets its own HSTS on every answer.
+	header.Del("Strict-Transport-Security")
+	if v := header.Get("Service-Worker-Allowed"); v != "" && !routing.Covers(prefix, strings.TrimSuffix(strings.TrimSpace(v), "/")) {
+		drop("Service-Worker-Allowed", "its scope reaches outside the claimed prefix")
+	}
+	if strings.TrimSpace(header.Get("Access-Control-Allow-Origin")) == "*" &&
+		strings.EqualFold(strings.TrimSpace(header.Get("Access-Control-Allow-Credentials")), "true") {
+		drop("Access-Control-Allow-Origin", "a wildcard origin with credentials")
+		header.Del("Access-Control-Allow-Credentials")
 	}
 }
 
