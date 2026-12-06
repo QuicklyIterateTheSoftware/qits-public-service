@@ -53,6 +53,14 @@ func (d *deployments) set(claimsList ...claims.Claim) {
 	d.table = claims.Table{Version: d.table.Version + 1, Claims: claimsList}
 }
 
+// restore serves a table with a LOWER version, as a deployer restored from a
+// backup would.
+func (d *deployments) restore(version int64, claimsList ...claims.Claim) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.table = claims.Table{Version: version, Claims: claimsList}
+}
+
 func (d *deployments) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	d.gets.Add(1)
 	d.mu.Lock()
@@ -120,7 +128,7 @@ func start(t *testing.T, o options) *env {
 		Client:   &claims.Client{URL: fake.URL + "/deployments/api/public-claims"},
 		Interval: time.Hour,
 		MinGap:   10 * time.Millisecond,
-		OnChange: func(_, t *claims.Table) { reg.Revoke(t) },
+		OnChange: func(seq uint64, _, t *claims.Table) { reg.Apply(seq, t) },
 	}
 	reg.Claims = keeper
 	if err := keeper.Refresh(t.Context()); err != nil {
@@ -721,5 +729,26 @@ func TestHeadersThatActOnTheWholeOriginAreDropped(t *testing.T) {
 	res, _ = e.get(t, "/nobody", nil)
 	if v := res.Header.Get("Strict-Transport-Security"); v != server.HSTS {
 		t.Errorf("a 404 carries Strict-Transport-Security %q", v)
+	}
+}
+
+// A restored deployer serves a lower version that no longer grants a prefix:
+// qits-public applies it anyway, revokes the prefix and refuses a new claim.
+func TestARestoredDeployerWithALowerVersionRevokes(t *testing.T) {
+	e := start(t, options{})
+	c := e.dial(t, "qits-githost-goservice")
+	c.Serve(echo("githost"))
+	mustClaim(t, c, "/githost/public")
+	e.deployments.restore(0, claims.Claim{Principal: onboarding, Prefix: "/onboarding/api/redeem"})
+	time.Sleep(20 * time.Millisecond)
+	if err := e.keeper.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := e.registry.Pick("/githost/public/ping"); ok {
+		t.Fatal("a grant the restored table withdrew is still in force")
+	}
+	time.Sleep(20 * time.Millisecond)
+	if m, _ := c.Claim("/githost/public"); m.Op != "refused" || m.Reason != routing.NotDeclared {
+		t.Fatalf("a claim against the restored table: %+v", m)
 	}
 }

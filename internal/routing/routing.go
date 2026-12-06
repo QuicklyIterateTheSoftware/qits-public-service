@@ -99,7 +99,7 @@ type Registry struct {
 	routes   map[string][]*Session
 	next     map[string]int
 	changed  chan struct{}
-	version  int64
+	seq      uint64
 	grants   Grants
 }
 
@@ -164,23 +164,26 @@ func (r *Registry) Claim(s *Session, prefixes []string) (refused, reason string,
 	return "", "", true
 }
 
-// Version is the version of the claim table in force; 0 before the first.
-func (r *Registry) Version() int64 {
+// Seq is the fetch sequence of the claim table in force; 0 before the first.
+func (r *Registry) Seq() uint64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.version
+	return r.seq
 }
 
-// SetTable puts a claim table in force and, under the same lock, drops every
-// installed route it does not grant. A table older than the one in force is
-// ignored (applied reports false). It returns what each session lost.
-func (r *Registry) SetTable(version int64, grants Grants) (lost map[*Session][]string, applied bool) {
+// SetTable puts the claim table of fetch sequence seq in force and, under the
+// same lock, drops every installed route it does not grant. Tables are
+// ordered by the order they were fetched (claims.Keeper's seq), never by the
+// table's own version, which may go down. A call with a seq not above the one
+// in force is a stale delivery and is ignored (applied reports false). It
+// returns what each session lost.
+func (r *Registry) SetTable(seq uint64, grants Grants) (lost map[*Session][]string, applied bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.grants != nil && version < r.version {
+	if r.grants != nil && seq <= r.seq {
 		return nil, false
 	}
-	r.version, r.grants = version, grants
+	r.seq, r.grants = seq, grants
 	return r.revoke(grants), true
 }
 

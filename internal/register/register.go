@@ -357,16 +357,14 @@ func (s *Server) claim(c *conn, m Message) bool {
 	return c.send(Message{Op: "claimed", Prefixes: prefixes, Task: s.TaskID}) == nil
 }
 
-// refresh fetches the claim table again (at most once per second) and puts it
-// in force before it returns.
+// refresh fetches the claim table again (at most once per second). A changed
+// table is in force in the registry before it returns: the Keeper hands it
+// over through OnChange under its fetch lock.
 func (s *Server) refresh() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := s.Claims.Refresh(ctx); err != nil {
 		s.log().Warn("the claim table could not be fetched again before a refusal", "error", err)
-	}
-	if t := s.Claims.Table(); t != nil {
-		s.Revoke(t)
 	}
 }
 
@@ -393,11 +391,12 @@ func (s *Server) check(principal string, prefixes []string, t *claims.Table) (re
 	return "", ""
 }
 
-// Revoke puts a table in force in the registry: every installed route the
-// table does not give to its principal is dropped, and the session is told.
-// Running requests finish. A table older than the one in force is ignored.
-func (s *Server) Revoke(t *claims.Table) {
-	lost, _ := s.Registry.SetTable(t.Version, t.Granted)
+// Apply puts the table of fetch sequence seq in force in the registry: every
+// installed route the table does not give to its principal is dropped, and
+// the session is told. Running requests finish. Wire it as the Keeper's
+// OnChange, the only source of tables.
+func (s *Server) Apply(seq uint64, t *claims.Table) {
+	lost, _ := s.Registry.SetTable(seq, t.Granted)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for sess, prefixes := range lost {

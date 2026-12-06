@@ -2,8 +2,10 @@ package claims
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,7 +24,7 @@ func TestFetchUsesTheETag(t *testing.T) {
 	}))
 	defer srv.Close()
 	var changes atomic.Int64
-	k := &Keeper{Client: &Client{URL: srv.URL}, MinGap: time.Hour, OnChange: func(_, _ *Table) { changes.Add(1) }}
+	k := &Keeper{Client: &Client{URL: srv.URL}, MinGap: time.Hour, OnChange: func(uint64, *Table, *Table) { changes.Add(1) }}
 	if err := k.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -66,5 +68,60 @@ func TestAFailedFetchKeepsTheTable(t *testing.T) {
 	}
 	if k.Ready() != nil || k.Table().Version != 1 {
 		t.Fatal("the table was lost")
+	}
+}
+
+// The newest fetch wins whatever version it carries: a version that goes down
+// (a restored deployer) and claims that change under an equal version are
+// both handed over, in fetch order.
+func TestTheNewestFetchWinsWhateverItsVersion(t *testing.T) {
+	var body atomic.Value
+	body.Store(`{"version":5,"claims":[{"principal":"application:a","prefix":"/a"}]}`)
+	var version atomic.Int64
+	version.Store(5)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		etag := `"` + strconv.FormatInt(version.Load(), 10) + `"`
+		if r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", etag)
+		_, _ = w.Write([]byte(body.Load().(string)))
+	}))
+	defer srv.Close()
+	type delivery struct {
+		seq     uint64
+		version int64
+		granted bool
+	}
+	var got []delivery
+	k := &Keeper{Client: &Client{URL: srv.URL}, MinGap: time.Nanosecond, FullEvery: time.Hour,
+		OnChange: func(seq uint64, _, t *Table) {
+			got = append(got, delivery{seq, t.Version, t.Granted("application:a", "/a")})
+		}}
+	refresh := func() {
+		t.Helper()
+		if err := k.Refresh(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refresh()
+	body.Store(`{"version":2,"claims":[]}`)
+	version.Store(2)
+	refresh()
+	// Same version, other claims: the ETag hides it until a full fetch.
+	body.Store(`{"version":2,"claims":[{"principal":"application:a","prefix":"/a"}]}`)
+	refresh()
+	if len(got) != 2 {
+		t.Fatalf("an If-None-Match fetch saw the equal-version change: %+v", got)
+	}
+	k.FullEvery = time.Nanosecond
+	refresh()
+	want := []delivery{{1, 5, true}, {2, 2, false}, {3, 2, true}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("deliveries %+v, want %+v", got, want)
+	}
+	if k.Table().Version != 2 || !k.Table().Granted("application:a", "/a") {
+		t.Fatalf("held %+v", k.Table())
 	}
 }

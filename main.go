@@ -89,7 +89,7 @@ func run() error {
 		Client:   &claims.Client{URL: cfg.ClaimsURL, HTTP: httpx.NewClient(tokens)},
 		Interval: cfg.ClaimsInterval,
 		Log:      log,
-		OnChange: func(_, t *claims.Table) { reg.Revoke(t) },
+		OnChange: func(seq uint64, _, t *claims.Table) { reg.Apply(seq, t) },
 	}
 	reg.Claims = keeper
 	go keeper.Run(ctx)

@@ -103,22 +103,34 @@ func (c *Client) Fetch(ctx context.Context, etag string) (*Table, string, error)
 	return &t, res.Header.Get("ETag"), nil
 }
 
-// Keeper holds the newest table: fetched at boot, every Interval with its
-// ETag, and on demand at most once per MinGap.
+// Keeper holds the table last fetched: at boot, every Interval with its
+// ETag, and on demand at most once per MinGap. It is the one source of the
+// table: fetches run one at a time, and the newest fetch wins whatever
+// version it carries (the deployer may serve a lower version after a
+// restore).
 type Keeper struct {
 	Client   *Client
 	Interval time.Duration
 	MinGap   time.Duration
-	Log      *slog.Logger
-	// OnChange is called after a new table replaces the old one.
-	OnChange func(old, new *Table)
+	// FullEvery is how often a fetch goes without If-None-Match (default
+	// 5 min): the ETag is the version, so a table whose claims changed under
+	// an equal version would otherwise never be fetched again.
+	FullEvery time.Duration
+	Log       *slog.Logger
+	// OnChange receives each table that differs from the one before, in
+	// fetch order: seq grows by one per table delivered. It is called under
+	// the fetch lock, so calls never overlap or reorder; it must not call
+	// Refresh.
+	OnChange func(seq uint64, old, new *Table)
 
-	mu      sync.Mutex
-	table   *Table
-	etag    string
-	last    time.Time
-	failing bool
-	fetch   sync.Mutex
+	mu       sync.Mutex
+	table    *Table
+	etag     string
+	last     time.Time
+	lastFull time.Time
+	seq      uint64
+	failing  bool
+	fetch    sync.Mutex
 }
 
 // Table is the table held, or nil before the first good fetch.
@@ -154,10 +166,21 @@ func (k *Keeper) Refresh(ctx context.Context) error {
 	return k.poll(ctx, etag)
 }
 
+// poll fetches once. The caller holds k.fetch.
 func (k *Keeper) poll(ctx context.Context, etag string) error {
+	full := k.FullEvery
+	if full <= 0 {
+		full = 5 * time.Minute
+	}
+	if time.Since(k.lastFull) >= full {
+		etag = ""
+	}
 	t, tag, err := k.Client.Fetch(ctx, etag)
 	k.mu.Lock()
 	k.last = time.Now()
+	if etag == "" && err == nil {
+		k.lastFull = k.last
+	}
 	if errors.Is(err, ErrNotModified) {
 		k.mu.Unlock()
 		return nil
@@ -167,12 +190,38 @@ func (k *Keeper) poll(ctx context.Context, etag string) error {
 		return err
 	}
 	old := k.table
+	changed := old == nil || old.Version != t.Version || !sameClaims(old, t)
 	k.table, k.etag = t, tag
+	if changed {
+		k.seq++
+	}
+	seq := k.seq
 	k.mu.Unlock()
-	if k.OnChange != nil && (old == nil || old.Version != t.Version || !sameClaims(old, t)) {
-		k.OnChange(old, t)
+	if !changed {
+		return nil
+	}
+	if old != nil {
+		log := k.log()
+		switch {
+		case t.Version < old.Version:
+			log.Warn("the public claim table's version went down; applying it anyway (the deployer may have been restored)",
+				"from", old.Version, "to", t.Version)
+		case t.Version == old.Version:
+			log.Warn("the public claim table changed its claims under an equal version; applying it anyway",
+				"version", t.Version)
+		}
+	}
+	if k.OnChange != nil {
+		k.OnChange(seq, old, t)
 	}
 	return nil
+}
+
+func (k *Keeper) log() *slog.Logger {
+	if k.Log != nil {
+		return k.Log
+	}
+	return slog.Default()
 }
 
 func sameClaims(a, b *Table) bool {
@@ -215,10 +264,7 @@ func (k *Keeper) Run(ctx context.Context) {
 }
 
 func (k *Keeper) report(err error) {
-	log := k.Log
-	if log == nil {
-		log = slog.Default()
-	}
+	log := k.log()
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	switch {

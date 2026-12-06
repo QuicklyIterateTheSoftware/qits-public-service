@@ -23,6 +23,12 @@ at `GET /deployments/api/public-claims` (contract C2). qits-public reads it with
 bearer at boot, every 15 s with `If-None-Match`, and again before it refuses a claim (at most once
 per second), so a start-first task may claim a prefix its own deploy just declared.
 
+The newest fetch is the table in force, whatever version it carries: fetches run one at a time and
+each changed table goes to the route registry in fetch order. A version that goes down (a restored
+deployer) or claims that change under an equal version are applied, with a WARN. The ETag is the
+version, so at least every 5 minutes a fetch goes without `If-None-Match`. A claim is checked and
+installed in one step against the table in force.
+
 When a new table moves a prefix away from a principal, qits-public drops that principal's routes on
 the prefix and sends `revoked`. Requests already running finish.
 

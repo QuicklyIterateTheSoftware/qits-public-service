@@ -81,8 +81,8 @@ func TestClaimReleaseRevoke(t *testing.T) {
 	if _, _, ok := r.Pick("/a"); ok {
 		t.Fatal("a revoked prefix routes")
 	}
-	if _, applied := r.SetTable(1, all); applied || r.Version() != 2 {
-		t.Fatal("an older table replaced a newer one")
+	if _, applied := r.SetTable(1, all); applied || r.Seq() != 2 {
+		t.Fatal("a stale delivery replaced a newer fetch")
 	}
 	if _, _, ok := r.Claim(b, []string{"/a"}); ok {
 		t.Fatal("a claim against an older table was installed")
