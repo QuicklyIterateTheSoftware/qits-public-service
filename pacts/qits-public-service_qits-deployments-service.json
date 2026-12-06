@@ -1,0 +1,122 @@
+{
+  "consumer": {
+    "name": "qits-public-service"
+  },
+  "interactions": [
+    {
+      "comments": {
+        "references": {
+          "qits-call": {
+            "app": "qits-deployments-service",
+            "operationId": "getPublicClaims"
+          },
+          "qits-trigger": {
+            "app": "qits-public-service",
+            "kind": "schedule",
+            "schedule": "public claim table poll"
+          }
+        }
+      },
+      "description": "public claim table poll: getPublicClaims",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "a public claim table with one claim"
+        }
+      ],
+      "request": {
+        "headers": {
+          "Accept": [
+            "application/json"
+          ]
+        },
+        "method": "GET",
+        "path": "/deployments/api/public-claims"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "claims": [
+              {
+                "prefix": "/onboarding/api/redeem",
+                "principal": "application:qits-onboarding-service"
+              }
+            ],
+            "version": 12
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ],
+          "ETag": [
+            "\"12\""
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.claims": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type",
+                  "min": 1
+                }
+              ]
+            },
+            "$.claims[*].prefix": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^(/[a-z0-9][a-z0-9._-]*)+$"
+                }
+              ]
+            },
+            "$.claims[*].principal": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^application:[a-z0-9][a-z0-9-]*$"
+                }
+              ]
+            },
+            "$.version": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "integer"
+                }
+              ]
+            }
+          },
+          "header": {
+            "ETag": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^(W/)?\"?[0-9]+\"?$"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "transport": "http",
+      "type": "Synchronous/HTTP"
+    }
+  ],
+  "metadata": {
+    "pactSpecification": {
+      "version": "4.0"
+    }
+  },
+  "provider": {
+    "name": "qits-deployments-service"
+  }
+}

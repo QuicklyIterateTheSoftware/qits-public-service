@@ -9,10 +9,65 @@ It deploys as the application `qits-public` (image `qits/qits-public`).
 
 | Port | What | Reachable from |
 |---|---|---|
-| 8443 | Public TLS, HTTP/2 and HTTP/1.1. Every path answers 404 for now. | The internet, through swarm's routing mesh on the published port (`9444` until the cutover, qits-3262 T9, then `443`). |
+| 8443 | Public TLS, HTTP/2 and HTTP/1.1. Forwards claimed paths; every other path answers 404. | The internet, through swarm's routing mesh on the published port (`9444` until the cutover, qits-3262 T9, then `443`). |
+| 9443 | Registration: TLS 1.3 with mTLS, ALPN `qits-public/1`, then yamux. | qits-private only (not published). It also closes every connection whose local address is outside `QITS_PUBLIC_REGISTER_NETWORKS`. |
 | 8080 | Plain HTTP: `/q/health`, `/q/health/live`, `/q/health/ready`, `/q/openapi`, and the same under `/public/q`. | qits-private only (not published). |
 
-Every public answer carries `Content-Security-Policy: frame-ancestors 'none'`.
+Readiness is UP when the public certificate, qits-public's own workload certificate, the trust
+anchors and the claim table are all held.
+
+## Who may claim what
+
+qits-deployments builds the claim table from each service's `.config/qits/public.yml` and answers it
+at `GET /deployments/api/public-claims` (contract C2). qits-public reads it with its `qits:system`
+bearer at boot, every 15 s with `If-None-Match`, and again before it refuses a claim (at most once
+per second), so a start-first task may claim a prefix its own deploy just declared.
+
+When a new table moves a prefix away from a principal, qits-public drops that principal's routes on
+the prefix and sends `revoked`. Requests already running finish.
+
+## Registration (contract C3)
+
+A claiming service dials `tasks.<env>-qits-public:9443` and keeps one session per task.
+
+- TLS: the client checks the server certificate (qits-public's workload certificate, DNS name
+  `<env>-qits-public`) against the anchors. qits-public requires a client certificate issued by the
+  platform's anchors (never the system roots), with clientAuth and exactly one principal URI SAN
+  `urn:qits:principal:application:<name>`.
+- yamux: the service is the yamux client. The first stream it opens is the control stream, JSON
+  lines. Any later stream it opens is closed. Every stream qits-public opens is one HTTP/1.1
+  request.
+- Control stream, service to qits-public: `{"op":"claim","prefixes":["/a"],"service":"<app>","version":"<calver>"}`,
+  `{"op":"release"}`.
+- qits-public to service: `{"op":"claimed","prefixes":[...],"task":"<task id>"}`,
+  `{"op":"refused","reason":"not-declared|held-by-other|bad-identity|reserved","prefix":"/a"}`,
+  `{"op":"revoked","prefixes":[...]}`.
+- A claim is all or nothing. It names only prefixes the table grants to the principal. `/`, `/q`,
+  `/.well-known` and anything under the last two are reserved. A principal that is no application
+  gets `bad-identity` and the session ends.
+- `release`: qits-public sends no new request to the session; running ones finish. The service then
+  drains and closes the session. Note: closing a yamux session resets its streams, so a service
+  must not let `http.Server.Shutdown` close the session before the drain.
+
+## Forwarding (contract C4)
+
+- The longest claimed prefix on a segment boundary wins. The path goes on unchanged. A path with dot
+  or empty segments answers 400.
+- Sessions of one principal on one prefix take turns.
+- Removed from the public request: `Forwarded`, every `X-Forwarded-*` and every `X-Qits-*` header.
+  Added: `X-Forwarded-Proto: https`, `X-Forwarded-Host: <QITS_PUBLIC_HOST>`,
+  `X-Qits-Public-Prefix: <prefix>`, `Forwarded: for="_swarm-ingress";proto=https`. The client
+  address is swarm's ingress address (qits-2797).
+- `Set-Cookie` passes only with a `Path` inside the prefix and no `Domain`; others are dropped with a
+  WARN.
+- Every public answer carries `Content-Security-Policy: frame-ancestors 'none'`, beside any policy
+  the service sends.
+- WebSocket upgrades and server-sent events pass (`httputil.ReverseProxy`).
+- A path under a granted prefix with no session answers 503 with `Retry-After`. For its first 30 s
+  a new task holds such a request for up to 10 s first, so a qits-public redeploy loses nothing
+  while the services connect to the new task.
+- On SIGTERM qits-public stops taking public requests and lets the running ones finish for up to
+  110 s, then ends the sessions.
 
 ## The public certificate
 
@@ -34,15 +89,27 @@ the shape of qits-integrations-golib `tlsserve.CertSource`. The qits-3258 packag
 | `QITS_TLS_CERT_FILE`, `QITS_TLS_KEY_FILE` | `/run/qits/tls/current/lets-encrypt.crt`, `.key` | The public certificate chain and key, PEM. |
 | `QITS_TLS_RELOAD_INTERVAL` | `1m` | How often the certificate files are checked. |
 | `QITS_PUBLIC_DRAIN_TIMEOUT` | `110s` | How long SIGTERM lets running public requests finish (inside the 2 m `stop_grace_period`). |
+| `QITS_PUBLIC_REGISTER_ADDR` | `:9443` | The registration listener. |
+| `QITS_PUBLIC_REGISTER_NETWORKS` | `10.231.0.0/20` | Local addresses a registration connection may arrive on (qits-private's subnet), comma-separated CIDRs. |
+| `QITS_PUBLIC_HOST` | `public.qits.<QITS_DOMAIN>` | Sent as `X-Forwarded-Host`. |
+| `QITS_PUBLIC_CLAIMS_URL` | `https://deployments.qits.<QITS_DOMAIN>/deployments/api/public-claims` | The claim table. |
+| `QITS_PUBLIC_CLAIMS_INTERVAL` | `15s` | How often the claim table is read. |
+| `QITS_PUBLIC_HOLD_WINDOW`, `QITS_PUBLIC_HOLD_MAX` | `30s`, `10s` | The hold of a new task. |
+| `QITS_PUBLIC_TASK_ID` | the host name | Names this task in `claimed`. |
 
-The idp client (`QITS_RESOURCE_IDP_*`) and telemetry come from qits-integrations-golib (`auth`,
-`telemetry`).
+The idp client (`QITS_RESOURCE_IDP_*`), telemetry, the workload certificate
+(`QITS_WORKLOAD_CERTIFICATE_URL`) and the trust anchors (`QITS_TRUST_ANCHORS_URL`,
+`QITS_TRUST_ANCHORS`) come from qits-integrations-golib (`auth`, `telemetry`, `trust`).
+`QITS_DOMAIN` is required unless `QITS_PUBLIC_HOST` and `QITS_PUBLIC_CLAIMS_URL` are both set.
 
 ## Building and tests
 
     go vet ./... && go test ./...
 
 - No test skips: a test runs or fails.
+- `internal/story` runs the whole service in one process: a fake qits-deployments, a test CA with
+  real workload certificates, and small claiming services (`internal/testclient`, the client side
+  of C3; the real client is qits-integrations-golib `publicclaim`).
 - The pact tests link libpact_ffi (CGO); see qits-integrations-golib's README.
 - Rewrite the pacts with `QITS_GOLDEN_UPDATE=true go test ./internal/contracts/` and review the diff.
 
@@ -52,5 +119,9 @@ Declared in `.config/qits/release.yml`, checked by qits-integrations-golib `cont
 (`internal/contracts`):
 
 - **OpenAPI.** `docs/openapi.yml` documents the plain listener's routes (`TestOpenAPI`).
-- **Its own calls.** The idp token (`auth`) is the library's kit (`TestOwnPacts`); the call guard
-  (`TestEveryCallHasAPact`) fails on a call no pact covers.
+- **Its own calls** (`TestOwnPacts`): the idp token (`auth`, the library's kit) and the claim table
+  (`pacts/qits-public-service_qits-deployments-service.json`, state "a public claim table with one
+  claim", operation `getPublicClaims`; written by hand until qits-deployments records a golden
+  master for it). The call guard (`TestEveryCallHasAPact`) fails on a call no pact covers. The
+  qits-certificates calls (`trust.NewAnchors`, `trust.Workload`) are excluded until the library has
+  a kit for them.

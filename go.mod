@@ -3,6 +3,8 @@ module qits.wohlben.eu/qits-public-service
 go 1.27.0
 
 require (
+	github.com/hashicorp/yamux v0.1.2
+	github.com/pact-foundation/pact-go/v2 v2.9.1
 	qits.wohlben.eu/qits-idp-golden-masters v0.20261205.183906
 	qits.wohlben.eu/qits-integrations-golib v0.20261205.155029
 )
@@ -19,7 +21,6 @@ require (
 	github.com/hashicorp/logutils v1.0.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/kr/text v0.2.0 // indirect
-	github.com/pact-foundation/pact-go/v2 v2.9.1 // indirect
 	github.com/spf13/afero v1.15.0 // indirect
 	github.com/spf13/cobra v1.10.2 // indirect
 	github.com/spf13/pflag v1.0.9 // indirect

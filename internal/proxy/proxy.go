@@ -1,0 +1,227 @@
+// Package proxy is the public listener's handler: it sends each request down
+// a stream of the session that claimed its path, and answers 404 for a path
+// nobody declared.
+//
+// qits-public dials nothing for a public request: every request goes down a
+// socket a service opened.
+package proxy
+
+import (
+	"context"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"path"
+	"strings"
+	"sync"
+	"time"
+
+	"qits.wohlben.eu/qits-public-service/internal/claims"
+	"qits.wohlben.eu/qits-public-service/internal/routing"
+	"qits.wohlben.eu/qits-public-service/internal/server"
+)
+
+// PrefixHeader names the claimed prefix a request matched (contract C4).
+const PrefixHeader = "X-Qits-Public-Prefix"
+
+// Handler is the public handler.
+type Handler struct {
+	Registry *routing.Registry
+	// Table is the claim table held, for the hold of a new task.
+	Table func() *claims.Table
+	// PublicHost is X-Forwarded-Host: public.qits.<domain>.
+	PublicHost string
+	// Started is when this task started; HoldWindow after it, a request for
+	// a granted prefix with no session yet waits up to HoldMax for one.
+	Started    time.Time
+	HoldWindow time.Duration
+	HoldMax    time.Duration
+	// RetryAfter is the Retry-After of a 503, in seconds.
+	RetryAfter string
+	Log        *slog.Logger
+
+	warned sync.Map
+}
+
+func (h *Handler) log() *slog.Logger {
+	if h.Log != nil {
+		return h.Log
+	}
+	return slog.Default()
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	server.SecurityHeaders(w.Header())
+	p := r.URL.Path
+	if !canonical(p) {
+		http.Error(w, "400 bad request", http.StatusBadRequest)
+		return
+	}
+	prefix, sess, ok := h.Registry.Pick(p)
+	if !ok && h.granted(p) {
+		if time.Since(h.Started) < h.HoldWindow {
+			prefix, sess, ok = h.wait(r.Context(), p)
+		}
+		if !ok {
+			w.Header().Set("Retry-After", h.retryAfter())
+			http.Error(w, "503 the service of this path is not connected", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	// A session whose connection just ended fails to open a stream; try the
+	// next one.
+	var stream net.Conn
+	for range 3 {
+		var err error
+		if stream, err = sess.Open(); err == nil {
+			break
+		}
+		h.Registry.Remove(sess)
+		if prefix, sess, ok = h.Registry.Pick(p); !ok {
+			break
+		}
+	}
+	if stream == nil {
+		w.Header().Set("Retry-After", h.retryAfter())
+		http.Error(w, "503 the service of this path is not connected", http.StatusServiceUnavailable)
+		return
+	}
+	h.forward(w, r, prefix, sess, stream)
+}
+
+func (h *Handler) retryAfter() string {
+	if h.RetryAfter != "" {
+		return h.RetryAfter
+	}
+	return "5"
+}
+
+// granted tells whether the table gives some principal a prefix covering p.
+func (h *Handler) granted(p string) bool {
+	t := h.Table()
+	if t == nil {
+		return false
+	}
+	for _, c := range t.Claims {
+		if routing.Covers(c.Prefix, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// wait holds a request until a session claims its path, at most HoldMax.
+func (h *Handler) wait(ctx context.Context, p string) (string, *routing.Session, bool) {
+	deadline := time.NewTimer(h.HoldMax)
+	defer deadline.Stop()
+	for {
+		changed := h.Registry.Changed()
+		if prefix, sess, ok := h.Registry.Pick(p); ok {
+			return prefix, sess, true
+		}
+		select {
+		case <-changed:
+		case <-deadline.C:
+			return "", nil, false
+		case <-ctx.Done():
+			return "", nil, false
+		}
+	}
+}
+
+// canonical refuses dot segments and empty segments, so the matched prefix is
+// the path the service sees.
+func canonical(p string) bool {
+	if p == "" || p[0] != '/' {
+		return false
+	}
+	trimmed := strings.TrimSuffix(p, "/")
+	if trimmed == "" {
+		return true
+	}
+	return path.Clean(trimmed) == trimmed
+}
+
+func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string, sess *routing.Session, stream net.Conn) {
+	var once sync.Once
+	transport := &http.Transport{
+		// One stream, one request (contract C3).
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			var c net.Conn
+			once.Do(func() { c = stream })
+			if c == nil {
+				return nil, net.ErrClosed
+			}
+			return c, nil
+		},
+		DisableKeepAlives:  true,
+		DisableCompression: true,
+	}
+	defer transport.CloseIdleConnections()
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.URL.Scheme = "http"
+			pr.Out.URL.Host = "claim.invalid"
+			pr.Out.Host = pr.In.Host
+			strip(pr.Out.Header)
+			pr.Out.Header.Set("X-Forwarded-Proto", "https")
+			pr.Out.Header.Set("X-Forwarded-Host", h.PublicHost)
+			pr.Out.Header.Set(PrefixHeader, prefix)
+			pr.Out.Header.Set("Forwarded", `for="_swarm-ingress";proto=https`)
+		},
+		Transport:     transport,
+		FlushInterval: -1,
+		ModifyResponse: func(res *http.Response) error {
+			h.cookies(res.Header, prefix, sess)
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			h.log().Info("a forwarded request failed", "session", sess.ID, "prefix", prefix, "error", err)
+			w.WriteHeader(http.StatusBadGateway)
+		},
+	}
+	rp.ServeHTTP(w, r)
+}
+
+// strip removes what a public client may not tell the service: forwarding
+// headers and the platform's own X-Qits-* headers (caller, user, roles,
+// causation).
+func strip(h http.Header) {
+	for name := range h {
+		lower := strings.ToLower(name)
+		if lower == "forwarded" || strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-qits-") {
+			delete(h, name)
+		}
+	}
+}
+
+// cookies keeps only the Set-Cookie headers that stay inside the prefix: a
+// Path inside it and no Domain. It drops the others and warns once per
+// session and cookie.
+func (h *Handler) cookies(header http.Header, prefix string, sess *routing.Session) {
+	all := header.Values("Set-Cookie")
+	if len(all) == 0 {
+		return
+	}
+	header.Del("Set-Cookie")
+	for _, line := range all {
+		c, err := http.ParseSetCookie(line)
+		if err == nil && c.Domain == "" && c.Path != "" && routing.Covers(prefix, c.Path) {
+			header.Add("Set-Cookie", line)
+			continue
+		}
+		name := "?"
+		if c != nil {
+			name = c.Name
+		}
+		if _, seen := h.warned.LoadOrStore(sess.ID+"\x00"+name, true); !seen {
+			h.log().Warn("dropped a Set-Cookie outside the claimed prefix; a cookie needs a Path inside the prefix and no Domain",
+				"session", sess.ID, "prefix", prefix, "cookie", name)
+		}
+	}
+}
