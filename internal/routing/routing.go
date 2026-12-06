@@ -86,13 +86,21 @@ type Session struct {
 	draining bool
 }
 
-// Registry is the live route table.
+// Grants tells whether the claim table gives prefix to principal.
+type Grants func(principal, prefix string) bool
+
+// Registry is the live route table. It also holds the claim table in force,
+// so a claim is checked and installed in one step, and a table change and a
+// claim never interleave: a route the table in force does not grant is never
+// installed and never stays installed.
 type Registry struct {
 	mu       sync.Mutex
 	sessions map[*Session]bool
 	routes   map[string][]*Session
 	next     map[string]int
 	changed  chan struct{}
+	version  int64
+	grants   Grants
 }
 
 // NewRegistry returns an empty registry.
@@ -117,14 +125,22 @@ func (r *Registry) signal() {
 	r.changed = make(chan struct{})
 }
 
-// Claim gives s exactly the prefixes, replacing what it held. It refuses all
-// of them when one overlaps a prefix a session of another principal holds:
-// it returns that prefix. A draining session claims nothing.
-func (r *Registry) Claim(s *Session, prefixes []string) (refused string, ok bool) {
+// Claim gives s exactly the prefixes, replacing what it held, all or none.
+// It checks each prefix against the claim table in force (SetTable) under the
+// same lock that installs it: a prefix the table does not grant to the
+// session's principal is refused with NotDeclared. A prefix that overlaps one
+// a session of another principal holds is refused with HeldByOther. A draining
+// session claims nothing (reason "").
+func (r *Registry) Claim(s *Session, prefixes []string) (refused, reason string, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if s.draining {
-		return "", false
+		return "", "", false
+	}
+	for _, p := range prefixes {
+		if r.grants == nil || !r.grants(s.Principal, p) {
+			return p, NotDeclared, false
+		}
 	}
 	for _, p := range prefixes {
 		for held, list := range r.routes {
@@ -133,7 +149,7 @@ func (r *Registry) Claim(s *Session, prefixes []string) (refused string, ok bool
 			}
 			for _, other := range list {
 				if other.Principal != s.Principal {
-					return p, false
+					return p, HeldByOther, false
 				}
 			}
 		}
@@ -145,7 +161,27 @@ func (r *Registry) Claim(s *Session, prefixes []string) (refused string, ok bool
 		r.routes[p] = append(r.routes[p], s)
 	}
 	r.signal()
-	return "", true
+	return "", "", true
+}
+
+// Version is the version of the claim table in force; 0 before the first.
+func (r *Registry) Version() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.version
+}
+
+// SetTable puts a claim table in force and, under the same lock, drops every
+// installed route it does not grant. A table older than the one in force is
+// ignored (applied reports false). It returns what each session lost.
+func (r *Registry) SetTable(version int64, grants Grants) (lost map[*Session][]string, applied bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.grants != nil && version < r.version {
+		return nil, false
+	}
+	r.version, r.grants = version, grants
+	return r.revoke(grants), true
 }
 
 // Release stops sending new requests to s; running ones finish.
@@ -190,11 +226,9 @@ func (r *Registry) unroute(s *Session) {
 	s.prefixes = nil
 }
 
-// Revoke drops every route whose prefix granted no longer gives to the
-// session's principal. It returns what each session lost.
-func (r *Registry) Revoke(granted func(principal, prefix string) bool) map[*Session][]string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+// revoke drops every route whose prefix grants no longer gives to the
+// session's principal. The caller holds mu.
+func (r *Registry) revoke(granted Grants) map[*Session][]string {
 	lost := map[*Session][]string{}
 	for s := range r.sessions {
 		var keep []string

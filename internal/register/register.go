@@ -327,25 +327,27 @@ func (s *Server) claim(c *conn, m Message) bool {
 			return s.refuse(c, routing.NotDeclared, p)
 		}
 	}
-	reason, prefix := s.check(sess.Principal, prefixes, s.Claims.Table())
-	if reason != "" {
-		// The table may be older than the deploy that declared the prefix.
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if err := s.Claims.Refresh(ctx); err != nil {
-			s.log().Warn("the claim table could not be fetched again before a refusal", "error", err)
-		}
-		cancel()
-		reason, prefix = s.check(sess.Principal, prefixes, s.Claims.Table())
+	// The registry checks the grant and installs the routes in one step,
+	// against the table in force there. A refusal for want of a grant is
+	// first checked again against a freshly fetched table: the table may be
+	// older than the deploy that declared the prefix.
+	refused, reason, ok := s.Registry.Claim(sess, prefixes)
+	if !ok && reason == routing.NotDeclared {
+		s.refresh()
+		refused, reason, ok = s.Registry.Claim(sess, prefixes)
 	}
-	if reason != "" {
-		return s.refuse(c, reason, prefix)
-	}
-	if p, ok := s.Registry.Claim(sess, prefixes); !ok {
-		if p == "" {
+	if !ok {
+		if reason == "" {
 			// A draining session claims nothing.
 			return true
 		}
-		return s.refuse(c, routing.HeldByOther, p)
+		if reason == routing.NotDeclared {
+			// Say held-by-other when the table gives the prefix to another.
+			if r, p := s.check(sess.Principal, prefixes, s.Claims.Table()); r != "" {
+				reason, refused = r, p
+			}
+		}
+		return s.refuse(c, reason, refused)
 	}
 	s.log().Info("a service claimed prefixes", "session", sess.ID, "service", sess.Service,
 		"version", sess.Version, "prefixes", strings.Join(prefixes, ","))
@@ -353,6 +355,19 @@ func (s *Server) claim(c *conn, m Message) bool {
 		prefixes = []string{}
 	}
 	return c.send(Message{Op: "claimed", Prefixes: prefixes, Task: s.TaskID}) == nil
+}
+
+// refresh fetches the claim table again (at most once per second) and puts it
+// in force before it returns.
+func (s *Server) refresh() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := s.Claims.Refresh(ctx); err != nil {
+		s.log().Warn("the claim table could not be fetched again before a refusal", "error", err)
+	}
+	if t := s.Claims.Table(); t != nil {
+		s.Revoke(t)
+	}
 }
 
 func (s *Server) refuse(c *conn, reason, prefix string) bool {
@@ -378,10 +393,11 @@ func (s *Server) check(principal string, prefixes []string, t *claims.Table) (re
 	return "", ""
 }
 
-// Revoke applies a new table: every route the table no longer gives to its
-// principal is dropped, and the session is told. Running requests finish.
+// Revoke puts a table in force in the registry: every installed route the
+// table does not give to its principal is dropped, and the session is told.
+// Running requests finish. A table older than the one in force is ignored.
 func (s *Server) Revoke(t *claims.Table) {
-	lost := s.Registry.Revoke(t.Granted)
+	lost, _ := s.Registry.SetTable(t.Version, t.Granted)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for sess, prefixes := range lost {

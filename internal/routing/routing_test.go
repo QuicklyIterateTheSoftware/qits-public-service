@@ -3,6 +3,7 @@ package routing
 import (
 	"net"
 	"slices"
+	"sync"
 	"testing"
 )
 
@@ -37,17 +38,23 @@ func session(principal string) *Session {
 	return &Session{ID: principal, Principal: principal, Open: func() (net.Conn, error) { return nil, net.ErrClosed }}
 }
 
+func all(string, string) bool { return true }
+
 func TestClaimReleaseRevoke(t *testing.T) {
 	r := NewRegistry()
 	a1, a2, b := session("application:a"), session("application:a"), session("application:b")
-	if _, ok := r.Claim(a1, []string{"/a"}); !ok {
+	if _, reason, ok := r.Claim(a1, []string{"/a"}); ok || reason != NotDeclared {
+		t.Fatal("a claim before any table was installed")
+	}
+	r.SetTable(1, all)
+	if _, _, ok := r.Claim(a1, []string{"/a"}); !ok {
 		t.Fatal("first claim refused")
 	}
-	if _, ok := r.Claim(a2, []string{"/a"}); !ok {
+	if _, _, ok := r.Claim(a2, []string{"/a"}); !ok {
 		t.Fatal("a second session of the same principal was refused")
 	}
-	if p, ok := r.Claim(b, []string{"/b", "/a/x"}); ok || p != "/a/x" {
-		t.Fatalf("an overlapping claim of another principal: %q %v", p, ok)
+	if p, reason, ok := r.Claim(b, []string{"/b", "/a/x"}); ok || p != "/a/x" || reason != HeldByOther {
+		t.Fatalf("an overlapping claim of another principal: %q %q %v", p, reason, ok)
 	}
 	if _, _, ok := r.Pick("/b"); ok {
 		t.Fatal("a refused claim routed a prefix")
@@ -64,18 +71,55 @@ func TestClaimReleaseRevoke(t *testing.T) {
 			t.Fatal("a released session still takes requests")
 		}
 	}
-	if _, ok := r.Claim(a1, []string{"/a"}); ok {
+	if _, _, ok := r.Claim(a1, []string{"/a"}); ok {
 		t.Fatal("a draining session claimed again")
 	}
-	lost := r.Revoke(func(principal, prefix string) bool { return false })
-	if len(lost[a2]) != 1 {
+	lost, applied := r.SetTable(2, func(string, string) bool { return false })
+	if !applied || len(lost[a2]) != 1 {
 		t.Fatalf("revoke: %v", lost)
 	}
 	if _, _, ok := r.Pick("/a"); ok {
 		t.Fatal("a revoked prefix routes")
 	}
+	if _, applied := r.SetTable(1, all); applied || r.Version() != 2 {
+		t.Fatal("an older table replaced a newer one")
+	}
+	if _, _, ok := r.Claim(b, []string{"/a"}); ok {
+		t.Fatal("a claim against an older table was installed")
+	}
 	r.Remove(a2)
-	if _, ok := r.Claim(b, []string{"/a"}); !ok {
+	r.SetTable(3, all)
+	if _, _, ok := r.Claim(b, []string{"/a"}); !ok {
 		t.Fatal("a free prefix was refused")
+	}
+}
+
+// Claims racing table changes: once a table without the grant is in force,
+// the prefix is never installed, whatever the order.
+func TestAClaimNeverOutlivesItsGrant(t *testing.T) {
+	for round := range 200 {
+		r := NewRegistry()
+		r.SetTable(1, all)
+		var wg sync.WaitGroup
+		sessions := make([]*Session, 8)
+		for i := range sessions {
+			sessions[i] = session("application:a")
+			wg.Add(1)
+			go func(s *Session) {
+				defer wg.Done()
+				for range 20 {
+					r.Claim(s, []string{"/a"})
+				}
+			}(sessions[i])
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.SetTable(2, func(string, string) bool { return false })
+		}()
+		wg.Wait()
+		if _, s, ok := r.Pick("/a"); ok {
+			t.Fatalf("round %d: %s still holds /a after its grant was withdrawn", round, s.ID)
+		}
 	}
 }
