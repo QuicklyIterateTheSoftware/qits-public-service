@@ -81,9 +81,11 @@ A claiming service dials `tasks.<env>-qits-public:9443` and keeps one session pe
 
 ## The public certificate
 
-Until qits-3262 T10, the certificate is the edge's Let's Encrypt store: the shared volume
-`qits-edge-letsencrypt`, mounted read-only at `/run/qits/tls`. The service reads
-`current/lets-encrypt.{crt,key}` and reloads when either file changes, checked every minute. A failed
+The deployment declares `tls: wildcard`. The deployer hands the wildcard certificate and its key out
+as swarm secrets and names the files in `QITS_TLS_CERT_FILE` and `QITS_TLS_KEY_FILE`. If
+qits-certificates does not answer, the deployer mounts only the certificate and key files of the
+edge's store instead. The service never holds the ACME account key. A renewal reaches the service by
+a rolling redeploy; the service also reloads when either file changes, checked every minute. A failed
 read keeps the pair it holds. Readiness is DOWN until a pair is loaded.
 
 The reader is behind the interface `certsource.CertSource` (`GetCertificate(*tls.ClientHelloInfo)`),
@@ -104,7 +106,7 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 |---|---|---|
 | `QITS_HTTP_ADDR` | `:8080` | The plain listener. |
 | `QITS_PUBLIC_ADDR` | `:8443` | The public listener. |
-| `QITS_TLS_CERT_FILE`, `QITS_TLS_KEY_FILE` | `/run/qits/tls/current/lets-encrypt.crt`, `.key` | The public certificate chain and key, PEM. |
+| `QITS_TLS_CERT_FILE`, `QITS_TLS_KEY_FILE` | set by the deployer (`tls: wildcard`) | The public certificate chain and key, PEM. |
 | `QITS_TLS_RELOAD_INTERVAL` | `1m` | How often the certificate files are checked. |
 | `QITS_PUBLIC_DRAIN_TIMEOUT` | `110s` | How long SIGTERM lets running public requests finish (inside the 2 m `stop_grace_period`). |
 | `QITS_PUBLIC_REGISTER_ADDR` | `:9443` | The registration listener. |

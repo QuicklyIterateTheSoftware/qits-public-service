@@ -39,7 +39,8 @@ memory: 128m
 # workload certificate and the trust anchors (qits-certificates).
 resources: idp:client
 
-# THE PUBLIC CERTIFICATE, until qits-3262 T10 takes it from qits-certificates: the edge's
-# Let's Encrypt store, read-only. The service reads current/lets-encrypt.{crt,key} and reloads
-# when the files change, checked every minute.
-volumes: shared:qits-edge-letsencrypt:/run/qits/tls:ro
+# THE PUBLIC CERTIFICATE: the deployer hands the wildcard certificate and its key out as swarm
+# secrets and names the files in QITS_TLS_CERT_FILE and QITS_TLS_KEY_FILE. The service holds
+# nothing else of the edge's Let's Encrypt store; the ACME account key stays with the edge. A
+# renewal reaches the service by a rolling redeploy.
+tls: wildcard
