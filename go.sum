@@ -108,5 +108,5 @@ gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
 gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
 qits.wohlben.eu/qits-idp-golden-masters v0.20261205.183906 h1:Wy2fjrcVPH4sHClQ7ryr4RO+IoL3hyOtxbHGkf9xtXc=
 qits.wohlben.eu/qits-idp-golden-masters v0.20261205.183906/go.mod h1:qcA0QBc/06Jogi7nphbvbiFzSCgJVPaRVzpjBmrzKB8=
-qits.wohlben.eu/qits-integrations-golib v0.20261206.221218 h1:UWrVCxqePkifXKzOKhMPWy4Ki9UuILNRYkAXE4RLqkc=
-qits.wohlben.eu/qits-integrations-golib v0.20261206.221218/go.mod h1:CiStfu4z1L5qd0bX8GjnmAMLw02/eXVjGk9Mw6HN9X4=
+qits.wohlben.eu/qits-integrations-golib v0.20261207.54314 h1:0ZVQyNwXnSFT3YFmvBmt0KwLHRD7HitTXOlersJ4dp8=
+qits.wohlben.eu/qits-integrations-golib v0.20261207.54314/go.mod h1:CiStfu4z1L5qd0bX8GjnmAMLw02/eXVjGk9Mw6HN9X4=
