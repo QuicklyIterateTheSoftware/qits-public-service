@@ -22,11 +22,11 @@ exposure: isolated
 
 # NO CONNECTION OUT (qits-3523, finding 1). Isolated is not enough: a task that publishes a port is
 # on swarm's `ingress` network and `docker_gwbridge`, which route out through the host, so code in
-# the container could reach the host's ports and the internet. NET_ADMIN lets the process, as root
-# for its first moment, install nftables rules in its own network namespace that block every new
-# outbound connection; it then drops root and every capability for good (empty bounding set,
-# no_new_privs) before it serves. It refuses to start without the capability. The capability acts
-# only on the container's own network namespace.
+# the container could reach the host's ports and the internet. The image runs as 1001 and only its
+# binary gains NET_ADMIN, from a file capability, at start: it installs nftables rules in its own
+# network namespace that block every new outbound connection, then drops every capability and sets
+# no_new_privs before it serves. Without this grant the binary does not start. The capability acts
+# only on the container's own network namespace. The deployer must not run it as root (--user).
 cap_add: NET_ADMIN
 
 # THE PUBLIC PORT, 443, the only one: public requests and, with ALPN qits-public/1, the claiming

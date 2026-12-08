@@ -53,12 +53,15 @@ COPY --from=build --chown=0:0 --chmod=0755 /out/qits-public /work/qits-public
 # 8443: public TLS and the registration of claiming services (the only published port).
 # 8080: health, for the container's own health check.
 EXPOSE 8080 8443
-# ROOT ONLY FOR THE FIRST MOMENT (qits-3523): the process starts as root with CAP_NET_ADMIN
-# (`cap_add: NET_ADMIN`), installs nftables rules in its own network namespace that block every
-# new outbound connection, checks them, then drops to 1001:1001 with an empty capability bounding
-# set and no_new_privs and executes itself again. It refuses to start if any step fails. See the
-# README, "No connection out".
-USER 0
+# NET_ADMIN ONLY FOR THE FIRST MOMENT, AND ONLY FOR THIS BINARY (qits-3523): the image runs as
+# 1001:1001, and the binary's file capability gives it NET_ADMIN at start (the deployment grants it
+# with `cap_add: NET_ADMIN`; without it the binary does not start). It installs nftables rules in
+# its own network namespace that block every new outbound connection, checks them, drops every
+# capability, sets no_new_privs and executes itself again, now with nothing. It refuses to start if
+# any step fails, and refuses to run as root. Every other process in the container (the health
+# check's curl, any exec) runs as 1001 with no capability. See the README, "No connection out".
+RUN setcap cap_net_admin+ep /work/qits-public
+USER 1001:1001
 
 # CLIENT ADDRESSES: the deployment publishes in swarm's ingress mode (`publish_mode: ingress` in
 # .config/qits/deployments.yml), so every client shows the routing mesh's address, never its own

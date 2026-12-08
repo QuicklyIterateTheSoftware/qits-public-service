@@ -148,7 +148,8 @@ NoNewPrivs:	1
 	for name, bad := range map[string]string{
 		"root":            strings.Replace(good, "Uid:	1001	1001	1001	1001", "Uid:	1001	0	1001	1001", 1),
 		"root group":      strings.Replace(good, "Gid:	1001	1001", "Gid:	0	1001", 1),
-		"a bounding set":  strings.Replace(good, "CapBnd:	0000000000000000", "CapBnd:	0000000000001000", 1),
+		"a permitted":     strings.Replace(good, "CapPrm:	0000000000000000", "CapPrm:	0000000000001000", 1),
+		"an inheritable":  strings.Replace(good, "CapInh:	0000000000000000", "CapInh:	0000000000001000", 1),
 		"an effective":    strings.Replace(good, "CapEff:	0000000000000000", "CapEff:	0000000000001000", 1),
 		"an ambient":      strings.Replace(good, "CapAmb:	0000000000000000", "CapAmb:	0000000000000001", 1),
 		"no no_new_privs": strings.Replace(good, "NoNewPrivs:	1", "NoNewPrivs:	0", 1),
@@ -156,6 +157,27 @@ NoNewPrivs:	1
 	} {
 		if err := ReadStatus(strings.NewReader(bad)).Unprivileged(); err == nil {
 			t.Errorf("%s: counted as unprivileged", name)
+		}
+	}
+}
+
+// The service starts as user 1001 with NET_ADMIN from the binary's file
+// capability; the bounding set keeps Docker's default. That is no way back:
+// with no_new_privs no file capability or set-uid binary grants anything.
+func TestABoundingSetWithNoNewPrivsIsUnprivileged(t *testing.T) {
+	st := ReadStatus(strings.NewReader("Uid:	1001	1001	1001	1001\nGid:	1001	1001	1001	1001\nCapInh:	0000000000000000\n" +
+		"CapPrm:	0000000000000000\nCapEff:	0000000000000000\nCapBnd:	00000000a80435fb\nCapAmb:	0000000000000000\nNoNewPrivs:	1\n"))
+	if err := st.Unprivileged(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The first stage runs when the process holds NET_ADMIN, the second when it
+// holds nothing.
+func TestTheFirstStageIsTheOneWithNetAdmin(t *testing.T) {
+	for eff, want := range map[string]bool{"0000000000001000": true, "00000000a80435fb": true, "0000000000000000": false, "": false} {
+		if got := (Status{CapEff: eff}).HasNetAdmin(); got != want {
+			t.Errorf("CapEff %q: %v", eff, got)
 		}
 	}
 }

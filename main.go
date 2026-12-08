@@ -39,10 +39,12 @@ import (
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil)).With("service", Publisher)
 	slog.SetDefault(log)
-	if os.Geteuid() == 0 {
-		// The first stage: lock the egress, give up root, start again. It
-		// returns only on failure.
-		err := lockEgress(log)
+	if st, err := egress.Self(); err != nil || os.Geteuid() == 0 || st.HasNetAdmin() {
+		// The first stage: lock the egress, give up every capability, start
+		// again. It returns only on failure.
+		if err == nil {
+			err = lockEgress(log)
+		}
 		log.Error("qits-public refuses to start: it could not lock its outbound connections", "error", err)
 		os.Exit(1)
 	}
@@ -187,8 +189,11 @@ func run(log *slog.Logger) error {
 // as root anywhere else, the rules would land in the host's network
 // namespace.
 func lockEgress(log *slog.Logger) error {
+	if os.Geteuid() == 0 || os.Getegid() == 0 {
+		return fmt.Errorf("started as root; the image runs as %d:%d and gains NET_ADMIN from the binary's file capability", egress.UID, egress.GID)
+	}
 	if os.Getpid() != 1 {
-		return errors.New("started as root but not as the container's first process; the egress lock is only installed in a container")
+		return errors.New("started with NET_ADMIN but not as the container's first process; the egress lock is only installed in a container")
 	}
 	if err := egress.Install(); err != nil {
 		if errors.Is(err, syscall.EPERM) {
@@ -199,7 +204,7 @@ func lockEgress(log *slog.Logger) error {
 	if err := egress.Check(context.Background(), egress.DialNet, egress.Targets(egress.DefaultGateway())); err != nil {
 		return err
 	}
-	log.Info("installed the egress rules; giving up root and every capability", "event", "egress-rules",
+	log.Info("installed the egress rules; giving up every capability", "event", "egress-rules",
 		"table", "inet "+egress.Table)
 	return egress.DropAndExec()
 }

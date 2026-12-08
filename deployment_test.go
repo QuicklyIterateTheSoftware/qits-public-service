@@ -88,7 +88,7 @@ func TestNoInternalRegistrationAddressRemains(t *testing.T) {
 
 // The image starts as root, so the egress lock can be installed, and the
 // binary is not writable by the user the service drops to.
-func TestTheImageStartsAsRootForTheEgressLock(t *testing.T) {
+func TestTheImageRunsAsAUserWithTheNetAdminFileCapability(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("docker", "Dockerfile"))
 	if err != nil {
 		t.Fatal(err)
@@ -99,11 +99,17 @@ func TestTheImageStartsAsRootForTheEgressLock(t *testing.T) {
 			user = strings.TrimSpace(strings.TrimPrefix(line, "USER "))
 		}
 	}
-	if user != "0" {
-		t.Errorf("the image runs as %q; the egress lock needs root at start", user)
+	// Not root: every exec in the container, the health check included,
+	// runs as this user, and must hold no capability.
+	if user != "1001:1001" {
+		t.Errorf("the image runs as %q, want 1001:1001", user)
 	}
 	if !strings.Contains(string(raw), "--chown=0:0 --chmod=0755 /out/qits-public") {
 		t.Error("the binary is not root-owned and read-only for the service's user")
+	}
+	// Only the binary gains NET_ADMIN, and only when it starts.
+	if !strings.Contains(string(raw), "\nRUN setcap cap_net_admin+ep /work/qits-public\n") {
+		t.Error("the binary carries no NET_ADMIN file capability")
 	}
 }
 

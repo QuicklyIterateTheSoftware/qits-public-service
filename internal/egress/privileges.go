@@ -10,69 +10,51 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unsafe"
 )
 
-// UID and GID are the unprivileged user the service runs as after the lock.
+// UID and GID are the user the image runs as.
 const (
 	UID = 1001
 	GID = 1001
 )
 
 const (
-	prCapbsetDrop  = 24
 	prSetNoNewPriv = 38
+	prCapAmbient   = 47
+	prAmbientClear = 4
+	capVersion3    = 0x20080522
+	capNetAdmin    = 12
 )
 
-// DropAndExec gives up root and every capability for good, then executes
-// this program again. Every step runs on one locked OS thread, the thread
-// that calls execve, so the new program inherits exactly its state: an
-// empty bounding set (no capability can ever come back, not through a
-// set-uid binary or file capabilities either), no_new_privs, the user
-// UID:GID with no supplementary groups. It returns only on failure.
+// DropAndExec gives up every capability for good, then executes this
+// program again. The process runs as UID, not root, and holds NET_ADMIN only
+// from the binary's file capability. Every step runs on one locked OS
+// thread, the thread that calls execve, so the new program inherits exactly
+// its state: no ambient, inheritable, permitted or effective capability,
+// and no_new_privs, so neither the binary's file capability nor a set-uid
+// binary grants anything again. It returns only on failure.
 func DropAndExec() error {
 	runtime.LockOSThread()
-	last, err := lastCap()
-	if err != nil {
-		return err
-	}
-	// The bounding set first: dropping it needs CAP_SETPCAP, which goes
-	// with root.
-	for c := 0; c <= last; c++ {
-		if _, _, e := syscall.RawSyscall(syscall.SYS_PRCTL, prCapbsetDrop, uintptr(c), 0); e != 0 {
-			return fmt.Errorf("drop capability %d from the bounding set: %w", c, e)
-		}
+	if _, _, e := syscall.RawSyscall6(syscall.SYS_PRCTL, prCapAmbient, prAmbientClear, 0, 0, 0, 0); e != 0 {
+		return fmt.Errorf("clear the ambient capabilities: %w", e)
 	}
 	if _, _, e := syscall.RawSyscall(syscall.SYS_PRCTL, prSetNoNewPriv, 1, 0); e != 0 {
 		return fmt.Errorf("set no_new_privs: %w", e)
 	}
-	if err := syscall.Setgroups(nil); err != nil {
-		return fmt.Errorf("drop the supplementary groups: %w", err)
-	}
-	if err := syscall.Setgid(GID); err != nil {
-		return fmt.Errorf("set the group %d: %w", GID, err)
-	}
-	// From root to a user: the kernel clears the permitted, effective and
-	// ambient capabilities.
-	if err := syscall.Setuid(UID); err != nil {
-		return fmt.Errorf("set the user %d: %w", UID, err)
+	hdr := struct {
+		version uint32
+		pid     int32
+	}{capVersion3, 0}
+	var data [2]struct{ effective, permitted, inheritable uint32 }
+	if _, _, e := syscall.RawSyscall(syscall.SYS_CAPSET, uintptr(unsafe.Pointer(&hdr)), uintptr(unsafe.Pointer(&data)), 0); e != 0 {
+		return fmt.Errorf("drop every capability: %w", e)
 	}
 	self, err := os.Executable()
 	if err != nil {
 		return err
 	}
 	return syscall.Exec(self, os.Args, os.Environ())
-}
-
-func lastCap() (int, error) {
-	raw, err := os.ReadFile("/proc/sys/kernel/cap_last_cap")
-	if err != nil {
-		return 0, err
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err != nil {
-		return 0, fmt.Errorf("cap_last_cap: %w", err)
-	}
-	return n, nil
 }
 
 // Status is what /proc/self/status says about the process's privileges.
@@ -115,8 +97,10 @@ func ReadStatus(r io.Reader) Status {
 }
 
 // Unprivileged checks that the process holds no privilege it could use to
-// undo the rules: no root user or group, every capability set empty
-// (bounding set included), no_new_privs on.
+// undo the rules: no root user or group, no inheritable, permitted,
+// effective or ambient capability, and no_new_privs on. The bounding set
+// stays Docker's: with no_new_privs and no root, nothing can raise a
+// capability from it again.
 func (s Status) Unprivileged() error {
 	var problems []string
 	if len(s.UIDs) == 0 || len(s.GIDs) == 0 {
@@ -128,7 +112,7 @@ func (s Status) Unprivileged() error {
 			break
 		}
 	}
-	for name, v := range map[string]string{"CapInh": s.CapInh, "CapPrm": s.CapPrm, "CapEff": s.CapEff, "CapBnd": s.CapBnd, "CapAmb": s.CapAmb} {
+	for name, v := range map[string]string{"CapInh": s.CapInh, "CapPrm": s.CapPrm, "CapEff": s.CapEff, "CapAmb": s.CapAmb} {
 		if n, err := strconv.ParseUint(v, 16, 64); err != nil || n != 0 {
 			problems = append(problems, fmt.Sprintf("%s is %q, not empty", name, v))
 		}
@@ -140,6 +124,23 @@ func (s Status) Unprivileged() error {
 		return errors.New("the process is not unprivileged: " + strings.Join(problems, "; "))
 	}
 	return nil
+}
+
+// HasNetAdmin tells whether the effective set holds NET_ADMIN: the first
+// stage, started from the binary with its file capability.
+func (s Status) HasNetAdmin() bool {
+	n, err := strconv.ParseUint(s.CapEff, 16, 64)
+	return err == nil && n&(1<<capNetAdmin) != 0
+}
+
+// Self reads this process's status.
+func Self() (Status, error) {
+	f, err := os.Open("/proc/self/status")
+	if err != nil {
+		return Status{}, err
+	}
+	defer f.Close()
+	return ReadStatus(f), nil
 }
 
 // SelfUnprivileged reads this process's status and checks it.

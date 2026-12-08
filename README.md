@@ -16,8 +16,11 @@ compromise of the public host reaches no private service.
 that publishes a port is on swarm's `ingress` network and on `docker_gwbridge`, and both route out
 through the host. So the service locks itself (qits-3523):
 
-1. The container starts as root with `cap_add: NET_ADMIN` and nothing else added. Only as the
-   container's first process (pid 1) does it go on.
+1. The image runs as user and group 1001, never root. The binary carries one file capability,
+   `cap_net_admin+ep`, and the deployment grants it with `cap_add: NET_ADMIN` (without the grant the
+   binary does not start: "operation not permitted"). So only this binary, at its start, holds
+   `NET_ADMIN`; the health check's `curl` and any other exec run as 1001 with no capability. Only
+   as the container's first process (pid 1) does it go on; as root it refuses to start.
 2. It installs nftables rules in its own network namespace (table `inet qits_public`, chain
    `output`, policy drop): packets of existing connections pass (the answers to inbound requests),
    and new connections over loopback to `127.0.0.1` or `::1` pass (the container's health check).
@@ -27,9 +30,11 @@ through the host. So the service locks itself (qits-3523):
 3. It checks that forbidden connections fail: to the default gateway on the swarm port 2377 and on
    22, DNS at the gateway and at `127.0.0.11`, an address beyond the default route (`192.0.2.1`),
    and over IPv6 when there is an IPv6 default route.
-4. It drops every capability from the bounding set, sets no_new_privs, becomes user and group
-   1001 and executes itself again. Code that runs later, even with full control of the process,
-   cannot change the rules: that needs `CAP_NET_ADMIN`, which nothing can give back.
+4. It clears its ambient, inheritable, permitted and effective capabilities, sets no_new_privs and
+   executes itself again. With no_new_privs the binary's file capability grants nothing, and no
+   set-uid binary does either. Code that runs later, even with full control of the process, cannot
+   change the rules: that needs `CAP_NET_ADMIN`, which nothing can give back. (The bounding set
+   stays Docker's; with no_new_privs and no root it is no way back.)
 5. The new process checks that it holds no privilege (`/proc/self/status`) and runs the check of
    step 3 again. Then it serves.
 
@@ -39,7 +44,9 @@ skips the lock; outside its container, or without `NET_ADMIN`, the service does 
 The check of step 3 runs again every minute. When a forbidden connection is not blocked it logs
 ERROR (`event: egress-open`) and readiness (`/q/health/ready`, check `egress lock`) is DOWN.
 
-The rules were proven with Docker on a workstation (plain containers, not swarm): a process as user
+The rules were proven with Docker on a workstation (plain containers, not swarm), with an image
+built like this one on UBI minimal: pid 1 ran as 1001 with no capability and no_new_privs; an exec
+held no capability; the binary started under no_new_privs gained none. A process as user
 1001 in the locked container could not reach the host's ports (2377, 7946, 5355), the internet, or
 any DNS, could not open raw or packet sockets, and could not delete the table (EPERM); inbound
 requests on the published port and the health check on localhost were answered. Without the lock
