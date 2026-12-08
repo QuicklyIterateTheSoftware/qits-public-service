@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"qits.wohlben.eu/qits-public-service/internal/claims"
 	"qits.wohlben.eu/qits-public-service/internal/routing"
@@ -201,8 +202,14 @@ func canonical(u *url.URL) bool {
 	if p == "" || p[0] != '/' {
 		return false
 	}
+	// '%' in the decoded path was %25 in the request: a double encoding
+	// (%252e) that a service decoding once more reads as another path.
+	// Invalid UTF-8 includes overlong forms such as %c0%ae for '.'.
+	if !utf8.ValidString(p) {
+		return false
+	}
 	for i := 0; i < len(p); i++ {
-		if c := p[i]; c == ';' || c == '\\' || c < 0x20 || c == 0x7f {
+		if c := p[i]; c == ';' || c == '\\' || c == '%' || c < 0x20 || c == 0x7f {
 			return false
 		}
 	}
@@ -247,6 +254,8 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 			// build links or decisions on a name the client chose.
 			pr.Out.Host = h.PublicHost
 			strip(pr.Out.Header)
+			// No request trailers: they would carry headers past strip.
+			pr.Out.Trailer = nil
 			pr.Out.Header.Set("X-Forwarded-Proto", "https")
 			pr.Out.Header.Set("X-Forwarded-Host", h.PublicHost)
 			pr.Out.Header.Set(PrefixHeader, prefix)
@@ -273,12 +282,15 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 }
 
 // strip removes what a public client may not tell the service: forwarding
-// headers and the platform's own X-Qits-* headers (caller, user, roles,
-// causation).
+// headers, the platform's own X-Qits-* headers (caller, user, roles,
+// causation), and every name with "_".
 func strip(h http.Header) {
 	for name := range h {
 		lower := strings.ToLower(name)
-		if lower == "forwarded" || strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-qits-") {
+		// A name with "_": some servers read it as "-", so X_Qits_User
+		// would pass as X-Qits-User.
+		if lower == "forwarded" || strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-qits-") ||
+			strings.Contains(lower, "_") {
 			delete(h, name)
 		}
 	}

@@ -330,6 +330,12 @@ func TestAmbiguousPathsAnswer400(t *testing.T) {
 		"/onboarding/api/redeem//x",
 		"/onboarding/api/redeem/./x",
 		"/onboarding/api/redeem/a%00b",
+		"/onboarding/api/redeem/%252e%252e/%252e%252e/q",
+		"/onboarding/api/redeem/%25%32%66",
+		"/onboarding/api/redeem/a%25b",
+		"/onboarding/api/redeem/%c0%ae%c0%ae/x",
+		"/onboarding/api/redeem/%e0%80%ae",
+		"/onboarding/api/redeem/%ff",
 	} {
 		if got := e.raw(t, p); got != http.StatusBadRequest {
 			t.Errorf("%s answered %d, want 400", p, got)

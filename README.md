@@ -167,11 +167,14 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
 
 - The longest claimed prefix on a segment boundary wins. The path goes on unchanged. A path the
   service could read as another path answers 400 and never reaches it: dot or empty segments, any
-  `;` (so `/a/..;/x`; the claim grammar holds none), a backslash, a control byte, and an encoded
-  slash or backslash (`%2F`, `%5C`).
+  `;` (so `/a/..;/x`; the claim grammar holds none), a backslash, a control byte, an encoded
+  slash or backslash (`%2F`, `%5C`), an encoded `%` (`%25`, so no double encoding such as
+  `%252e`), and bytes that are not valid UTF-8 (so no overlong forms such as `%c0%ae`).
 - Sessions of one principal on one prefix take turns.
 - The service gets `Host: <QITS_PUBLIC_HOST>`, never the Host the client sent.
-- Removed from the public request: `Forwarded`, every `X-Forwarded-*` and every `X-Qits-*` header.
+- Removed from the public request: `Forwarded`, every `X-Forwarded-*` and every `X-Qits-*` header,
+  every header whose name holds `_` (some servers read `X_Qits_User` as `X-Qits-User`), and every
+  request trailer.
   Added: `X-Forwarded-Proto: https`, `X-Forwarded-Host: <QITS_PUBLIC_HOST>`,
   `X-Qits-Public-Prefix: <prefix>`, `Forwarded: for="_swarm-ingress";proto=https`. The client
   address is swarm's ingress address (qits-2797).

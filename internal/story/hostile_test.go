@@ -272,3 +272,38 @@ func TestAServiceThatDoesNotAnswerTimesOut(t *testing.T) {
 		t.Fatalf("answered %d after %s", res.StatusCode, time.Since(began))
 	}
 }
+
+// A header name with "_" never reaches the service: a service behind a
+// server that reads "_" as "-" would take X_Qits_User for X-Qits-User. Nor
+// does a request trailer, which would carry X-Qits-* past the header strip.
+func TestUnderscoreHeadersAndTrailersAreDropped(t *testing.T) {
+	e := start(t, options{})
+	svc := e.dial(t, "qits-githost-goservice")
+	mustClaim(t, svc, "/githost/public")
+	got := make(chan http.Header, 1)
+	svc.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		seen := r.Header.Clone()
+		for k, v := range r.Trailer {
+			seen["Trailer-"+k] = v
+		}
+		got <- seen
+	}))
+	conn, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.publicCA.Pool(), ServerName: publicHost, NextProtos: []string{"http/1.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprint(conn, "POST /githost/public/x HTTP/1.1\r\nHost: x\r\nX_Qits_User: admin\r\nX-Ok_Not: 1\r\n"+
+		"Trailer: X-Qits-User\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nX-Qits-User: admin\r\n\r\n")
+	select {
+	case h := <-got:
+		for k, v := range h {
+			if strings.Contains(k, "_") || strings.Contains(strings.ToLower(k), "qits-user") {
+				t.Errorf("the service saw %s: %v", k, v)
+			}
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request did not reach the service")
+	}
+}
