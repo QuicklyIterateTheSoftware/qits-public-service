@@ -8,6 +8,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -107,6 +108,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		h.give(sess, source)
+		if errors.Is(err, routing.ErrStreamsFull) {
+			h.streamsFull(sess)
+			full = true
+			break
+		}
 		h.Registry.Remove(sess)
 		if prefix, sess, ok = h.Registry.Pick(p); !ok {
 			break

@@ -8,6 +8,7 @@
 package routing
 
 import (
+	"errors"
 	"net"
 	"regexp"
 	"strings"
@@ -73,6 +74,10 @@ func Candidates(path string) []string {
 	}
 	return out
 }
+
+// ErrStreamsFull is what Session.Open says when the session, or all
+// sessions together, hold as many streams as they may. The session stays.
+var ErrStreamsFull = errors.New("too many open streams")
 
 // Session is one registered connection of a claiming service.
 type Session struct {

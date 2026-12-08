@@ -169,6 +169,24 @@ func (h *Handler) refused(sess *routing.Session, maxAll, maxSess, maxSource int)
 	}
 }
 
+// streamsFull logs, at most once per 10 s, a request refused because the
+// session holds as many yamux streams as it may: streams its service left
+// open count until they time out.
+func (h *Handler) streamsFull(sess *routing.Session) {
+	s := &h.slots
+	s.mu.Lock()
+	warn := time.Since(s.lastWarn) >= 10*time.Second
+	if warn {
+		s.lastWarn = time.Now()
+	}
+	s.mu.Unlock()
+	h.Stats.StreamRefused()
+	if warn {
+		h.log().Warn("too many open streams; answered 503", "event", "refused", "reason", "too-many-open-streams",
+			"session", sess.ID, "serial", sess.Serial)
+	}
+}
+
 func (h *Handler) give(sess *routing.Session, source string) {
 	s := &h.slots
 	s.mu.Lock()

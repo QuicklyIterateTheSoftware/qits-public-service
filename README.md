@@ -77,7 +77,7 @@ ruling of 2026-12-08). Every line has `event` where an operator needs to find it
 | `registered` | INFO | a claim is granted | `principal`, `instance`, `serial`, `service`, `version`, `prefixes`, `session` |
 | `handover` | INFO | a task of an application joins a prefix another of its tasks holds | `principal`, `prefix`, `from`, `to` (instances), `fromSerial`, `toSerial` |
 | `refused` | WARN | a claim is refused | `reason` (`not-declared`, `held-by-other`, `reserved`, `draining`), `principal`, `instance`, `serial`, `prefix` |
-| `refused` | WARN | a registration is closed before yamux, or a session ends with no claim | `reason` (`bad-identity`, `too-many-sessions`, `too-many-sessions-of-principal`, `no-claim`), `principal`, `serial` |
+| `refused` | WARN | a registration is closed before yamux, or a session ends with no claim or by the frame guard | `reason` (`bad-identity`, `too-many-sessions`, `too-many-sessions-of-principal`, `no-claim`, `ping-flood`, `stream-opened`), `principal`, `serial` |
 | `refused` | INFO, limited per address | a registration handshake fails | `reason: handshake`, `remote`, `error` |
 | `release` | INFO | a service releases its prefixes | `principal`, `instance`, `serial` |
 | `session-end` | INFO | a session ends | `principal`, `instance`, `serial`, `service` |
@@ -142,8 +142,13 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
 - A claim may carry `"instance"`, the task's host name (the client libraries send it); without it
   the certificate's serial stands for the task. It tells a hand-over from a second session.
 - yamux: the service is the yamux client. The first stream it opens is the control stream, JSON
-  lines. Any later stream it opens is closed. Every stream qits-public opens is one HTTP/1.1
-  request.
+  lines. Every stream qits-public opens is one HTTP/1.1 request. A frame guard reads the service's
+  yamux frames before yamux does and ends the whole session (logged `refused`) when the service
+  opens a second stream (`stream-opened`), or sends pings faster than 8 at once and then one per
+  second (`ping-flood`; yamux starts a goroutine for every ping it answers). A stream the service
+  leaves open after its request ended is dropped 5 s later; it counts against the stream caps
+  until then: 32 per session and 128 in all, twice the forwarding caps. Past a stream cap a request
+  answers 503 and the session stays.
 - Control stream, service to qits-public: `{"op":"claim","prefixes":["/a"],"service":"<app>","version":"<calver>","instance":"<host name>"}`,
   `{"op":"release"}`.
 - qits-public to service: `{"op":"claimed","prefixes":[...],"task":"<task id>"}`,

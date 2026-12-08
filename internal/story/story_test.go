@@ -75,6 +75,7 @@ type options struct {
 	queueWait, maxDuration     time.Duration
 	minRate                    int64
 	sharedSources              bool
+	streamCloseTimeout         time.Duration
 }
 
 func start(t *testing.T, o options) *env {
@@ -92,7 +93,8 @@ func start(t *testing.T, o options) *env {
 	registry := routing.NewRegistry()
 	registry.SetTable(1, table.Granted)
 	reg := &register.Server{Registry: registry, Table: table, TaskID: "task-1", Log: o.log,
-		FirstClaimTimeout: o.firstClaim, MaxSessions: o.maxSessions, MaxSessionsPerPrincipal: o.maxPerPrincipal}
+		FirstClaimTimeout: o.firstClaim, MaxSessions: o.maxSessions, MaxSessionsPerPrincipal: o.maxPerPrincipal,
+		MaxStreams: 2 * o.maxRequests, MaxStreamsPerSession: 2 * o.maxPerSession, StreamCloseTimeout: o.streamCloseTimeout}
 
 	certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), o.publicCA.Server(t, "*.qits.example.test"))
 	certs := certsource.NewFileSource(certFile, keyFile)

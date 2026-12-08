@@ -74,6 +74,15 @@ type Server struct {
 	// default, never no limit.
 	MaxSessions             int
 	MaxSessionsPerPrincipal int
+	// MaxStreams caps the streams qits-public holds open in all sessions
+	// together (default 128), MaxStreamsPerSession those of one session
+	// (default 32); the control streams do not count. A stream the request
+	// is done with but the service has not closed still counts, until
+	// StreamCloseTimeout (default 5 s) ends it. Set them to twice the
+	// forwarding caps: room for the running requests and as many ending.
+	MaxStreams           int
+	MaxStreamsPerSession int
+	StreamCloseTimeout   time.Duration
 
 	mu       sync.Mutex
 	conns    map[*routing.Session]*conn
@@ -155,6 +164,10 @@ const (
 	NoClaim             = "no-claim"
 	TooManySessions     = "too-many-sessions"
 	TooManyForPrincipal = "too-many-sessions-of-principal"
+	// PingFlood and StreamOpened end a session that sends pings faster
+	// than a keepalive does, or opens a stream of its own.
+	PingFlood    = "ping-flood"
+	StreamOpened = "stream-opened"
 )
 
 func (s *Server) firstClaimTimeout() time.Duration {
@@ -205,6 +218,18 @@ func (s *Server) count() int {
 	return s.total
 }
 
+// guarded logs why the frame guard ended a session, if it did.
+func (s *Server) guarded(g *guard, session, principal, serial string) {
+	switch g.Reason() {
+	case PingFlood:
+		s.log().Warn("ended a session that sent pings too fast", "event", "refused", "reason", PingFlood,
+			"session", session, "principal", principal, "serial", serial)
+	case StreamOpened:
+		s.log().Warn("ended a session that opened a stream of its own", "event", "refused", "reason", StreamOpened,
+			"session", session, "principal", principal, "serial", serial)
+	}
+}
+
 func (s *Server) timeout() time.Duration {
 	if s.HandshakeTimeout > 0 {
 		return s.HandshakeTimeout
@@ -240,8 +265,8 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 	}
 	defer s.unreserve(principal)
 
-	ycfg := yamuxConfig()
-	ys, err := yamux.Server(tc, ycfg)
+	g := newGuard(tc)
+	ys, err := yamux.Server(g, s.yamuxConfig())
 	if err != nil {
 		_ = tc.Close()
 		return
@@ -251,17 +276,14 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 	timer.Stop()
 	if err != nil {
 		_ = ys.Close()
+		s.guarded(g, "", principal, serial)
 		return
 	}
-	// Every later stream the service opens is refused: only qits-public
-	// opens streams.
+	// Only qits-public opens streams. The guard ends the session on the
+	// first stream the service opens; this is the second line.
 	go func() {
-		for {
-			st, err := ys.AcceptStream()
-			if err != nil {
-				return
-			}
-			_ = st.Close()
+		if _, err := ys.AcceptStream(); err == nil {
+			_ = ys.Close()
 		}
 	}()
 
@@ -270,6 +292,9 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		Principal: principal,
 		Serial:    serial,
 		Open: func() (net.Conn, error) {
+			if !s.streamRoom(ys) {
+				return nil, routing.ErrStreamsFull
+			}
 			st, err := ys.OpenStream()
 			if err != nil {
 				return nil, err
@@ -296,6 +321,7 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		delete(s.conns, sess)
 		s.mu.Unlock()
 		_ = ys.Close()
+		s.guarded(g, sess.ID, sess.Principal, sess.Serial)
 		l := sess.Label()
 		s.log().Info("a claiming session ended", "event", "session-end", "session", sess.ID,
 			"principal", sess.Principal, "instance", l.Instance, "serial", sess.Serial, "service", l.Service)
@@ -493,10 +519,37 @@ func unique(in []string) []string {
 // the requests a session may carry. Streams open in seconds, and a stream
 // qits-public closed whose service keeps sending is reset after 30 s, not 5
 // minutes.
-func yamuxConfig() *yamux.Config {
+func (s *Server) yamuxConfig() *yamux.Config {
 	c := yamux.DefaultConfig()
 	c.LogOutput = io.Discard
 	c.StreamOpenTimeout = 10 * time.Second
-	c.StreamCloseTimeout = 30 * time.Second
+	c.StreamCloseTimeout = 5 * time.Second
+	if s.StreamCloseTimeout > 0 {
+		c.StreamCloseTimeout = s.StreamCloseTimeout
+	}
 	return c
+}
+
+// streamRoom tells whether ys may open one more stream: below the cap of
+// one session and of all sessions together. A stream counts from its open
+// until yamux drops it, so a stream the service leaves open still counts.
+func (s *Server) streamRoom(ys *yamux.Session) bool {
+	maxAll, maxOne := s.MaxStreams, s.MaxStreamsPerSession
+	if maxAll <= 0 {
+		maxAll = 128
+	}
+	if maxOne <= 0 {
+		maxOne = 32
+	}
+	// NumStreams counts the control stream too.
+	if ys.NumStreams()-1 >= maxOne {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	total := 0
+	for _, c := range s.conns {
+		total += c.yamux.NumStreams() - 1
+	}
+	return total < maxAll
 }

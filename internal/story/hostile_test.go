@@ -1,11 +1,131 @@
 package story_test
 
 import (
+	"bytes"
+	"crypto/tls"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"runtime"
 	"sync"
 	"testing"
+	"time"
 
+	"qits.wohlben.eu/qits-public-service/internal/register"
 	"qits.wohlben.eu/qits-public-service/internal/testclient"
 )
+
+// rawSession dials as a registered application and returns the TLS
+// connection, on which a test writes yamux frames by hand.
+func (e *env) rawSession(t *testing.T, name string) *tls.Conn {
+	t.Helper()
+	c, err := tls.Dial("tcp", e.addr, &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: e.publicCA.Pool(),
+		ServerName: publicHost, Certificates: []tls.Certificate{e.anchors.Application(t, envName, name)},
+		NextProtos: []string{register.ALPN}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+// frame is one yamux header: version 0, type, flags, stream id, length.
+func frame(typ uint8, flags uint16, id, length uint32) []byte {
+	h := make([]byte, 12)
+	h[1] = typ
+	binary.BigEndian.PutUint16(h[2:], flags)
+	binary.BigEndian.PutUint32(h[4:], id)
+	binary.BigEndian.PutUint32(h[8:], length)
+	return h
+}
+
+const (
+	yamuxData, yamuxWindow, yamuxPing = 0, 1, 2
+	yamuxSYN                          = 1
+)
+
+// ended reads c until it fails and tells whether that happened within d.
+func ended(c *tls.Conn, d time.Duration) bool {
+	done := make(chan struct{})
+	go func() { _, _ = io.Copy(io.Discard, c); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
+// waitEvent waits until lines holds an event with the reason.
+func waitEvent(lines *logLines, event, reason string, d time.Duration) bool {
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		for _, l := range lines.events(event) {
+			if l["reason"] == reason {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Each ping a service sends made yamux start a goroutine. A flood of pings
+// ends the session; the goroutines do not pile up.
+func TestAPingFloodEndsTheSession(t *testing.T) {
+	lines := &logLines{}
+	e := start(t, options{log: slog.New(slog.NewJSONHandler(lines, nil))})
+	c := e.rawSession(t, "qits-onboarding-service")
+	base := runtime.NumGoroutine()
+	var buf bytes.Buffer
+	buf.Write(frame(yamuxWindow, yamuxSYN, 1, 0))
+	for i := range 5000 {
+		buf.Write(frame(yamuxPing, yamuxSYN, 0, uint32(i)))
+	}
+	_ = c.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	_, _ = c.Write(buf.Bytes())
+	if !ended(c, 2*time.Second) {
+		t.Fatal("a ping flood did not end the session")
+	}
+	if n := runtime.NumGoroutine(); n > base+200 {
+		t.Fatalf("goroutines %d -> %d", base, n)
+	}
+	if !waitEvent(lines, "refused", register.PingFlood, 2*time.Second) {
+		t.Fatalf("no refused line with reason %s: %v", register.PingFlood, lines.events("refused"))
+	}
+}
+
+// A few pings, as a keepalive sends them, keep the session.
+func TestAFewPingsKeepTheSession(t *testing.T) {
+	e := start(t, options{})
+	c := e.rawSession(t, "qits-onboarding-service")
+	var buf bytes.Buffer
+	buf.Write(frame(yamuxWindow, yamuxSYN, 1, 0))
+	for i := range 4 {
+		buf.Write(frame(yamuxPing, yamuxSYN, 0, uint32(i)))
+	}
+	_, _ = c.Write(buf.Bytes())
+	if ended(c, 500*time.Millisecond) {
+		t.Fatal("four pings ended the session")
+	}
+}
+
+// Only qits-public opens streams. The first stream a service opens after
+// its control stream ends the whole session, before yamux buffers its data.
+func TestAStreamTheServiceOpensEndsTheSession(t *testing.T) {
+	lines := &logLines{}
+	e := start(t, options{log: slog.New(slog.NewJSONHandler(lines, nil))})
+	c := e.rawSession(t, "qits-onboarding-service")
+	_, _ = c.Write(frame(yamuxWindow, yamuxSYN, 1, 0))
+	data := make([]byte, 64<<10)
+	_, _ = c.Write(append(frame(yamuxData, yamuxSYN, 3, uint32(len(data))), data...))
+	if !ended(c, 2*time.Second) {
+		t.Fatal("a stream the service opened did not end the session")
+	}
+	if !waitEvent(lines, "refused", register.StreamOpened, 2*time.Second) {
+		t.Fatalf("no refused line with reason %s: %v", register.StreamOpened, lines.events("refused"))
+	}
+}
 
 // Two tasks of one application claim the same prefix again and again: the
 // hand-over check reads the other session's names while that session's own
@@ -28,4 +148,77 @@ func TestRepeatedClaimsOfTwoTasksDoNotRace(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// halfCloser is a raw claiming service: it claims prefix, answers every
+// stream qits-public opens with an empty 200, and never closes its side of
+// a stream.
+func (e *env) halfCloser(t *testing.T, name, prefix string) {
+	t.Helper()
+	c := e.rawSession(t, name)
+	var mu sync.Mutex
+	send := func(b []byte) {
+		mu.Lock()
+		defer mu.Unlock()
+		_, _ = c.Write(b)
+	}
+	line := []byte(fmt.Sprintf(`{"op":"claim","prefixes":[%q]}`+"\n", prefix))
+	send(append(frame(yamuxData, yamuxSYN, 1, uint32(len(line))), line...))
+	claimed := make(chan struct{})
+	go func() {
+		answered := map[uint32]bool{}
+		h := make([]byte, 12)
+		for {
+			if _, err := io.ReadFull(c, h); err != nil {
+				return
+			}
+			typ, flags := h[1], binary.BigEndian.Uint16(h[2:])
+			id, length := binary.BigEndian.Uint32(h[4:]), binary.BigEndian.Uint32(h[8:])
+			var body []byte
+			if typ == yamuxData && length > 0 {
+				body = make([]byte, length)
+				if _, err := io.ReadFull(c, body); err != nil {
+					return
+				}
+			}
+			switch {
+			case id == 1 && bytes.Contains(body, []byte(`"claimed"`)):
+				close(claimed)
+			case id != 0 && id%2 == 0 && flags&yamuxSYN != 0:
+				send(frame(yamuxWindow, 2, id, 0)) // ACK
+			case id != 0 && id%2 == 0 && len(body) > 0 && !answered[id]:
+				answered[id] = true
+				res := []byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+				send(append(frame(yamuxData, 0, id, uint32(len(res))), res...))
+			}
+		}
+	}()
+	select {
+	case <-claimed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the raw service's claim was not granted")
+	}
+}
+
+// A service that never closes its side of a stream leaves the stream open
+// in yamux, with its buffer, after the request ended. Such streams count
+// against the session's stream cap until StreamCloseTimeout ends them: past
+// the cap a request answers 503, the route stays, and later requests pass.
+func TestStreamsAServiceLeavesOpenAreCapped(t *testing.T) {
+	e := start(t, options{maxRequests: 2, maxPerSession: 2, queueWait: 100 * time.Millisecond,
+		streamCloseTimeout: 500 * time.Millisecond})
+	e.halfCloser(t, "qits-githost-goservice", "/githost/public")
+	codes := []int{}
+	for range 6 {
+		res, _ := e.get(t, "/githost/public/x", nil)
+		codes = append(codes, res.StatusCode)
+	}
+	want := []int{200, 200, 200, 200, 503, 503}
+	if fmt.Sprint(codes) != fmt.Sprint(want) {
+		t.Fatalf("codes %v, want %v: streams the service left open are not capped at twice the requests", codes, want)
+	}
+	time.Sleep(time.Second)
+	if res, _ := e.get(t, "/githost/public/x", nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("after the close timeout: %d", res.StatusCode)
+	}
 }
