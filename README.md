@@ -121,6 +121,7 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   `;` (so `/a/..;/x`; the claim grammar holds none), a backslash, a control byte, and an encoded
   slash or backslash (`%2F`, `%5C`).
 - Sessions of one principal on one prefix take turns.
+- The service gets `Host: <QITS_PUBLIC_HOST>`, never the Host the client sent.
 - Removed from the public request: `Forwarded`, every `X-Forwarded-*` and every `X-Qits-*` header.
   Added: `X-Forwarded-Proto: https`, `X-Forwarded-Host: <QITS_PUBLIC_HOST>`,
   `X-Qits-Public-Prefix: <prefix>`, `Forwarded: for="_swarm-ingress";proto=https`. The client
@@ -172,7 +173,7 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_PUBLIC_CLAIM_TABLE` | required, set by the deployer | The claim table, JSON of contract C2. |
 | `QITS_TRUST_ANCHORS` | required, set by the deployer | The platform's anchors, PEM CA certificates. |
 | `QITS_PUBLIC_DRAIN_TIMEOUT` | `110s` | How long SIGTERM lets running public requests finish (inside the 2 m `stop_grace_period`). |
-| `QITS_PUBLIC_HOST` | `public.qits.<QITS_DOMAIN>` | Sent as `X-Forwarded-Host`. |
+| `QITS_PUBLIC_HOST` | `public.qits.<QITS_DOMAIN>` | Sent as `Host` and `X-Forwarded-Host`. |
 | `QITS_PUBLIC_HOLD_WINDOW`, `QITS_PUBLIC_HOLD_MAX` | `30s`, `10s` | The hold of a new task. |
 | `QITS_PUBLIC_TASK_ID` | the host name | Names this task in `claimed`. |
 | `QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY` | `24h10m` | The longest window of a registering client certificate. |

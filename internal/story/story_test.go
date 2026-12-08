@@ -160,6 +160,10 @@ func (e *env) get(t *testing.T, path string, header http.Header) (*http.Response
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodGet, e.publicURL+path, nil)
 	for k, v := range header {
+		if k == "Host" {
+			req.Host = v[0]
+			continue
+		}
 		req.Header[k] = v
 	}
 	res, err := e.public.Do(req)
@@ -182,6 +186,7 @@ func echo(name string) http.Handler {
 type echoed struct {
 	ServedBy string              `json:"served-by"`
 	Path     string              `json:"path"`
+	Host     string              `json:"host"`
 	Header   map[string][]string `json:"header"`
 }
 
@@ -201,6 +206,7 @@ func TestAClaimedPathAnswers(t *testing.T) {
 		"X-Qits-User":       {"admin"},
 		"X-Qits-Roles":      {"qits:admin"},
 		"Authorization":     {"Bearer public-token"},
+		"Host":              {"evil.example"},
 	})
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("answered %d: %s", res.StatusCode, body)
@@ -211,6 +217,10 @@ func TestAClaimedPathAnswers(t *testing.T) {
 	}
 	if got.ServedBy != "onboarding" || got.Path != "/onboarding/api/redeem/abc?x=1" {
 		t.Fatalf("served %+v", got)
+	}
+	// The service sees the public name as Host, never what the client sent.
+	if got.Host != publicHost {
+		t.Errorf("Host %q reached the service, want %q", got.Host, publicHost)
 	}
 	want := map[string]string{
 		"X-Forwarded-Proto":    "https",

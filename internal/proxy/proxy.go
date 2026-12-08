@@ -32,7 +32,8 @@ type Handler struct {
 	Registry *routing.Registry
 	// Table is the claim table held, for the hold of a new task.
 	Table func() *claims.Table
-	// PublicHost is X-Forwarded-Host: public.qits.<domain>.
+	// PublicHost is the forwarded Host and X-Forwarded-Host:
+	// public.qits.<domain>.
 	PublicHost string
 	// Started is when this task started; HoldWindow after it, a request for
 	// a granted prefix with no session yet waits up to HoldMax for one.
@@ -190,7 +191,9 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = "claim.invalid"
-			pr.Out.Host = pr.In.Host
+			// The public name, never the client's Host: a service must not
+			// build links or decisions on a name the client chose.
+			pr.Out.Host = h.PublicHost
 			strip(pr.Out.Header)
 			pr.Out.Header.Set("X-Forwarded-Proto", "https")
 			pr.Out.Header.Set("X-Forwarded-Host", h.PublicHost)
