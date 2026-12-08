@@ -651,6 +651,9 @@ func TestTheOldestHandshakeIsShed(t *testing.T) {
 		}
 		t.Cleanup(func() { c.Close() })
 		silent = append(silent, c)
+		// Let the server take each one before the next, so "oldest" is the
+		// dial order.
+		time.Sleep(20 * time.Millisecond)
 	}
 	// The five oldest are closed: a read ends at once.
 	for i, c := range silent[:5] {
