@@ -82,6 +82,10 @@ type Session struct {
 	Principal string
 	// Service and Version are what the claim said, for logs.
 	Service, Version string
+	// Instance names the service's task: the claim's instance (its host
+	// name), else the workload certificate's serial. Sessions of one
+	// principal with different instances are a hand-over.
+	Instance string
 	// Open opens a stream to the service: one public request.
 	Open func() (net.Conn, error)
 
@@ -275,6 +279,13 @@ func (r *Registry) Pick(path string) (prefix string, s *Session, ok bool) {
 		return c, list[i], true
 	}
 	return "", nil, false
+}
+
+// Holders are the sessions routed on exactly prefix now.
+func (r *Registry) Holders(prefix string) []*Session {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]*Session(nil), r.routes[prefix]...)
 }
 
 // Prefixes is what s holds now.

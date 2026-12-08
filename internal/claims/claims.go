@@ -87,6 +87,20 @@ func (t *Table) Holder(prefix string) string {
 	return ""
 }
 
+// Declares tells whether the table gives principal any prefix: only such an
+// application may hold a session.
+func (t *Table) Declares(principal string) bool {
+	if t == nil || principal == "" {
+		return false
+	}
+	for _, c := range t.Claims {
+		if c.Principal == principal {
+			return true
+		}
+	}
+	return false
+}
+
 // Granted tells whether the table gives prefix to principal.
 func (t *Table) Granted(principal, prefix string) bool {
 	return t.Holder(prefix) == principal && principal != ""

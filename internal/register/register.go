@@ -45,8 +45,11 @@ type Message struct {
 	Service  string   `json:"service,omitempty"`
 	Version  string   `json:"version,omitempty"`
 	Task     string   `json:"task,omitempty"`
-	Reason   string   `json:"reason,omitempty"`
-	Prefix   string   `json:"prefix,omitempty"`
+	// Instance is the claiming task's own name (its host name), sent in
+	// claim; it tells a hand-over between tasks from a second session.
+	Instance string `json:"instance,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	Prefix   string `json:"prefix,omitempty"`
 }
 
 // Server accepts the claiming services.
@@ -149,7 +152,8 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		_ = tc.Close()
 		return
 	}
-	principal, identityErr := Principal(state.PeerCertificates[0])
+	leaf := state.PeerCertificates[0]
+	principal, identityErr := Principal(leaf)
 
 	ycfg := yamux.DefaultConfig()
 	ycfg.LogOutput = io.Discard
@@ -180,6 +184,7 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 	sess := &routing.Session{
 		ID:        fmt.Sprintf("%s#%d", principal, s.ids.Add(1)),
 		Principal: principal,
+		Instance:  "serial:" + leaf.SerialNumber.Text(16),
 		Open: func() (net.Conn, error) {
 			st, err := ys.OpenStream()
 			if err != nil {
@@ -209,7 +214,8 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		delete(s.conns, sess)
 		s.mu.Unlock()
 		_ = ys.Close()
-		s.log().Info("a claiming session ended", "session", sess.ID, "service", sess.Service)
+		s.log().Info("a claiming session ended", "event", "session-end", "session", sess.ID,
+			"principal", sess.Principal, "instance", sess.Instance, "service", sess.Service)
 	}()
 
 	go func() {
@@ -231,7 +237,8 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 			}
 		case "release":
 			s.Registry.Release(sess)
-			s.log().Info("a claiming session released its prefixes", "session", sess.ID, "service", sess.Service)
+			s.log().Info("a claiming session released its prefixes", "event", "release", "session", sess.ID,
+				"principal", sess.Principal, "instance", sess.Instance)
 		default:
 			s.log().Info("an unknown control op; ignored", "session", sess.ID, "op", m.Op)
 		}
@@ -242,11 +249,20 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 func (s *Server) claim(c *conn, m Message) bool {
 	sess := c.session
 	if c.identity != "" {
-		s.log().Warn("refused a claim: the certificate names no application principal", "reason", c.identity)
+		s.log().Warn("refused a claim: the certificate names no application principal", "event", "refused",
+			"reason", routing.BadIdentity, "detail", c.identity, "session", sess.ID)
 		_ = c.send(Message{Op: "refused", Reason: routing.BadIdentity})
 		return false
 	}
 	sess.Service, sess.Version = m.Service, m.Version
+	if m.Instance != "" {
+		sess.Instance = m.Instance
+	}
+	if !s.Table.Declares(sess.Principal) {
+		// An application with no public path in the table holds no session.
+		s.refuse(c, routing.NotDeclared, firstOr(m.Prefixes))
+		return false
+	}
 	prefixes := unique(m.Prefixes)
 	for _, p := range prefixes {
 		if routing.IsReserved(p) {
@@ -279,16 +295,43 @@ func (s *Server) claim(c *conn, m Message) bool {
 		}
 		return s.refuse(c, reason, refused)
 	}
-	s.log().Info("a service claimed prefixes", "session", sess.ID, "service", sess.Service,
+	s.log().Info("a service claimed prefixes", "event", "registered", "session", sess.ID,
+		"principal", sess.Principal, "instance", sess.Instance, "service", sess.Service,
 		"version", sess.Version, "prefixes", strings.Join(prefixes, ","))
+	s.handOver(sess, prefixes)
 	if prefixes == nil {
 		prefixes = []string{}
 	}
 	return c.send(Message{Op: "claimed", Prefixes: prefixes, Task: s.TaskID}) == nil
 }
 
+// handOver logs, once per prefix, a session that joins a prefix another task
+// of the same application holds: a hand-over from one task of a service to another. A
+// session of another principal never gets this far (held-by-other).
+func (s *Server) handOver(sess *routing.Session, prefixes []string) {
+	for _, p := range prefixes {
+		for _, other := range s.Registry.Holders(p) {
+			if other == sess || other.Principal != sess.Principal || other.Instance == sess.Instance {
+				continue
+			}
+			s.log().Info("a hand-over: another task of the application joined a held prefix", "event", "handover",
+				"principal", sess.Principal, "prefix", p, "from", other.Instance, "to", sess.Instance,
+				"fromSession", other.ID, "toSession", sess.ID)
+			break
+		}
+	}
+}
+
+func firstOr(prefixes []string) string {
+	if len(prefixes) == 0 {
+		return ""
+	}
+	return prefixes[0]
+}
+
 func (s *Server) refuse(c *conn, reason, prefix string) bool {
-	s.log().Warn("refused a claim", "session", c.session.ID, "service", c.session.Service, "reason", reason, "prefix", prefix)
+	s.log().Warn("refused a claim", "event", "refused", "session", c.session.ID, "principal", c.session.Principal,
+		"instance", c.session.Instance, "service", c.session.Service, "reason", reason, "prefix", prefix)
 	return c.send(Message{Op: "refused", Reason: reason, Prefix: prefix}) == nil
 }
 

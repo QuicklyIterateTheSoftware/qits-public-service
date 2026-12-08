@@ -24,11 +24,12 @@ import (
 
 // Client is one session to one qits-public task.
 type Client struct {
-	Session *yamux.Session
-	control net.Conn
-	replies chan register.Message
-	server  *http.Server
-	served  chan struct{}
+	instance string
+	Session  *yamux.Session
+	control  net.Conn
+	replies  chan register.Message
+	server   *http.Server
+	served   chan struct{}
 
 	mu      sync.Mutex
 	revoked []register.Message
@@ -42,6 +43,10 @@ type Options struct {
 	ServerName string
 	// ALPN overrides the protocol offered; default qits-public/1.
 	ALPN []string
+	// Chain is sent after Cert's own certificate (an intermediate).
+	Chain [][]byte
+	// Instance is sent in claim as the task's name.
+	Instance string
 }
 
 // Dial connects, opens the control stream and starts reading it.
@@ -55,7 +60,7 @@ func Dial(t testing.TB, o Options) (*Client, error) {
 		MinVersion:   tls.VersionTLS13,
 		RootCAs:      o.Roots,
 		ServerName:   o.ServerName,
-		Certificates: []tls.Certificate{o.Cert},
+		Certificates: []tls.Certificate{withChain(o.Cert, o.Chain)},
 		NextProtos:   alpn,
 	})
 	if err != nil {
@@ -71,7 +76,7 @@ func Dial(t testing.TB, o Options) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{Session: sess, control: control, replies: make(chan register.Message, 16), served: make(chan struct{})}
+	c := &Client{instance: o.Instance, Session: sess, control: control, replies: make(chan register.Message, 16), served: make(chan struct{})}
 	go c.read()
 	t.Cleanup(func() { _ = sess.Close() })
 	return c, nil
@@ -110,7 +115,7 @@ func (c *Client) send(m register.Message) error {
 
 // Claim sends a claim and returns the answer.
 func (c *Client) Claim(prefixes ...string) (register.Message, error) {
-	if err := c.send(register.Message{Op: "claim", Prefixes: prefixes, Service: "test", Version: "0"}); err != nil {
+	if err := c.send(register.Message{Op: "claim", Prefixes: prefixes, Service: "test", Version: "0", Instance: c.instance}); err != nil {
 		return register.Message{}, err
 	}
 	select {
@@ -194,4 +199,12 @@ func (c *Client) Release(ctx context.Context) error {
 	}
 	_ = c.Session.Close()
 	return err
+}
+
+func withChain(c tls.Certificate, chain [][]byte) tls.Certificate {
+	if len(chain) == 0 || len(c.Certificate) == 0 {
+		return c
+	}
+	c.Certificate = append([][]byte{c.Certificate[0]}, chain...)
+	return c
 }

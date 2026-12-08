@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -25,6 +26,7 @@ import (
 
 	"qits.wohlben.eu/qits-public-service/internal/certsource"
 	"qits.wohlben.eu/qits-public-service/internal/claims"
+	"qits.wohlben.eu/qits-public-service/internal/config"
 	"qits.wohlben.eu/qits-public-service/internal/proxy"
 	"qits.wohlben.eu/qits-public-service/internal/register"
 	"qits.wohlben.eu/qits-public-service/internal/routing"
@@ -60,6 +62,8 @@ type options struct {
 	addr string
 	// publicCA and anchors reuse the CAs of an earlier task.
 	publicCA, anchors *testpki.CA
+	// log receives the registration's log lines.
+	log *slog.Logger
 }
 
 func start(t *testing.T, o options) *env {
@@ -76,7 +80,7 @@ func start(t *testing.T, o options) *env {
 	table := &claims.Table{Version: 1, Claims: o.claims}
 	registry := routing.NewRegistry()
 	registry.SetTable(1, table.Granted)
-	reg := &register.Server{Registry: registry, Table: table, TaskID: "task-1"}
+	reg := &register.Server{Registry: registry, Table: table, TaskID: "task-1", Log: o.log}
 
 	certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), o.publicCA.Server(t, "*.qits.example.test"))
 	certs := certsource.NewFileSource(certFile, keyFile)
@@ -97,7 +101,8 @@ func start(t *testing.T, o options) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	front := &server.Front{Certs: certs, Anchors: o.anchors.Pool(), RegisterALPN: register.ALPN, Register: reg.ServeConn}
+	front := &server.Front{Certs: certs, Anchors: o.anchors.Pool(), RegisterALPN: register.ALPN, Register: reg.ServeConn,
+		MaxClientValidity: config.DefaultMaxClientValidity}
 	srv := server.Public("", handler, certs)
 	go front.Serve(ln, srv)
 	e := &env{
@@ -123,9 +128,16 @@ func (e *env) stop() {
 // dial connects a claiming service of the application name.
 func (e *env) dial(t *testing.T, name string) *testclient.Client {
 	t.Helper()
+	return e.dialAs(t, name, "")
+}
+
+// dialAs connects a claiming service of the application name from the task
+// instance.
+func (e *env) dialAs(t *testing.T, name, instance string) *testclient.Client {
+	t.Helper()
 	c, err := testclient.Dial(t, testclient.Options{
 		Addr: e.addr, Cert: e.anchors.Application(t, envName, name),
-		Roots: e.publicCA.Pool(), ServerName: publicHost,
+		Roots: e.publicCA.Pool(), ServerName: publicHost, Instance: instance,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -643,7 +655,6 @@ func TestHeadersThatActOnTheWholeOriginAreDropped(t *testing.T) {
 	}
 }
 
-
 // Criterion 6: an unclaimed path answers 404; a path whose claimer stopped
 // answers 503 with Retry-After, also on a task started after the claimer
 // stopped: the handed-over table, not a live session, says the path is
@@ -753,5 +764,90 @@ func TestAStoppingTaskSaysGoawayAndTheClaimMovesOn(t *testing.T) {
 	close(finish)
 	if got := <-running; got != "200 served" {
 		t.Fatalf("the request running on the stopping task: %s", got)
+	}
+}
+
+// An application with no prefix in the table holds no session, even with a
+// good workload certificate: its claim is refused and the session ends.
+func TestAnApplicationOutsideTheTableHoldsNoSession(t *testing.T) {
+	e := start(t, options{})
+	c := e.dial(t, "qits-stranger-service")
+	m, err := c.Claim("/stranger")
+	if err != nil || m.Op != "refused" || m.Reason != routing.NotDeclared {
+		t.Fatalf("%+v %v", m, err)
+	}
+	select {
+	case <-c.Session.CloseChan():
+	case <-time.After(3 * time.Second):
+		t.Fatal("the session stayed open")
+	}
+}
+
+// logLines is a JSON log sink a test reads.
+type logLines struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (l *logLines) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *logLines) events(event string) []map[string]any {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []map[string]any
+	for _, line := range strings.Split(l.buf.String(), "\n") {
+		var m map[string]any
+		if json.Unmarshal([]byte(line), &m) == nil && m["event"] == event {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// A second task of the same application joining a held prefix is a
+// hand-over, logged at INFO; a second session of the same task is not; a
+// session of another application is refused and logged at WARN with its
+// reason. Every registration and session end is one line.
+func TestHandOversAndRefusalsAreLogged(t *testing.T) {
+	lines := &logLines{}
+	e := start(t, options{log: slog.New(slog.NewJSONHandler(lines, nil))})
+	a := e.dialAs(t, "qits-githost-goservice", "task-a")
+	a.Serve(echo("a"))
+	mustClaim(t, a, "/githost/public")
+	again := e.dialAs(t, "qits-githost-goservice", "task-a")
+	again.Serve(echo("a"))
+	mustClaim(t, again, "/githost/public")
+	if h := lines.events("handover"); len(h) != 0 {
+		t.Fatalf("a second session of one task logged a hand-over: %v", h)
+	}
+	b := e.dialAs(t, "qits-githost-goservice", "task-b")
+	b.Serve(echo("b"))
+	mustClaim(t, b, "/githost/public")
+	h := lines.events("handover")
+	if len(h) != 1 || h[0]["level"] != "INFO" || h[0]["from"] != "task-a" || h[0]["to"] != "task-b" || h[0]["prefix"] != "/githost/public" {
+		t.Fatalf("hand-over lines: %v", h)
+	}
+	thief := e.dialAs(t, "qits-onboarding-service", "task-x")
+	if m, _ := thief.Claim("/githost/public"); m.Reason != routing.HeldByOther {
+		t.Fatalf("%+v", m)
+	}
+	r := lines.events("refused")
+	if len(r) != 1 || r[0]["level"] != "WARN" || r[0]["reason"] != routing.HeldByOther || r[0]["principal"] != onboarding {
+		t.Fatalf("refusal lines: %v", r)
+	}
+	if reg := lines.events("registered"); len(reg) != 3 {
+		t.Fatalf("registration lines: %v", reg)
+	}
+	_ = b.Session.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for len(lines.events("session-end")) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("no session-end line")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

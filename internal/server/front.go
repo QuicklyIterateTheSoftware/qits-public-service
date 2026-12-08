@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"qits.wohlben.eu/qits-public-service/internal/certsource"
+	"qits.wohlben.eu/qits-public-service/internal/stats"
 )
 
 // Front is the one public listener (:8443, published as 443). A client that
@@ -32,6 +34,17 @@ type Front struct {
 	// Register takes a registration connection, its handshake done, and
 	// returns when the session ends.
 	Register func(*tls.Conn)
+	// MaxClientValidity is the longest validity window (NotAfter minus
+	// NotBefore) a registering client certificate may have: the workload
+	// certificate's lifetime plus a margin. A longer certificate under an
+	// anchor (a 7-day leaf, a hand-made one) is refused. Required.
+	MaxClientValidity time.Duration
+	// Limiter limits failed registration handshakes per source address; nil
+	// limits nothing.
+	Limiter *Limiter
+	// Stats counts failed and limited registration handshakes; nil counts
+	// nothing.
+	Stats *stats.Stats
 	// HandshakeTimeout bounds a TLS handshake (default 10 s).
 	HandshakeTimeout time.Duration
 	Log              *slog.Logger
@@ -42,26 +55,60 @@ type Front struct {
 	closing bool
 }
 
-// TLSConfig is the listener's TLS configuration, chosen per client by the
-// protocols it offers.
-func (f *Front) TLSConfig() *tls.Config {
+// errLimited refuses a registration from an address over its budget of
+// failed handshakes.
+var errLimited = errors.New("too many failed registration handshakes from this address")
+
+// TLSConfig is the listener's TLS configuration for one connection from
+// addr, chosen by the protocols the client offers. registering is set when
+// the client asks for the registration protocol.
+func (f *Front) TLSConfig(addr string, registering *bool) *tls.Config {
 	public := PublicTLS(f.Certs)
 	register := &tls.Config{
-		MinVersion:     tls.VersionTLS13,
-		NextProtos:     []string{f.RegisterALPN},
-		ClientAuth:     tls.RequireAndVerifyClientCert,
-		ClientCAs:      f.Anchors,
-		GetCertificate: f.Certs.GetCertificate,
+		MinVersion:       tls.VersionTLS13,
+		NextProtos:       []string{f.RegisterALPN},
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		ClientCAs:        f.Anchors,
+		GetCertificate:   f.Certs.GetCertificate,
+		VerifyConnection: f.verifyWorkload,
 	}
 	return &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			if slices.Contains(hello.SupportedProtos, f.RegisterALPN) {
-				return register, nil
+			if !slices.Contains(hello.SupportedProtos, f.RegisterALPN) {
+				return public, nil
 			}
-			return public, nil
+			*registering = true
+			if f.Limiter.Blocked(addr) {
+				f.Stats.HandshakeLimited()
+				return nil, errLimited
+			}
+			return register, nil
 		},
 	}
+}
+
+// verifyWorkload holds a registering client certificate, already verified
+// against the anchors, to the shape of a workload certificate: signed by an
+// anchor itself (qits-certificates issues no intermediates) and valid for no
+// longer than a workload certificate lives.
+func (f *Front) verifyWorkload(cs tls.ConnectionState) error {
+	if len(cs.PeerCertificates) == 0 {
+		return errors.New("no client certificate")
+	}
+	leaf := cs.PeerCertificates[0]
+	if f.MaxClientValidity <= 0 {
+		return errors.New("no limit on the client certificate's validity is set")
+	}
+	if window := leaf.NotAfter.Sub(leaf.NotBefore); window > f.MaxClientValidity {
+		return fmt.Errorf("the client certificate is valid for %s, longer than a workload certificate (%s)", window, f.MaxClientValidity)
+	}
+	for _, chain := range cs.VerifiedChains {
+		if len(chain) == 2 {
+			return nil
+		}
+	}
+	return errors.New("the client certificate is not signed by an anchor itself")
 }
 
 // Serve accepts on ln until Close, handing public connections to srv. srv
@@ -74,7 +121,6 @@ func (f *Front) Serve(ln net.Listener, srv *http.Server) error {
 	f.mu.Unlock()
 	srv.TLSConfig = PublicTLS(f.Certs)
 	go func() { _ = srv.Serve(public) }()
-	cfg := f.TLSConfig()
 	for {
 		raw, err := ln.Accept()
 		if err != nil {
@@ -91,7 +137,7 @@ func (f *Front) Serve(ln net.Listener, srv *http.Server) error {
 			}
 			return err
 		}
-		go f.handle(raw, cfg, public)
+		go f.handle(raw, public)
 	}
 }
 
@@ -114,19 +160,39 @@ func (f *Front) log() *slog.Logger {
 	return slog.Default()
 }
 
-func (f *Front) handle(raw net.Conn, cfg *tls.Config, public *chanListener) {
+func (f *Front) handle(raw net.Conn, public *chanListener) {
 	timeout := f.HandshakeTimeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	tc := tls.Server(raw, cfg)
+	addr := raw.RemoteAddr().String()
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		addr = host
+	}
+	var registering bool
+	tc := tls.Server(raw, f.TLSConfig(addr, &registering))
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	err := tc.HandshakeContext(ctx)
 	cancel()
 	if err != nil {
-		// Scanners and broken clients: not worth more than a debug line.
-		f.log().Debug("a TLS handshake failed", "remote", raw.RemoteAddr().String(), "error", err)
 		_ = raw.Close()
+		if !registering {
+			// Scanners and broken clients: not worth more than a debug line.
+			f.log().Debug("a TLS handshake failed", "remote", addr, "error", err)
+			return
+		}
+		if errors.Is(err, errLimited) {
+			return
+		}
+		f.Stats.HandshakeFailed()
+		// At most Burst lines, then one per Refill: a blocked address is
+		// refused at the ClientHello and only counted in the summary.
+		level := slog.LevelInfo
+		if f.Limiter.Fail(addr) {
+			level = slog.LevelWarn
+		}
+		f.log().Log(context.Background(), level, "a registration handshake failed", "event", "refused",
+			"reason", "handshake", "remote", addr, "error", err.Error(), "limited", level == slog.LevelWarn)
 		return
 	}
 	if tc.ConnectionState().NegotiatedProtocol == f.RegisterALPN {

@@ -1,0 +1,111 @@
+// Package stats counts what qits-public did and writes it as one summary
+// log line per interval. qits-public exports no metrics (it opens no
+// connection, qits-3523), so this line is what an operator reads instead.
+package stats
+
+import (
+	"context"
+	"log/slog"
+	"sort"
+	"sync"
+	"time"
+)
+
+// Stats are the counters since the last summary. A nil *Stats counts
+// nothing.
+type Stats struct {
+	mu          sync.Mutex
+	served      map[string]int64
+	notFound    int64
+	unavailable int64
+	badRequest  int64
+	failed      int64
+	limited     int64
+}
+
+func (s *Stats) add(f func()) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f()
+}
+
+// Served counts a public request forwarded on prefix.
+func (s *Stats) Served(prefix string) {
+	s.add(func() {
+		if s.served == nil {
+			s.served = map[string]int64{}
+		}
+		s.served[prefix]++
+	})
+}
+
+// NotFound counts a 404.
+func (s *Stats) NotFound() { s.add(func() { s.notFound++ }) }
+
+// Unavailable counts a 503.
+func (s *Stats) Unavailable() { s.add(func() { s.unavailable++ }) }
+
+// BadRequest counts a 400.
+func (s *Stats) BadRequest() { s.add(func() { s.badRequest++ }) }
+
+// HandshakeFailed counts a failed registration handshake.
+func (s *Stats) HandshakeFailed() { s.add(func() { s.failed++ }) }
+
+// HandshakeLimited counts a registration handshake refused by the limiter.
+func (s *Stats) HandshakeLimited() { s.add(func() { s.limited++ }) }
+
+// Summary is one interval's counts.
+type Summary struct {
+	Served                              map[string]int64
+	NotFound, Unavailable               int64
+	BadRequest                          int64
+	HandshakesFailed, HandshakesLimited int64
+}
+
+// Take returns the counts and starts the next interval at zero.
+func (s *Stats) Take() Summary {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := Summary{Served: s.served, NotFound: s.notFound, Unavailable: s.unavailable, BadRequest: s.badRequest,
+		HandshakesFailed: s.failed, HandshakesLimited: s.limited}
+	if out.Served == nil {
+		out.Served = map[string]int64{}
+	}
+	s.served, s.notFound, s.unavailable, s.badRequest, s.failed, s.limited = nil, 0, 0, 0, 0, 0
+	return out
+}
+
+// Log writes one summary line and starts the next interval.
+func (s *Stats) Log(log *slog.Logger, interval time.Duration) {
+	sum := s.Take()
+	prefixes := make([]string, 0, len(sum.Served))
+	for p := range sum.Served {
+		prefixes = append(prefixes, p)
+	}
+	sort.Strings(prefixes)
+	served := make([]any, 0, len(prefixes))
+	for _, p := range prefixes {
+		served = append(served, slog.Int64(p, sum.Served[p]))
+	}
+	log.Info("public traffic summary", "event", "summary", "interval", interval.String(),
+		slog.Group("served", served...), "notFound", sum.NotFound, "unavailable", sum.Unavailable,
+		"badRequest", sum.BadRequest, "registrationHandshakesFailed", sum.HandshakesFailed,
+		"registrationHandshakesLimited", sum.HandshakesLimited)
+}
+
+// Run writes a summary every interval until ctx ends.
+func (s *Stats) Run(ctx context.Context, log *slog.Logger, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.Log(log, interval)
+		}
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"qits.wohlben.eu/qits-public-service/internal/claims"
 	"qits.wohlben.eu/qits-public-service/internal/routing"
 	"qits.wohlben.eu/qits-public-service/internal/server"
+	"qits.wohlben.eu/qits-public-service/internal/stats"
 )
 
 // PrefixHeader names the claimed prefix a request matched (contract C4).
@@ -40,6 +41,8 @@ type Handler struct {
 	// RetryAfter is the Retry-After of a 503, in seconds.
 	RetryAfter string
 	Log        *slog.Logger
+	// Stats counts the answers for the summary line; nil counts nothing.
+	Stats *stats.Stats
 
 	warned sync.Map
 }
@@ -55,6 +58,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	server.SecurityHeaders(w.Header())
 	p := r.URL.Path
 	if !canonical(p) {
+		h.Stats.BadRequest()
 		http.Error(w, "400 bad request", http.StatusBadRequest)
 		return
 	}
@@ -64,12 +68,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			prefix, sess, ok = h.wait(r.Context(), p)
 		}
 		if !ok {
+			h.Stats.Unavailable()
 			w.Header().Set("Retry-After", h.retryAfter())
 			http.Error(w, "503 the service of this path is not connected", http.StatusServiceUnavailable)
 			return
 		}
 	}
 	if !ok {
+		h.Stats.NotFound()
 		http.NotFound(w, r)
 		return
 	}
@@ -87,10 +93,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if stream == nil {
+		h.Stats.Unavailable()
 		w.Header().Set("Retry-After", h.retryAfter())
 		http.Error(w, "503 the service of this path is not connected", http.StatusServiceUnavailable)
 		return
 	}
+	h.Stats.Served(prefix)
 	h.forward(w, r, prefix, sess, stream)
 }
 

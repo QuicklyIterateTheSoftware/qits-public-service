@@ -30,6 +30,7 @@ import (
 	"qits.wohlben.eu/qits-public-service/internal/register"
 	"qits.wohlben.eu/qits-public-service/internal/routing"
 	"qits.wohlben.eu/qits-public-service/internal/server"
+	"qits.wohlben.eu/qits-public-service/internal/stats"
 )
 
 func main() {
@@ -63,6 +64,9 @@ func run(log *slog.Logger) error {
 	reg := &register.Server{Registry: registry, Table: cfg.Claims, TaskID: cfg.TaskID, Log: log}
 	log.Info("the claim table handed over at deploy", "version", cfg.Claims.Version, "claims", len(cfg.Claims.Claims))
 
+	counts := &stats.Stats{}
+	go counts.Run(ctx, log, cfg.SummaryInterval)
+
 	var probes health.Registry
 	probes.AddReadiness("public certificate", func(context.Context) error { return certs.Ready() })
 
@@ -74,10 +78,16 @@ func run(log *slog.Logger) error {
 		HoldWindow: cfg.HoldWindow,
 		HoldMax:    cfg.HoldMax,
 		Log:        log,
+		Stats:      counts,
 	}
 	plain := &http.Server{Addr: cfg.Addr, Handler: server.Plain(&probes), ReadHeaderTimeout: 10 * time.Second}
 	public := server.Public(cfg.PublicAddr, handler, certs)
-	front := &server.Front{Certs: certs, Anchors: cfg.Anchors, RegisterALPN: register.ALPN, Register: reg.ServeConn, Log: log}
+	front := &server.Front{
+		Certs: certs, Anchors: cfg.Anchors, RegisterALPN: register.ALPN, Register: reg.ServeConn,
+		MaxClientValidity: cfg.MaxClientValidity,
+		Limiter:           &server.Limiter{Burst: cfg.FailureBurst, Refill: cfg.FailureRefill},
+		Stats:             counts, Log: log,
+	}
 	publicLn, err := net.Listen("tcp", cfg.PublicAddr)
 	if err != nil {
 		return err
@@ -105,6 +115,7 @@ func run(log *slog.Logger) error {
 	err = public.Shutdown(drain)
 	reg.Close()
 	_ = plain.Shutdown(context.Background())
+	counts.Log(log, cfg.SummaryInterval)
 	return err
 }
 

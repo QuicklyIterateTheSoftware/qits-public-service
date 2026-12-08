@@ -51,6 +51,28 @@ func NewCA(t testing.TB, name string) *CA {
 	return &CA{Cert: cert, Key: key, PEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
 }
 
+// Intermediate makes a CA signed by ca: a chain qits-certificates never
+// issues.
+func (ca *CA) Intermediate(t testing.TB, name string) *CA {
+	t.Helper()
+	key := newKey(t)
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(serial.Add(1)),
+		Subject:               pkix.Name{CommonName: name},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.Cert, &key.PublicKey, ca.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := x509.ParseCertificate(der)
+	return &CA{Cert: cert, Key: key, PEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
+}
+
 // Pool is a pool holding only this CA.
 func (ca *CA) Pool() *x509.CertPool {
 	p := x509.NewCertPool()
@@ -66,6 +88,9 @@ type Spec struct {
 	EKU  []x509.ExtKeyUsage
 	// Expired issues a certificate whose validity ended a minute ago.
 	Expired bool
+	// Validity is the window from NotBefore to NotAfter; default 24 h 5 min,
+	// a workload certificate's (qits-certificates: P1D, back-dated 5 min).
+	Validity time.Duration
 }
 
 // Issue signs a certificate for spec.
@@ -80,13 +105,18 @@ func (ca *CA) Issue(t testing.TB, spec Spec) tls.Certificate {
 		}
 		uris = append(uris, parsed)
 	}
-	notAfter := time.Now().Add(24 * time.Hour)
-	if spec.Expired {
-		notAfter = time.Now().Add(-time.Minute)
+	validity := spec.Validity
+	if validity == 0 {
+		validity = 24*time.Hour + 5*time.Minute
 	}
+	notBefore := time.Now().Add(-5 * time.Minute)
+	if spec.Expired {
+		notBefore = time.Now().Add(-validity - time.Minute)
+	}
+	notAfter := notBefore.Add(validity)
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(serial.Add(1)),
-		NotBefore:    time.Now().Add(-time.Hour),
+		NotBefore:    notBefore,
 		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  spec.EKU,

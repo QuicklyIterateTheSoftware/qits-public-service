@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,6 +55,19 @@ type Config struct {
 	// (default 10s) for one (QITS_PUBLIC_HOLD_WINDOW, QITS_PUBLIC_HOLD_MAX).
 	HoldWindow time.Duration
 	HoldMax    time.Duration
+	// MaxClientValidity is the longest validity window a registering client
+	// certificate may have (QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY, default
+	// 24h10m: a workload certificate lives P1D, back-dated 5 min, so its
+	// window is 24 h 5 min; 5 min more is the margin).
+	MaxClientValidity time.Duration
+	// FailureBurst and FailureRefill limit failed registration handshakes
+	// per source address (QITS_PUBLIC_HANDSHAKE_FAILURE_BURST, default 20;
+	// QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL, default 3s: one more every 3 s).
+	FailureBurst  int
+	FailureRefill time.Duration
+	// SummaryInterval is how often the traffic summary line is logged
+	// (QITS_PUBLIC_SUMMARY_INTERVAL, default 5m).
+	SummaryInterval time.Duration
 	// TaskID names this task in `claimed` (QITS_PUBLIC_TASK_ID, default the
 	// host name, which swarm sets to the container id).
 	TaskID string
@@ -64,6 +78,11 @@ const (
 	DefaultCertFile = "/run/secrets/qits-tls.crt"
 	DefaultKeyFile  = "/run/secrets/qits-tls.key"
 )
+
+// DefaultMaxClientValidity is a workload certificate's window (P1D, with
+// notBefore set back 5 min: qits-certificates' workload.validity and
+// AnchorCrypto.BACKDATE) plus a 5 min margin.
+const DefaultMaxClientValidity = 24*time.Hour + 10*time.Minute
 
 // Load reads the configuration from the environment.
 func Load() (Config, error) {
@@ -98,6 +117,23 @@ func Load() (Config, error) {
 	}
 	if c.HoldMax, err = duration("QITS_PUBLIC_HOLD_MAX", 10*time.Second); err != nil {
 		return c, err
+	}
+	if c.MaxClientValidity, err = duration("QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY", DefaultMaxClientValidity); err != nil {
+		return c, err
+	}
+	if c.FailureRefill, err = duration("QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL", 3*time.Second); err != nil {
+		return c, err
+	}
+	if c.SummaryInterval, err = duration("QITS_PUBLIC_SUMMARY_INTERVAL", 5*time.Minute); err != nil {
+		return c, err
+	}
+	c.FailureBurst = 20
+	if v := strings.TrimSpace(os.Getenv("QITS_PUBLIC_HANDSHAKE_FAILURE_BURST")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return c, fmt.Errorf("QITS_PUBLIC_HANDSHAKE_FAILURE_BURST: %q is not a positive number", v)
+		}
+		c.FailureBurst = n
 	}
 	c.TaskID = get("QITS_PUBLIC_TASK_ID", "")
 	if c.TaskID == "" {
