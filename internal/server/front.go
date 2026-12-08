@@ -67,10 +67,15 @@ type Front struct {
 	Stats *stats.Stats
 	// HandshakeTimeout bounds a public TLS handshake (default 10 s).
 	HandshakeTimeout time.Duration
+	// FirstByteTimeout is how long a new connection may stay silent
+	// (default 2 s): an empty connection ends long before HandshakeTimeout.
+	FirstByteTimeout time.Duration
 	// MaxHandshakes caps the connections whose TLS handshake runs and that
 	// are not a registration waiting for its certificate (default 256).
-	// Past it the oldest is closed, never the new one, so a flood of slow
-	// handshakes delays the others but locks none out.
+	// Past it a connection is closed, never the new one: first the oldest
+	// that has not sent its whole ClientHello, then the oldest of all. So a
+	// flood of empty connections does not cut running handshakes, and a
+	// flood of slow handshakes delays the others but locks none out.
 	MaxHandshakes int
 	// MaxConns caps the public connections after their handshake (default
 	// 256), MaxConnsPerSource those from one source address (default 32).
@@ -91,7 +96,8 @@ type Front struct {
 	closing     bool
 	registering chan struct{}
 	pending     *list.List
-	handshaking *list.List
+	silent      *list.List         // handshakes before their whole ClientHello
+	handshaking *list.List         // public handshakes after it
 	conns       map[net.Conn]*conn // public connections after their handshake
 	perSource   map[string]int
 	warned      map[string]time.Time
@@ -114,25 +120,29 @@ func (f *Front) warn(key, msg string, args ...any) {
 	f.log().Warn(msg, args...)
 }
 
-// enter counts r among the running handshakes; past MaxHandshakes the
-// oldest is closed.
+// enter counts r among the running handshakes, as one that has not sent its
+// ClientHello; past MaxHandshakes one is closed (see MaxHandshakes).
 func (f *Front) enter(r *registration) {
 	f.mu.Lock()
 	if f.handshaking == nil {
-		f.handshaking = list.New()
+		f.handshaking, f.silent = list.New(), list.New()
 	}
-	r.handshake = f.handshaking.PushBack(r)
+	r.handshake, r.in = f.silent.PushBack(r), f.silent
 	max := f.MaxHandshakes
 	if max <= 0 {
 		max = 256
 	}
 	var shed []*registration
-	for f.handshaking.Len() > max {
-		old := f.handshaking.Remove(f.handshaking.Front()).(*registration)
-		old.handshake, old.shed = nil, true
+	for f.silent.Len()+f.handshaking.Len() > max {
+		from := f.silent
+		if from.Len() == 0 {
+			from = f.handshaking
+		}
+		old := from.Remove(from.Front()).(*registration)
+		old.handshake, old.in, old.shed = nil, nil, true
 		shed = append(shed, old)
 	}
-	running := f.handshaking.Len()
+	running := f.silent.Len() + f.handshaking.Len()
 	f.mu.Unlock()
 	for _, old := range shed {
 		f.Stats.PublicHandshakeShed()
@@ -149,8 +159,19 @@ func (f *Front) leave(r *registration) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if r.handshake != nil {
-		f.handshaking.Remove(r.handshake)
-		r.handshake = nil
+		r.in.Remove(r.handshake)
+		r.handshake, r.in = nil, nil
+	}
+}
+
+// helloArrived moves a public handshake among those that sent their
+// ClientHello, which are closed last.
+func (f *Front) helloArrived(r *registration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.handshake != nil && r.in == f.silent {
+		f.silent.Remove(r.handshake)
+		r.handshake, r.in = f.handshaking.PushBack(r), f.handshaking
 	}
 }
 
@@ -382,7 +403,9 @@ func orDefault(d, def time.Duration) time.Duration {
 // registration is one registration handshake's state.
 type registration struct {
 	raw       net.Conn
-	handshake *list.Element // in f.handshaking until it is known as a registration, or done
+	limit     *handshakeConn
+	handshake *list.Element // in f.silent or f.handshaking until it is known as a registration, or done
+	in        *list.List    // the list handshake is in
 	pending   *list.Element // in f.pending until the certificate arrives
 	started   bool          // the client asked for the registration protocol
 	arrived   bool          // its certificate arrived
@@ -460,7 +483,11 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			// The whole ClientHello is in: the rest of the client's flight
+			// gets its own byte limit.
+			r.limit.allow(MaxClientFlight)
 			if !slices.Contains(hello.SupportedProtos, f.RegisterALPN) {
+				f.helloArrived(r)
 				return public, nil
 			}
 			r.started = true
@@ -555,19 +582,28 @@ func (f *Front) handle(accepted net.Conn, public *chanListener) {
 	if host, _, err := net.SplitHostPort(addr); err == nil {
 		addr = host
 	}
-	// The public's whole handshake has HandshakeTimeout; a registration's
-	// deadlines are set as it goes (TLSConfig). Deadlines, not a context:
-	// a context would cut a registration waiting for its slot.
-	_ = raw.SetDeadline(time.Now().Add(orDefault(f.HandshakeTimeout, 10*time.Second)))
-	r := &registration{raw: raw}
+	// The first byte must come within FirstByteTimeout; then the public's
+	// whole handshake has HandshakeTimeout from the accept; a
+	// registration's deadlines are set as it goes (TLSConfig). Deadlines,
+	// not a context: a context would cut a registration waiting for its
+	// slot.
+	end := time.Now().Add(orDefault(f.HandshakeTimeout, 10*time.Second))
+	_ = raw.SetDeadline(time.Now().Add(min(orDefault(f.FirstByteTimeout, 2*time.Second), time.Until(end))))
+	limit := &handshakeConn{Conn: raw, left: MaxClientHello, onFirst: func() { _ = raw.SetDeadline(end) }}
+	r := &registration{raw: raw, limit: limit}
 	f.enter(r)
-	tc := tls.Server(raw, f.TLSConfig(r))
+	tc := tls.Server(limit, f.TLSConfig(r))
 	err := tc.HandshakeContext(context.Background())
 	f.leave(r)
 	f.settle(r)
 	if err != nil {
 		_ = raw.Close()
 		switch {
+		case limit.tooLarge():
+			f.Stats.HandshakeTooLarge()
+			f.warn("too-large", "a TLS client sent more than a handshake needs; closed", "event", "refused",
+				"reason", "handshake-too-large", "remote", addr)
+			return
 		case !r.started:
 			// Scanners and broken clients: not worth more than a debug line.
 			f.log().Debug("a TLS handshake failed", "remote", addr, "error", err)
@@ -599,6 +635,7 @@ func (f *Front) handle(accepted net.Conn, public *chanListener) {
 		return
 	}
 	_ = raw.SetDeadline(time.Time{})
+	limit.allow(-1)
 	if tc.ConnectionState().NegotiatedProtocol == f.RegisterALPN {
 		f.Register(tc)
 		_ = tc.Close()
@@ -649,3 +686,71 @@ func (l *chanListener) Close() error {
 }
 
 func (l *chanListener) Addr() net.Addr { return l.addr }
+
+// The most a client may send in a TLS handshake: its ClientHello, and then
+// the rest of its flight (for a registration its certificate, which is one
+// leaf of about 1 KiB, as the anchors sign every leaf directly). Go alone
+// takes a ClientHello of 64 KiB and a client certificate message of 256 KiB,
+// and holds it in memory until it is complete.
+const (
+	MaxClientHello  = 16 << 10
+	MaxClientFlight = 16 << 10
+)
+
+// errTooLarge ends a handshake whose client sent more than the limit.
+var errTooLarge = errors.New("the client sent more than a TLS handshake needs")
+
+// handshakeConn limits the bytes the client sends during the handshake and
+// moves the deadline when its first byte arrives. A read never asks for more
+// than the bytes left, so a handshake message past the limit is never held
+// in memory.
+type handshakeConn struct {
+	net.Conn
+	onFirst func()
+
+	mu    sync.Mutex
+	left  int // bytes the client may still send; -1: no limit
+	first bool
+	over  bool
+}
+
+func (c *handshakeConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	left := c.left
+	if left == 0 {
+		c.over = true
+		c.mu.Unlock()
+		return 0, errTooLarge
+	}
+	c.mu.Unlock()
+	if left > 0 && len(p) > left {
+		p = p[:left]
+	}
+	n, err := c.Conn.Read(p)
+	c.mu.Lock()
+	if c.left > 0 {
+		c.left = max(c.left-n, 0)
+	}
+	first := !c.first && n > 0
+	if first {
+		c.first = true
+	}
+	c.mu.Unlock()
+	if first && c.onFirst != nil {
+		c.onFirst()
+	}
+	return n, err
+}
+
+// allow sets the bytes the client may still send; -1 lifts the limit.
+func (c *handshakeConn) allow(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.left = n
+}
+
+func (c *handshakeConn) tooLarge() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.over
+}

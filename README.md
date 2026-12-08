@@ -81,7 +81,7 @@ ruling of 2026-12-08). Every line has `event` where an operator needs to find it
 | `refused` | INFO, limited per address | a registration handshake fails | `reason: handshake`, `remote`, `error` |
 | `release` | INFO | a service releases its prefixes | `principal`, `instance`, `serial` |
 | `session-end` | INFO | a session ends | `principal`, `instance`, `serial`, `service` |
-| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one), `handshakesShed`, `connectionsEvicted`, `connectionsRefused`, `requestsRefusedFull` (the memory limits below) |
+| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one), `handshakesShed`, `handshakesTooLarge`, `connectionsEvicted`, `connectionsRefused`, `requestsRefusedFull` (the memory limits below) |
 
 `instance` is what the client sent; `serial` is its workload certificate's serial (hex), which the
 client cannot choose. A line about a session carries both.
@@ -208,7 +208,13 @@ the shape of qits-integrations-golib `tlsserve.CertSource`.
 The deployment declares `memory: 256m`. Everything an anonymous client can fill is capped, so the
 worst case fits it:
 
-- TLS handshakes at once: 256; past it the oldest is closed, never the new one.
+- TLS handshakes at once: 256; past it one is closed, never the new one: first the oldest that has
+  not sent its whole ClientHello, then the oldest of all. So a flood of empty connections does not
+  cut running handshakes. A new connection must send its first byte within 2 s.
+- A client may send at most 16 KiB of ClientHello and then 16 KiB more until its handshake ends (a
+  registration's certificate is one leaf of about 1 KiB). Past that the connection is closed at once
+  (logged `refused`, `handshake-too-large`, at most once per 10 s; counted `handshakesTooLarge`).
+  Go alone would hold a 64 KiB ClientHello or a 256 KiB certificate message in memory.
 - Public connections after their handshake: 256 in all, 32 per client address. Past a cap the
   connection idle the longest (in all, or of that address) is closed to make room. A connection is
   busy only while one of its requests holds a forwarding place; one that forwards nothing (an

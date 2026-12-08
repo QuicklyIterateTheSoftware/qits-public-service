@@ -386,6 +386,7 @@ func totals(e *limitedEnv, want func(stats.Summary) bool) stats.Summary {
 		sum.HandshakesShed += s.HandshakesShed
 		sum.HandshakesBusy += s.HandshakesBusy
 		sum.HandshakesFailed += s.HandshakesFailed
+		sum.HandshakesTooLarge += s.HandshakesTooLarge
 		if want(sum) {
 			break
 		}
