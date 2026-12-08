@@ -42,12 +42,12 @@ publish_mode: ingress
 update_order: start-first
 stop_grace_period: 2m
 
-# MEMORY (qits-3523, finding 4): every limit that an anonymous client can fill is capped, and the
-# worst case of all of them together is ~174 MiB (internal/config Budget: handshakes, registrations
-# waiting for their certificate, public connections, sessions, forwarded requests, the process).
-# 128m could not hold that; 256m does, with the Go heap's soft limit at 85 % (217 MiB), derived at
+# MEMORY (qits-3523, finding 4): every limit that a client can fill is capped, and the worst case
+# of all of them together is ~227 MiB (internal/config Budget: handshakes, registrations waiting
+# for their certificate, public connections, sessions, forwarded requests, streams a service left
+# open, the process). 320m holds it, with the Go heap's soft limit at 85 % (272 MiB), derived at
 # start from the cgroup. The service refuses to start if its limits do not fit the container.
-memory: 256m
+memory: 320m
 
 # No `resources:`: no idp client, no database. What qits-public needs comes from the deployer at
 # deploy time, through the Docker API, with no network:

@@ -376,45 +376,56 @@ func positiveAtMost(name string, def, max int) (int, error) {
 // the story harness (client and server in one process, so each figure
 // holds both sides and is high), then rounded up, plus the buffers a unit
 // can fill beyond its idle size:
-//   - a handshake: an accepted connection mid-handshake, 80 KiB;
-//   - a registration waiting for its certificate: the same, 80 KiB;
+//   - a handshake: an accepted connection mid-handshake, 80 KiB. A client
+//     sends at most 16 KiB of ClientHello and 16 KiB more (server.Front);
+//   - a registration waiting for its certificate: the same, 80 KiB. 512
+//     hostile registrations sending 250 KiB certificate messages measured
+//     39 KiB each on the server alone (235 MiB before the 16 KiB bound);
 //   - a certificate check: a handshake and a chain check, 100 KiB;
 //   - a public connection: 80 KiB idle plus 64 KiB of unread HTTP/2
 //     request body (server.Public), 150 KiB;
-//   - a claiming session: 100 KiB idle plus a 64 KiB control line, 170 KiB;
+//   - a claiming session: 100 KiB idle, a 64 KiB control line and the
+//     control stream's yamux receive window, 256 KiB, which a service can
+//     fill while a reply to it waits; pings are bounded by the frame guard
+//     (8 at once), 430 KiB;
 //   - a forwarded request: the yamux receive window, 256 KiB (yamux's
 //     smallest), the stream's 32 KiB of HTTP/2 body, two 32 KiB copy
-//     buffers and its goroutines, 400 KiB;
+//     buffers, 64 KiB of response headers and its goroutines, 470 KiB;
+//   - a stream a service left open after its request (register caps them
+//     at twice the requests, so as many again as MaxRequests): its receive
+//     window, 256 KiB;
 //   - the process itself: runtime, code, claim table, certificates, 24 MiB.
 const (
 	costHandshake    = 80 << 10
 	costPending      = 80 << 10
 	costCheck        = 100 << 10
 	costConnection   = 150 << 10
-	costSession      = 170 << 10
-	costRequest      = 400 << 10
+	costSession      = 430 << 10
+	costRequest      = 470 << 10
+	costLeftOpen     = 256 << 10
 	costBase         = 24 << 20
 	MemoryLimitShare = 85 // percent of the container's memory for the Go heap's soft limit
 )
 
 // Budget is the worst case the limits allow, in bytes. With the defaults:
 //
-//	256 handshakes × 80 KiB    20 MiB
-//	512 pending    × 80 KiB    40 MiB
-//	 64 checks     × 100 KiB    6.3 MiB
-//	256 connections × 150 KiB  37.5 MiB
-//	128 sessions   × 170 KiB   21.3 MiB
-//	 64 requests   × 400 KiB   25 MiB
-//	base                       24 MiB
-//	total                     ~174 MiB
+//	256 handshakes  × 80 KiB    20 MiB
+//	512 pending     × 80 KiB    40 MiB
+//	 64 checks      × 100 KiB    6.3 MiB
+//	256 connections × 150 KiB   37.5 MiB
+//	128 sessions    × 430 KiB   53.8 MiB
+//	 64 requests    × 470 KiB   29.4 MiB
+//	 64 left open   × 256 KiB   16 MiB
+//	base                        24 MiB
+//	total                      ~227 MiB
 //
-// The soft limit is 85 % of the container's memory: 217 MiB of the 256 MiB
-// the deployment declares, so the worst case leaves 43 MiB for the
-// collector inside the limit and 39 MiB outside it.
+// The soft limit is 85 % of the container's memory: 272 MiB of the 320 MiB
+// the deployment declares, so the worst case leaves 45 MiB for the
+// collector inside the limit and 48 MiB outside it.
 func (c Config) Budget() int64 {
 	return int64(c.MaxHandshakes)*costHandshake + int64(c.MaxPending)*costPending +
 		int64(c.MaxRegistering)*costCheck + int64(c.MaxConnections)*costConnection +
-		int64(c.MaxSessions)*costSession + int64(c.MaxRequests)*costRequest + costBase
+		int64(c.MaxSessions)*costSession + int64(c.MaxRequests)*(costRequest+costLeftOpen) + costBase
 }
 
 // Fits refuses limits whose worst case does not fit the soft memory limit

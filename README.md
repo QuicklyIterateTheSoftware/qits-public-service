@@ -216,7 +216,7 @@ the shape of qits-integrations-golib `tlsserve.CertSource`.
 
 ## Memory limits
 
-The deployment declares `memory: 256m`. Everything an anonymous client can fill is capped, so the
+The deployment declares `memory: 320m`. Everything an anonymous client can fill is capped, so the
 worst case fits it:
 
 - TLS handshakes at once: 256; past it one is closed, never the new one: the oldest that has not
@@ -276,7 +276,7 @@ everyone. So the image sets `QITS_PUBLIC_CLIENT_ADDRESSES=shared-ingress`, and i
 the total caps carry the protection. The setting is explicit: without it, or with `own`, the
 per-address caps apply; `deployment_test.go` keeps it in step with the publish mode.
 
-`internal/config` `Budget` adds up the worst case of every limit (~174 MiB with the defaults). At
+`internal/config` `Budget` adds up the worst case of every limit (~227 MiB with the defaults). At
 start the service reads the container's memory from its cgroup, sets the Go heap's soft limit to
 85 % of it, and refuses to start if the worst case does not fit under that. A limit past its cap
 logs one WARN line per 10 s with the counts, and the summary line counts every refusal.

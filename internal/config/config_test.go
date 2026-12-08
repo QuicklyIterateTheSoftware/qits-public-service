@@ -148,26 +148,28 @@ func TestTheDefaultLimitsFitTheDeclaredMemory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Fits(256 << 20); err != nil {
+	if err := c.Fits(320 << 20); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Fits(128 << 20); err == nil {
-		t.Fatal("the defaults fit 128 MiB; the declared memory could be lower")
+	// The second review's bounds (session control window, streams a
+	// service leaves open, response headers) do not fit 256 MiB.
+	if err := c.Fits(256 << 20); err == nil {
+		t.Fatalf("the defaults (%d MiB) fit 256 MiB; the budget misses a bound", c.Budget()>>20)
 	}
 	raw, err := os.ReadFile("../../.config/qits/deployments.yml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), "\nmemory: 256m\n") {
-		t.Fatal("deployments.yml does not declare memory: 256m")
+	if !strings.Contains(string(raw), "\nmemory: 320m\n") {
+		t.Fatal("deployments.yml does not declare memory: 320m")
 	}
 	t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS", "1024")
 	t.Setenv("QITS_PUBLIC_MAX_HANDSHAKES", "1024")
 	if c, err = Load(); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Fits(256 << 20); err == nil {
-		t.Fatalf("a worst case of %d MiB fits 256 MiB", c.Budget()>>20)
+	if err := c.Fits(320 << 20); err == nil {
+		t.Fatalf("a worst case of %d MiB fits 320 MiB", c.Budget()>>20)
 	}
 }
 
