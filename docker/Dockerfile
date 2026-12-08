@@ -49,8 +49,8 @@ WORKDIR /work
 # curl-minimal is already in the image, for the deployer's health check.
 COPY --from=build --chown=1001:root /out/qits-public /work/qits-public
 
-# 8443: public TLS (the only published port). 9443: registration, mTLS, qits-private only.
-# 8080: health.
-EXPOSE 8080 8443 9443
+# 8443: public TLS and the registration of claiming services (the only published port).
+# 8080: health, for the container's own health check.
+EXPOSE 8080 8443
 USER 1001
 ENTRYPOINT ["/work/qits-public"]

@@ -57,6 +57,10 @@ func TestMissingConfigurationStopsTheStart(t *testing.T) {
 		"no anchors":         func() { t.Setenv("QITS_TRUST_ANCHORS", "") },
 		"a leaf as anchor":   func() { t.Setenv("QITS_TRUST_ANCHORS", leafPEM) },
 		"a zero burst":       func() { t.Setenv("QITS_PUBLIC_HANDSHAKE_FAILURE_BURST", "0") },
+		"a client certificate window over a workload certificate's": func() {
+			t.Setenv("QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY", "24h11m")
+		},
+		"a seven-day client certificate window": func() { t.Setenv("QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY", "168h") },
 	} {
 		setAll(t, string(ca.PEM))
 		set()

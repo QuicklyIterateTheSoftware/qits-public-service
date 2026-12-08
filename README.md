@@ -179,7 +179,7 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_PUBLIC_HOST` | `public.qits.<QITS_DOMAIN>` | Sent as `Host` and `X-Forwarded-Host`. |
 | `QITS_PUBLIC_HOLD_WINDOW`, `QITS_PUBLIC_HOLD_MAX` | `30s`, `10s` | The hold of a new task. |
 | `QITS_PUBLIC_TASK_ID` | the host name | Names this task in `claimed`. |
-| `QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY` | `24h10m` | The longest window of a registering client certificate. |
+| `QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY` | `24h10m` | The longest window of a registering client certificate. A larger value stops the start. |
 | `QITS_PUBLIC_HANDSHAKE_FAILURE_BURST`, `QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL` | `20`, `3s` | The limit on log lines of failed registration handshakes per source address. |
 | `QITS_PUBLIC_MAX_REGISTERING` | `64` | Registration certificate checks at once; more wait. |
 | `QITS_PUBLIC_SLOT_WAIT` | `5s` | How long an arrived certificate waits for a check slot. |

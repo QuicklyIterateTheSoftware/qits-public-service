@@ -134,7 +134,9 @@ func Load() (Config, error) {
 	if c.HoldMax, err = duration("QITS_PUBLIC_HOLD_MAX", 10*time.Second); err != nil {
 		return c, err
 	}
-	if c.MaxClientValidity, err = duration("QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY", DefaultMaxClientValidity); err != nil {
+	// At most the default: a workload certificate never lives longer, so a
+	// larger value would only let a longer-lived certificate register.
+	if c.MaxClientValidity, err = durationAtMost("QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY", DefaultMaxClientValidity, DefaultMaxClientValidity); err != nil {
 		return c, err
 	}
 	if c.FailureRefill, err = duration("QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL", 3*time.Second); err != nil {
@@ -228,6 +230,19 @@ func duration(name string, def time.Duration) (time.Duration, error) {
 	d, err := time.ParseDuration(strings.TrimPrefix(strings.ToLower(v), "pt"))
 	if err != nil || d <= 0 {
 		return def, fmt.Errorf("%s: %q is not a positive duration such as 90s or 6h", name, v)
+	}
+	return d, nil
+}
+
+// durationAtMost is duration with an upper bound: a larger value stops the
+// start, so no setting can lift a limit.
+func durationAtMost(name string, def, max time.Duration) (time.Duration, error) {
+	d, err := duration(name, def)
+	if err != nil {
+		return d, err
+	}
+	if d > max {
+		return def, fmt.Errorf("%s: %s is more than the most allowed, %s", name, d, max)
 	}
 	return d, nil
 }

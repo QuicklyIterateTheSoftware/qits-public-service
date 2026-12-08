@@ -54,7 +54,7 @@ func TestTheDeploymentSharesNoNetworkWithAPrivateService(t *testing.T) {
 }
 
 // Criterion 5: the internal registration listener, its port and its tasks
-// name are gone from the code.
+// name are gone from the code and the image.
 func TestNoInternalRegistrationAddressRemains(t *testing.T) {
 	err := filepath.WalkDir(".", func(path string, e os.DirEntry, err error) error {
 		if err != nil {
@@ -63,7 +63,8 @@ func TestNoInternalRegistrationAddressRemains(t *testing.T) {
 		if e.IsDir() && strings.HasPrefix(e.Name(), ".") && path != "." {
 			return filepath.SkipDir
 		}
-		if e.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+		code := strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, "_test.go")
+		if e.IsDir() || !(code || e.Name() == "Dockerfile") {
 			return nil
 		}
 		raw, err := os.ReadFile(path)
