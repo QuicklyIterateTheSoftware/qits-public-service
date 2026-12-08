@@ -43,6 +43,10 @@ resources: idp:client
 
 # THE PUBLIC CERTIFICATE: the deployer hands the wildcard certificate and its key out as swarm
 # secrets and names the files in QITS_TLS_CERT_FILE and QITS_TLS_KEY_FILE. The service holds
-# nothing else of the edge's Let's Encrypt store; the ACME account key stays with the edge. A
-# renewal reaches the service by a rolling redeploy.
+# nothing else of the edge's Let's Encrypt store; the ACME account key stays with the edge.
+#
+# certificate_reload: restart. The service reads the files again when they change, but a swarm
+# secret never changes inside a running task: the deployer redeploys the service with the new
+# certificate instead. Start-first and one session per task make that restart drop no request.
 tls: wildcard
+certificate_reload: restart
