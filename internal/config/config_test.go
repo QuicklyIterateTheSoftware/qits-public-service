@@ -1,54 +1,94 @@
 package config
 
 import (
+	"encoding/base64"
+	"os"
+	"strings"
 	"testing"
 	"time"
+
+	"qits.wohlben.eu/qits-public-service/internal/testpki"
 )
 
-func TestDefaults(t *testing.T) {
+const table = `{"version":3,"claims":[{"principal":"application:qits-onboarding-service","prefix":"/onboarding/api/redeem"}]}`
+
+func setAll(t *testing.T, anchors string) {
 	for _, name := range []string{"QITS_HTTP_ADDR", "QITS_PUBLIC_ADDR", "QITS_TLS_CERT_FILE", "QITS_TLS_KEY_FILE", "QITS_TLS_RELOAD_INTERVAL", "QITS_PUBLIC_DRAIN_TIMEOUT",
-		"QITS_PUBLIC_REGISTER_ADDR", "QITS_PUBLIC_REGISTER_NETWORKS", "QITS_PUBLIC_HOST", "QITS_PUBLIC_CLAIMS_URL",
-		"QITS_PUBLIC_CLAIMS_INTERVAL", "QITS_PUBLIC_HOLD_WINDOW", "QITS_PUBLIC_HOLD_MAX", "QITS_PUBLIC_TASK_ID"} {
+		"QITS_PUBLIC_HOST", "QITS_PUBLIC_HOLD_WINDOW", "QITS_PUBLIC_HOLD_MAX", "QITS_PUBLIC_TASK_ID"} {
 		t.Setenv(name, "")
 	}
 	t.Setenv("QITS_DOMAIN", "example.test")
+	t.Setenv("QITS_PUBLIC_CLAIM_TABLE", table)
+	t.Setenv("QITS_TRUST_ANCHORS", anchors)
+}
+
+func TestDefaults(t *testing.T) {
+	setAll(t, string(testpki.NewCA(t, "anchors").PEM))
 	c, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.Addr != ":8080" || c.PublicAddr != ":8443" || c.CertFile != DefaultCertFile || c.KeyFile != DefaultKeyFile ||
-		c.CertInterval != time.Minute || c.DrainTimeout != 110*time.Second {
+		c.CertInterval != time.Minute || c.DrainTimeout != 110*time.Second || c.PublicHost != "public.qits.example.test" ||
+		c.HoldWindow != 30*time.Second || c.HoldMax != 10*time.Second || c.TaskID == "" {
 		t.Fatalf("defaults: %+v", c)
 	}
-	if c.RegisterAddr != ":9443" || len(c.RegisterNetworks) != 1 || c.RegisterNetworks[0].String() != "10.231.0.0/20" ||
-		c.PublicHost != "public.qits.example.test" ||
-		c.ClaimsURL != "https://deployments.qits.example.test/deployments/api/public-claims" ||
-		c.ClaimsInterval != 15*time.Second || c.HoldWindow != 30*time.Second || c.HoldMax != 10*time.Second || c.TaskID == "" {
-		t.Fatalf("registration defaults: %+v", c)
+	if c.Claims.Holder("/onboarding/api/redeem") != "application:qits-onboarding-service" || c.Anchors == nil {
+		t.Fatalf("the handed-over table and anchors: %+v", c)
 	}
 }
 
-func TestNoDomainNoStart(t *testing.T) {
-	t.Setenv("QITS_DOMAIN", "")
-	t.Setenv("QITS_PUBLIC_HOST", "")
-	t.Setenv("QITS_PUBLIC_CLAIMS_URL", "")
-	if _, err := Load(); err == nil {
-		t.Fatal("started with no domain")
-	}
-}
-
-func TestABadNetworkIsRefused(t *testing.T) {
-	t.Setenv("QITS_DOMAIN", "example.test")
-	t.Setenv("QITS_PUBLIC_REGISTER_NETWORKS", "10.231.0.0/20, nonsense")
-	if _, err := Load(); err == nil {
-		t.Fatal("a bad CIDR was accepted")
+// Missing configuration stops the start: no domain, no claim table, no
+// anchors, an anchor that is no CA. qits-public needs no idp client: none of
+// QITS_RESOURCE_IDP_* is read.
+func TestMissingConfigurationStopsTheStart(t *testing.T) {
+	ca := testpki.NewCA(t, "anchors")
+	leaf := ca.Application(t, "dev", "x")
+	leafPEM := "-----BEGIN CERTIFICATE-----\n" + b64(leaf.Certificate[0]) + "-----END CERTIFICATE-----\n"
+	for name, set := range map[string]func(){
+		"no domain":          func() { t.Setenv("QITS_DOMAIN", "") },
+		"no claim table":     func() { t.Setenv("QITS_PUBLIC_CLAIM_TABLE", "") },
+		"broken claim table": func() { t.Setenv("QITS_PUBLIC_CLAIM_TABLE", "{") },
+		"no anchors":         func() { t.Setenv("QITS_TRUST_ANCHORS", "") },
+		"a leaf as anchor":   func() { t.Setenv("QITS_TRUST_ANCHORS", leafPEM) },
+	} {
+		setAll(t, string(ca.PEM))
+		set()
+		if _, err := Load(); err == nil {
+			t.Errorf("%s: started", name)
+		}
 	}
 }
 
 func TestADurationMustBePositive(t *testing.T) {
-	t.Setenv("QITS_DOMAIN", "example.test")
+	setAll(t, string(testpki.NewCA(t, "anchors").PEM))
 	t.Setenv("QITS_TLS_RELOAD_INTERVAL", "-1s")
 	if _, err := Load(); err == nil {
 		t.Fatal("a negative interval was accepted")
 	}
+}
+
+// The registration settings of the old overlay listener are gone
+// (qits-3523, criterion 5).
+func TestNoInternalRegistrationSettingRemains(t *testing.T) {
+	raw, err := os.ReadFile("config.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{"QITS_PUBLIC_REGISTER_ADDR", "QITS_PUBLIC_REGISTER_NETWORKS", "QITS_PUBLIC_CLAIMS_URL", "10.231.", "9443", "tasks."} {
+		if strings.Contains(string(raw), gone) {
+			t.Errorf("config.go still reads %q", gone)
+		}
+	}
+}
+
+func b64(der []byte) string {
+	s := base64.StdEncoding.EncodeToString(der)
+	var b strings.Builder
+	for len(s) > 64 {
+		b.WriteString(s[:64] + "\n")
+		s = s[64:]
+	}
+	b.WriteString(s + "\n")
+	return b.String()
 }

@@ -1,85 +1,19 @@
 // Package contracts_test holds this service's contracts to the platform's
-// contract tooling (qits-integrations-golib contracts): this service's own
-// consumer pacts and the call guard. It has no API of its own, so no OpenAPI
-// document and no golden masters. This service declares; the library does the
-// work.
+// contract tooling (qits-integrations-golib contracts). qits-public makes no
+// call of its own (qits-3523): no idp token, no claim table read, no
+// certificate or anchors fetch, no telemetry export. So it has no consumer
+// pacts, and the call guard proves that no outbound call is left. It has no
+// API of its own either, so no OpenAPI document and no golden masters.
 package contracts_test
 
 import (
-	"context"
-	"errors"
-	"net/http"
 	"testing"
 
-	"github.com/pact-foundation/pact-go/v2/consumer"
-	"github.com/pact-foundation/pact-go/v2/matchers"
-
-	idpgoldenmasters "qits.wohlben.eu/qits-idp-golden-masters"
-	"qits.wohlben.eu/qits-integrations-golib/auth"
 	"qits.wohlben.eu/qits-integrations-golib/contracts"
-	"qits.wohlben.eu/qits-public-service/internal/claims"
 )
 
-// ownPacts are this service's calls to other services.
-func ownPacts(t *testing.T) []contracts.ConsumerPact {
-	return []contracts.ConsumerPact{
-		contracts.IdpPact(t, idpgoldenmasters.FS, contracts.IdpCalls{Discover: auth.PactDiscover, JWKS: auth.PactJWKS, Mint: auth.PactMint}),
-		deploymentsPact(),
-	}
-}
-
-// deploymentsPact is the claim table read (contract C2 of qits-3262). It is
-// written by hand: qits-deployments records no golden master of
-// getPublicClaims yet. When it does, build the row from its golden masters.
-// The provider adds the qits:system bearer when it verifies.
-func deploymentsPact() contracts.ConsumerPact {
-	return contracts.ConsumerPact{
-		Consumer: "qits-public-service",
-		Provider: "qits-deployments-service",
-		Rows: []contracts.Row{{
-			Trigger:     contracts.OnSchedule("public claim table poll"),
-			State:       "a public claim table with one claim",
-			OperationID: "getPublicClaims",
-			Client:      "internal/claims.Client.Fetch",
-			Exchange: func(i *consumer.V4UnconfiguredInteraction) *consumer.V4InteractionWithResponse {
-				return i.WithRequest(http.MethodGet, "/deployments/api/public-claims", func(b *consumer.V4RequestBuilder) {
-					b.Header("Accept", matchers.S("application/json"))
-				}).WillRespondWith(http.StatusOK, func(b *consumer.V4ResponseBuilder) {
-					b.Header("ETag", matchers.Term(`"12"`, `^(W/)?"?[0-9]+"?$`))
-					b.JSONBody(map[string]any{
-						"version": matchers.Integer(12),
-						"claims": matchers.EachLike(map[string]any{
-							"principal": matchers.Term("application:qits-onboarding-service", `^application:[a-z0-9][a-z0-9-]*$`),
-							"prefix":    matchers.Term("/onboarding/api/redeem", `^(/[a-z0-9][a-z0-9._-]*)+$`),
-						}, 1),
-					})
-				})
-			},
-			Call: func(ctx context.Context, baseURL string) error {
-				c := &claims.Client{URL: baseURL + "/deployments/api/public-claims", HTTP: http.DefaultClient}
-				t, etag, err := c.Fetch(ctx, "")
-				if err != nil {
-					return err
-				}
-				if etag == "" || t.Holder("/onboarding/api/redeem") != "application:qits-onboarding-service" {
-					return errors.New("the table did not read as expected")
-				}
-				return nil
-			},
-		}},
-	}
-}
-
-func TestOwnPacts(t *testing.T) {
-	for _, p := range ownPacts(t) {
-		p.Run(t)
-	}
-}
-
-// TestEveryCallHasAPact fails when the code makes a call no pact covers.
+// TestEveryCallHasAPact fails when the code makes any call: with no pacts,
+// every call site is one too many.
 func TestEveryCallHasAPact(t *testing.T) {
-	contracts.Guard(t, contracts.GuardOptions{Pacts: ownPacts(t), Excluded: map[string]string{
-		"trust.NewAnchors": "qits-integrations-golib has no kit for qits-certificates yet (the anchors read and, through " +
-			"trust.Workload, the workload certificate issue); the library should add one, as it has for qits-idp",
-	}})
+	contracts.Guard(t, contracts.GuardOptions{})
 }

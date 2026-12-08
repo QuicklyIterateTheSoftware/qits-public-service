@@ -20,6 +20,9 @@ const (
 	HeldByOther = "held-by-other"
 	BadIdentity = "bad-identity"
 	Reserved    = "reserved"
+	// Draining: this task is stopping; the service dials again and reaches
+	// the task that replaces it.
+	Draining = "draining"
 )
 
 var prefixGrammar = regexp.MustCompile(`^(/[a-z0-9][a-z0-9._-]*)+$`)

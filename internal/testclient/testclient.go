@@ -1,6 +1,7 @@
 // Package testclient is a small claiming service for the story tests: the
-// client side of the registration API (contract C3). The real client is
-// qits-integrations-golib publicclaim (qits-3262 T4). Test support only.
+// client side of the registration API (contract C3), dialling the public
+// port with ALPN qits-public/1 and a workload certificate. The real client is
+// qits-integrations-golib publicclaim. Test support only.
 package testclient
 
 import (
@@ -84,7 +85,7 @@ func (c *Client) read() {
 		if json.Unmarshal(s.Bytes(), &m) != nil {
 			return
 		}
-		if m.Op == "revoked" {
+		if m.Op == "revoked" || m.Op == "goaway" {
 			c.mu.Lock()
 			c.revoked = append(c.revoked, m)
 			c.mu.Unlock()
@@ -94,7 +95,7 @@ func (c *Client) read() {
 	}
 }
 
-// Revoked is every `revoked` message received.
+// Revoked is every `revoked` and `goaway` message received.
 func (c *Client) Revoked() []register.Message {
 	c.mu.Lock()
 	defer c.mu.Unlock()

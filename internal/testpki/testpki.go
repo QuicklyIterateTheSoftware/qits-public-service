@@ -64,6 +64,8 @@ type Spec struct {
 	IPs  []net.IP
 	URIs []string
 	EKU  []x509.ExtKeyUsage
+	// Expired issues a certificate whose validity ended a minute ago.
+	Expired bool
 }
 
 // Issue signs a certificate for spec.
@@ -78,10 +80,14 @@ func (ca *CA) Issue(t testing.TB, spec Spec) tls.Certificate {
 		}
 		uris = append(uris, parsed)
 	}
+	notAfter := time.Now().Add(24 * time.Hour)
+	if spec.Expired {
+		notAfter = time.Now().Add(-time.Minute)
+	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(serial.Add(1)),
 		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
+		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  spec.EKU,
 		DNSNames:     spec.DNS,

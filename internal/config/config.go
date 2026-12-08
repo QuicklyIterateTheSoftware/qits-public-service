@@ -1,27 +1,35 @@
 // Package config reads the service's settings from the environment.
+//
+// qits-public makes no call of its own (qits-3523): everything it needs to
+// decide comes in its environment at deploy time. A missing or broken value
+// stops the start.
 package config
 
 import (
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
 	"fmt"
-	"net"
 	"os"
 	"strings"
 	"time"
+
+	"qits.wohlben.eu/qits-public-service/internal/claims"
 )
 
 // Config is every setting the service reads. Load fills it from the
 // environment; tests build it directly.
 type Config struct {
-	// Addr is the plain HTTP listener for health (QITS_HTTP_ADDR, default
-	// :8080). It is not published.
+	// Addr is the plain HTTP listener for the container's health check
+	// (QITS_HTTP_ADDR, default :8080). It is not published.
 	Addr string
-	// PublicAddr is the public TLS listener (QITS_PUBLIC_ADDR, default :8443).
-	// It is the only published port.
+	// PublicAddr is the public TLS listener (QITS_PUBLIC_ADDR, default
+	// :8443), published as 443. It serves the public requests and, with ALPN
+	// qits-public/1, the registration of the claiming services.
 	PublicAddr string
 	// CertFile and KeyFile are the public certificate chain and its key, PEM
-	// (QITS_TLS_CERT_FILE and QITS_TLS_KEY_FILE, default the read-only shared
-	// volume qits-edge-letsencrypt at /run/qits/tls:
-	// current/lets-encrypt.{crt,key}).
+	// (QITS_TLS_CERT_FILE and QITS_TLS_KEY_FILE, set by the deployer for
+	// `tls: wildcard`).
 	CertFile string
 	KeyFile  string
 	// CertInterval is how often the two files are checked for a change
@@ -31,23 +39,16 @@ type Config struct {
 	// (QITS_PUBLIC_DRAIN_TIMEOUT, default 110s: inside the 2m
 	// stop_grace_period).
 	DrainTimeout time.Duration
-
-	// RegisterAddr is the registration listener, mTLS and yamux
-	// (QITS_PUBLIC_REGISTER_ADDR, default :9443). It is not published.
-	RegisterAddr string
-	// RegisterNetworks are the local addresses a registration connection may
-	// arrive on (QITS_PUBLIC_REGISTER_NETWORKS, comma-separated CIDRs,
-	// default qits-private's subnet 10.231.0.0/20).
-	RegisterNetworks []*net.IPNet
 	// PublicHost is the public name, sent as X-Forwarded-Host
 	// (QITS_PUBLIC_HOST, default public.qits.<QITS_DOMAIN>).
 	PublicHost string
-	// ClaimsURL is the claim table (QITS_PUBLIC_CLAIMS_URL, default
-	// https://deployments.qits.<QITS_DOMAIN>/deployments/api/public-claims).
-	ClaimsURL string
-	// ClaimsInterval is how often the claim table is fetched
-	// (QITS_PUBLIC_CLAIMS_INTERVAL, default 15s).
-	ClaimsInterval time.Duration
+	// Claims is the claim table (QITS_PUBLIC_CLAIM_TABLE, JSON of contract
+	// C2), handed over by the deployer. Required.
+	Claims *claims.Table
+	// Anchors are the platform's trust anchors (QITS_TRUST_ANCHORS, PEM CA
+	// certificates, injected by the deployer), and only those: a claiming
+	// service's workload certificate must chain to one. Required.
+	Anchors *x509.CertPool
 	// HoldWindow and HoldMax: for HoldWindow after start (default 30s), a
 	// request for a granted prefix with no session yet waits up to HoldMax
 	// (default 10s) for one (QITS_PUBLIC_HOLD_WINDOW, QITS_PUBLIC_HOLD_MAX).
@@ -58,21 +59,19 @@ type Config struct {
 	TaskID string
 }
 
-// The defaults of the certificate files: the volume qits-edge-letsencrypt,
-// mounted read-only at /run/qits/tls, as `tls: wildcard` mounts it.
+// The defaults of the certificate files, as `tls: wildcard` names them.
 const (
-	DefaultCertFile = "/run/qits/tls/current/lets-encrypt.crt"
-	DefaultKeyFile  = "/run/qits/tls/current/lets-encrypt.key"
+	DefaultCertFile = "/run/secrets/qits-tls.crt"
+	DefaultKeyFile  = "/run/secrets/qits-tls.key"
 )
 
 // Load reads the configuration from the environment.
 func Load() (Config, error) {
 	c := Config{
-		Addr:         get("QITS_HTTP_ADDR", ":8080"),
-		PublicAddr:   get("QITS_PUBLIC_ADDR", ":8443"),
-		RegisterAddr: get("QITS_PUBLIC_REGISTER_ADDR", ":9443"),
-		CertFile:     get("QITS_TLS_CERT_FILE", DefaultCertFile),
-		KeyFile:      get("QITS_TLS_KEY_FILE", DefaultKeyFile),
+		Addr:       get("QITS_HTTP_ADDR", ":8080"),
+		PublicAddr: get("QITS_PUBLIC_ADDR", ":8443"),
+		CertFile:   get("QITS_TLS_CERT_FILE", DefaultCertFile),
+		KeyFile:    get("QITS_TLS_KEY_FILE", DefaultKeyFile),
 	}
 	var err error
 	if c.CertInterval, err = duration("QITS_TLS_RELOAD_INTERVAL", time.Minute); err != nil {
@@ -81,24 +80,17 @@ func Load() (Config, error) {
 	if c.DrainTimeout, err = duration("QITS_PUBLIC_DRAIN_TIMEOUT", 110*time.Second); err != nil {
 		return c, err
 	}
-	if c.RegisterNetworks, err = networks("QITS_PUBLIC_REGISTER_NETWORKS", "10.231.0.0/20"); err != nil {
+	c.PublicHost = get("QITS_PUBLIC_HOST", "")
+	if domain := strings.TrimSpace(os.Getenv("QITS_DOMAIN")); c.PublicHost == "" && domain != "" {
+		c.PublicHost = "public.qits." + domain
+	}
+	if c.PublicHost == "" {
+		return c, errors.New("QITS_DOMAIN is empty: set it, or QITS_PUBLIC_HOST")
+	}
+	if c.Claims, err = claims.Parse(os.Getenv("QITS_PUBLIC_CLAIM_TABLE")); err != nil {
 		return c, err
 	}
-	domain := strings.TrimSpace(os.Getenv("QITS_DOMAIN"))
-	c.PublicHost = get("QITS_PUBLIC_HOST", "")
-	c.ClaimsURL = get("QITS_PUBLIC_CLAIMS_URL", "")
-	if domain != "" {
-		if c.PublicHost == "" {
-			c.PublicHost = "public.qits." + domain
-		}
-		if c.ClaimsURL == "" {
-			c.ClaimsURL = "https://deployments.qits." + domain + "/deployments/api/public-claims"
-		}
-	}
-	if c.PublicHost == "" || c.ClaimsURL == "" {
-		return c, fmt.Errorf("QITS_DOMAIN is empty: set it, or QITS_PUBLIC_HOST and QITS_PUBLIC_CLAIMS_URL")
-	}
-	if c.ClaimsInterval, err = duration("QITS_PUBLIC_CLAIMS_INTERVAL", 15*time.Second); err != nil {
+	if c.Anchors, err = Anchors(os.Getenv("QITS_TRUST_ANCHORS")); err != nil {
 		return c, err
 	}
 	if c.HoldWindow, err = duration("QITS_PUBLIC_HOLD_WINDOW", 30*time.Second); err != nil {
@@ -114,24 +106,36 @@ func Load() (Config, error) {
 	return c, nil
 }
 
-func networks(name, def string) ([]*net.IPNet, error) {
-	v := get(name, def)
-	var out []*net.IPNet
-	for _, part := range strings.Split(v, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
+// Anchors reads a PEM bundle of CA certificates into a pool that holds them
+// alone, never the system roots. An empty bundle, or one with a certificate
+// that is no CA, is an error.
+func Anchors(bundle string) (*x509.CertPool, error) {
+	pool := x509.NewCertPool()
+	rest := []byte(bundle)
+	n := 0
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
 			continue
 		}
-		_, n, err := net.ParseCIDR(part)
+		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %q is not a CIDR such as 10.231.0.0/20", name, part)
+			return nil, fmt.Errorf("QITS_TRUST_ANCHORS: a certificate does not parse: %w", err)
 		}
-		out = append(out, n)
+		if !cert.IsCA {
+			return nil, fmt.Errorf("QITS_TRUST_ANCHORS: %q is no CA", cert.Subject.CommonName)
+		}
+		pool.AddCert(cert)
+		n++
 	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("%s names no network", name)
+	if n == 0 {
+		return nil, errors.New("QITS_TRUST_ANCHORS holds no certificate; the deployer injects the platform's anchors")
 	}
-	return out, nil
+	return pool, nil
 }
 
 func get(name, def string) string {

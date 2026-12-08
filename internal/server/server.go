@@ -1,6 +1,7 @@
-// Package server builds the service's two HTTP listeners: the public TLS
-// listener (:8443, the only published port) and the plain listener (:8080)
-// for health.
+// Package server builds the service's listeners: the public front (:8443,
+// the only published port, which also takes the registration of claiming
+// services) and the plain listener (:8080) for the container's health
+// check.
 package server
 
 import (
@@ -12,16 +13,16 @@ import (
 	"qits.wohlben.eu/qits-public-service/internal/certsource"
 )
 
-// Plain is the plain listener's handler: health under /q, and the same under
-// /public/q, the service's route on the private edge. The service has no API
-// of its own, so it has no OpenAPI document; health probes stay out of one,
-// as in qits-githost-goservice.
+// Plain is the plain listener's handler: health under /q, for the
+// container's own health check (curl on localhost). No edge routes to it:
+// qits-public is on no network another service is on. The service has no
+// API of its own, so it has no OpenAPI document; health probes stay out of
+// one, as in qits-githost-goservice.
 func Plain(probes *health.Registry) http.Handler {
 	q := http.NewServeMux()
 	probes.Register(q)
 	mux := http.NewServeMux()
 	mux.Handle("/q/", q)
-	mux.Handle("/public/q/", http.StripPrefix("/public", q))
 	return mux
 }
 

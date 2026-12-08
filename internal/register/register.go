@@ -1,21 +1,21 @@
-// Package register is the registration listener (:9443, contract C3): a
-// claiming service connects with mTLS, ALPN qits-public/1, then yamux, with
-// the service as the yamux client. The first stream the service opens is the
+// Package register serves the claiming services (contract C3). A service
+// reaches qits-public at its public name through the internet, on the public
+// port, with ALPN qits-public/1 and its workload certificate (qits-3523); the
+// front listener (package server) checks the certificate against the
+// platform's anchors and hands the connection here. Then yamux, with the
+// service as the yamux client. The first stream the service opens is the
 // control stream (JSON lines); every stream qits-public opens is one public
 // request.
 //
-// The listener is not published, so only qits-private reaches it. As a second
-// guard it closes every connection whose local address is outside the
-// configured networks (qits-private's subnet).
+// qits-public opens no connection to a service: requests go down sessions the
+// services opened.
 package register
 
 import (
 	"bufio"
-	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -49,35 +49,23 @@ type Message struct {
 	Prefix   string   `json:"prefix,omitempty"`
 }
 
-// Table is what the server needs of the claim table.
-type Table interface {
-	Table() *claims.Table
-	// Refresh fetches the table again, at most once per second.
-	Refresh(ctx context.Context) error
-}
-
 // Server accepts the claiming services.
 type Server struct {
 	Registry *routing.Registry
-	Claims   Table
-	// Certificate is the server certificate: qits-public's own workload
-	// certificate, which carries the DNS name <env>-qits-public.
-	Certificate func() *tls.Certificate
-	// ClientCAs are the platform's trust anchors, and only those.
-	ClientCAs func() *x509.CertPool
-	// Networks are the local addresses a connection may arrive on.
-	Networks []*net.IPNet
+	// Table is the claim table in force, the one the deployer handed over.
+	// The Registry checks claims against it; here it only names the reason
+	// of a refusal.
+	Table *claims.Table
 	// TaskID names this qits-public task in `claimed`.
 	TaskID string
 	Log    *slog.Logger
-	// HandshakeTimeout bounds the TLS handshake and the wait for the
-	// control stream (default 10 s).
+	// HandshakeTimeout bounds the wait for the control stream (default 10 s).
 	HandshakeTimeout time.Duration
 
 	mu       sync.Mutex
 	conns    map[*routing.Session]*conn
 	closed   bool
-	listener net.Listener
+	draining bool
 	ids      atomic.Int64
 }
 
@@ -108,88 +96,41 @@ func (s *Server) log() *slog.Logger {
 	return slog.Default()
 }
 
-// TLSConfig is the listener's TLS configuration: TLS 1.3, a client
-// certificate verified against the anchors (clientAuth), ALPN qits-public/1.
-func (s *Server) TLSConfig() *tls.Config {
-	base := &tls.Config{
-		MinVersion: tls.VersionTLS13,
-		NextProtos: []string{ALPN},
-		ClientAuth: tls.RequireAndVerifyClientCert,
-		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-			if c := s.Certificate(); c != nil {
-				return c, nil
-			}
-			return nil, errors.New("register: no workload certificate yet")
-		},
-	}
-	return &tls.Config{
-		MinVersion: tls.VersionTLS13,
-		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
-			c := base.Clone()
-			c.ClientCAs = s.ClientCAs()
-			return c, nil
-		},
-	}
-}
-
-// Serve accepts connections until the listener closes.
-func (s *Server) Serve(ln net.Listener) error {
+// Drain is the start of this task's stop: every session is told goaway, so
+// its service dials the public name again and reaches the task that
+// replaces this one, and a new claim here is refused as draining. Running
+// requests go on down the sessions until Close.
+func (s *Server) Drain() {
 	s.mu.Lock()
-	s.listener = ln
-	if s.conns == nil {
-		s.conns = map[*routing.Session]*conn{}
-	}
+	s.draining = true
+	conns := s.list()
 	s.mu.Unlock()
-	cfg := s.TLSConfig()
-	for {
-		raw, err := ln.Accept()
-		if err != nil {
-			s.mu.Lock()
-			closed := s.closed
-			s.mu.Unlock()
-			if closed {
-				return nil
-			}
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				time.Sleep(50 * time.Millisecond)
-				continue
-			}
-			return err
-		}
-		go s.handle(raw, cfg)
+	for _, c := range conns {
+		go c.send(Message{Op: "goaway"})
+	}
+	if len(conns) > 0 {
+		s.log().Info("said goaway to every claiming session", "sessions", len(conns))
 	}
 }
 
-// Close stops accepting and ends every session.
+// Close ends every session and refuses new ones.
 func (s *Server) Close() {
 	s.mu.Lock()
 	s.closed = true
-	ln := s.listener
-	conns := make([]*conn, 0, len(s.conns))
-	for _, c := range s.conns {
-		conns = append(conns, c)
-	}
+	conns := s.list()
 	s.mu.Unlock()
-	if ln != nil {
-		_ = ln.Close()
-	}
 	for _, c := range conns {
 		_ = c.yamux.Close()
 	}
 }
 
-func (s *Server) allowed(addr net.Addr) bool {
-	tcp, ok := addr.(*net.TCPAddr)
-	if !ok {
-		return false
+// list is every connection. The caller holds mu.
+func (s *Server) list() []*conn {
+	conns := make([]*conn, 0, len(s.conns))
+	for _, c := range s.conns {
+		conns = append(conns, c)
 	}
-	for _, n := range s.Networks {
-		if n.Contains(tcp.IP) {
-			return true
-		}
-	}
-	return false
+	return conns
 }
 
 func (s *Server) timeout() time.Duration {
@@ -199,25 +140,12 @@ func (s *Server) timeout() time.Duration {
 	return 10 * time.Second
 }
 
-func (s *Server) handle(raw net.Conn, cfg *tls.Config) {
-	if !s.allowed(raw.LocalAddr()) {
-		s.log().Warn("closed a registration connection that arrived outside qits-private",
-			"local", raw.LocalAddr().String(), "remote", raw.RemoteAddr().String())
-		_ = raw.Close()
-		return
-	}
-	tc := tls.Server(raw, cfg)
-	ctx, cancel := context.WithTimeout(context.Background(), s.timeout())
-	err := tc.HandshakeContext(ctx)
-	cancel()
-	if err != nil {
-		s.log().Info("a registration handshake failed", "remote", raw.RemoteAddr().String(), "error", err)
-		_ = raw.Close()
-		return
-	}
+// ServeConn serves one registration connection, its TLS handshake done with
+// ALPN qits-public/1 and a client certificate verified against the anchors.
+// It returns when the session ends.
+func (s *Server) ServeConn(tc *tls.Conn) {
 	state := tc.ConnectionState()
-	if state.NegotiatedProtocol != ALPN {
-		s.log().Info("a registration connection did not speak "+ALPN, "remote", raw.RemoteAddr().String())
+	if state.NegotiatedProtocol != ALPN || len(state.PeerCertificates) == 0 {
 		_ = tc.Close()
 		return
 	}
@@ -269,6 +197,9 @@ func (s *Server) handle(raw net.Conn, cfg *tls.Config) {
 		s.mu.Unlock()
 		_ = ys.Close()
 		return
+	}
+	if s.conns == nil {
+		s.conns = map[*routing.Session]*conn{}
 	}
 	s.conns[sess] = c
 	s.mu.Unlock()
@@ -327,15 +258,14 @@ func (s *Server) claim(c *conn, m Message) bool {
 			return s.refuse(c, routing.NotDeclared, p)
 		}
 	}
-	// The registry checks the grant and installs the routes in one step,
-	// against the table in force there. A refusal for want of a grant is
-	// first checked again against a freshly fetched table: the table may be
-	// older than the deploy that declared the prefix.
-	refused, reason, ok := s.Registry.Claim(sess, prefixes)
-	if !ok && reason == routing.NotDeclared {
-		s.refresh()
-		refused, reason, ok = s.Registry.Claim(sess, prefixes)
+	s.mu.Lock()
+	draining := s.draining
+	s.mu.Unlock()
+	if draining {
+		return s.refuse(c, routing.Draining, "")
 	}
+	// The registry checks the grant and installs the routes in one step.
+	refused, reason, ok := s.Registry.Claim(sess, prefixes)
 	if !ok {
 		if reason == "" {
 			// A draining session claims nothing.
@@ -343,7 +273,7 @@ func (s *Server) claim(c *conn, m Message) bool {
 		}
 		if reason == routing.NotDeclared {
 			// Say held-by-other when the table gives the prefix to another.
-			if r, p := s.check(sess.Principal, prefixes, s.Claims.Table()); r != "" {
+			if r, p := s.check(sess.Principal, prefixes); r != "" {
 				reason, refused = r, p
 			}
 		}
@@ -357,30 +287,20 @@ func (s *Server) claim(c *conn, m Message) bool {
 	return c.send(Message{Op: "claimed", Prefixes: prefixes, Task: s.TaskID}) == nil
 }
 
-// refresh fetches the claim table again (at most once per second). A changed
-// table is in force in the registry before it returns: the Keeper hands it
-// over through OnChange under its fetch lock.
-func (s *Server) refresh() {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := s.Claims.Refresh(ctx); err != nil {
-		s.log().Warn("the claim table could not be fetched again before a refusal", "error", err)
-	}
-}
-
 func (s *Server) refuse(c *conn, reason, prefix string) bool {
 	s.log().Warn("refused a claim", "session", c.session.ID, "service", c.session.Service, "reason", reason, "prefix", prefix)
 	return c.send(Message{Op: "refused", Reason: reason, Prefix: prefix}) == nil
 }
 
-// check finds the first prefix the table does not give to principal, and why.
-func (s *Server) check(principal string, prefixes []string, t *claims.Table) (reason, prefix string) {
+// check finds the first prefix the table in force does not give to
+// principal, and why.
+func (s *Server) check(principal string, prefixes []string) (reason, prefix string) {
 	for _, p := range prefixes {
-		if t.Granted(principal, p) {
+		if s.Table.Granted(principal, p) {
 			continue
 		}
-		if t != nil {
-			for _, cl := range t.Claims {
+		if s.Table != nil {
+			for _, cl := range s.Table.Claims {
 				if cl.Principal != principal && routing.Overlaps(cl.Prefix, p) {
 					return routing.HeldByOther, p
 				}
@@ -389,22 +309,6 @@ func (s *Server) check(principal string, prefixes []string, t *claims.Table) (re
 		return routing.NotDeclared, p
 	}
 	return "", ""
-}
-
-// Apply puts the table of fetch sequence seq in force in the registry: every
-// installed route the table does not give to its principal is dropped, and
-// the session is told. Running requests finish. Wire it as the Keeper's
-// OnChange, the only source of tables.
-func (s *Server) Apply(seq uint64, t *claims.Table) {
-	lost, _ := s.Registry.SetTable(seq, t.Granted)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for sess, prefixes := range lost {
-		s.log().Warn("revoked prefixes after a claim table change", "session", sess.ID, "prefixes", strings.Join(prefixes, ","))
-		if c := s.conns[sess]; c != nil {
-			go c.send(Message{Op: "revoked", Prefixes: prefixes})
-		}
-	}
 }
 
 // Principal reads the one principal URI SAN of a workload certificate and
