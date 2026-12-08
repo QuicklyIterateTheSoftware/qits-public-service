@@ -595,12 +595,12 @@ func TestAStalledUploadWithATricklingAnswerIsEnded(t *testing.T) {
 	}
 }
 
-// The fallback: a request that moves almost nothing for three windows is
-// ended for a waiter whatever it waits for (here, a service that never
-// answers); an event stream is not.
-func TestARequestThatMovesNothingForLongIsEnded(t *testing.T) {
-	e := start(t, options{maxRequests: 4, maxPerSession: 2, maxRequestsPerPrincipal: 2, queueWait: 2 * time.Second,
-		evictAfter: 300 * time.Millisecond})
+// The fallback never ends a request that waits for its service (here, one
+// that never answers) nor an event stream: a waiter answers 503 after its
+// queue wait, and the waiting request ends at the response header timeout.
+func TestARequestWaitingForItsServiceIsNotEnded(t *testing.T) {
+	e := start(t, options{maxRequests: 4, maxPerSession: 2, maxRequestsPerPrincipal: 2, queueWait: 500 * time.Millisecond,
+		evictAfter: 300 * time.Millisecond, responseHeaderTimeout: 3 * time.Second})
 	svc := e.dial(t, "qits-githost-goservice")
 	mustClaim(t, svc, "/githost/public")
 	svc.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -634,11 +634,11 @@ func TestARequestThatMovesNothingForLongIsEnded(t *testing.T) {
 		held <- res.StatusCode
 	}()
 	time.Sleep(1200 * time.Millisecond)
-	if c := e.getFrom("127.0.0.1", "/githost/public/x"); c != http.StatusNoContent {
-		t.Fatalf("a request behind one that moved nothing for long answered %d", c)
+	if c := e.getFrom("127.0.0.1", "/githost/public/x"); c != http.StatusServiceUnavailable {
+		t.Fatalf("a waiter behind a request waiting for its service answered %d, want 503", c)
 	}
-	if c := <-held; c != http.StatusServiceUnavailable {
-		t.Fatalf("the ended request answered %d, want 503", c)
+	if c := <-held; c != http.StatusGatewayTimeout {
+		t.Fatalf("the request waiting for its service answered %d, want 504 at the header timeout", c)
 	}
 	// The event stream is still open: a read does not end at once.
 	buf := make([]byte, 1)
@@ -813,5 +813,55 @@ func TestAStartFirstDeployOfEightReplicasFits(t *testing.T) {
 		if l["reason"] == register.TooManyForPrincipal && !strings.Contains(fmt.Sprint(l["msg"]), "start-first deploy of more than 8 tasks") {
 			t.Fatalf("the refusal does not say what the cap is for: %v", l["msg"])
 		}
+	}
+}
+
+// A long poll waits for its service, not for its client: the eviction's
+// fallback never ends it. A waiter ends the upload stalled on its client
+// instead, and the poll gets its answer.
+func TestALongPollIsNotEndedForAWaiter(t *testing.T) {
+	lines := &logLines{}
+	e := start(t, options{maxRequests: 4, maxPerSession: 2, maxRequestsPerPrincipal: 2, queueWait: 2 * time.Second,
+		evictAfter: time.Second, sharedSources: true, log: slog.New(slog.NewJSONHandler(lines, nil))})
+	svc := e.dial(t, "qits-githost-goservice")
+	mustClaim(t, svc, "/githost/public")
+	svc.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/githost/public/poll":
+			select {
+			case <-time.After(6 * time.Second):
+				_, _ = io.WriteString(w, "event")
+			case <-r.Context().Done():
+			}
+		case "/githost/public/up":
+			_, _ = io.Copy(io.Discard, r.Body)
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	poll := make(chan string, 1)
+	go func() {
+		res, err := e.public.Get(e.publicURL + "/githost/public/poll")
+		if err != nil {
+			poll <- err.Error()
+			return
+		}
+		b, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		poll <- fmt.Sprintf("%d %s", res.StatusCode, b)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	e.trickle(t, "/githost/public/up")
+	time.Sleep(3500 * time.Millisecond)
+	if code := e.getFrom("127.0.0.1", "/githost/public/x"); code != http.StatusNoContent {
+		t.Fatalf("the waiter answered %d", code)
+	}
+	select {
+	case got := <-poll:
+		if got != "200 event" {
+			t.Fatalf("the long poll answered %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the long poll did not end")
 	}
 }

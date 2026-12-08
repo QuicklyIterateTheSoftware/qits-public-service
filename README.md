@@ -267,10 +267,12 @@ worst case fits it:
   request, and only one **stalled on its client**: over the last 10 s it spent at least half the
   time waiting inside a read of its request body or a write of its answer, and moved less than
   8 KiB/s (8 times the minimum rate); each direction's wait counts on its own, so trickling an
-  answer does not hide a stalled upload. Or, the fallback: it is older than 30 s and moved less
-  than 1 KiB/s over the last 10 s, whatever it waits for (a long poll can be ended this way). A
-  request whose client keeps up 8 KiB/s, an idle server-sent events stream and a WebSocket are
-  never ended. The stalled request must hold a
+  answer does not hide a stalled upload. Or, the fallback: it is older than 30 s, moved less than
+  1 KiB/s over the last 10 s, and does not now wait for its service (for the answer's headers
+  after the whole request body, or inside a read of the answer's body). A request whose client
+  keeps up 8 KiB/s, a long poll, an idle server-sent events stream and a WebSocket are never
+  ended. Of the requests that may be ended, one stalled on its client goes before one of the
+  fallback; then one of an application above its share; then the oldest. The stalled request must hold a
   place the waiter can then take: in its session when the session is full, in its application when
   that is full; when only the total is full, in the waiter's own application, or in an application
   above its share (64 over the applications holding places) while the waiter's is below it. A

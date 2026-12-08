@@ -274,7 +274,7 @@ func (s *slots) victim(sess *routing.Session, maxAll, maxPrincipal, maxSess int,
 	}
 	now := time.Now()
 	var pick *place
-	var slowest float64
+	pickKind, pickOver := notStalled, false
 	for p := range s.places {
 		switch {
 		case p.evicting, p.done, now.Sub(p.start) < window:
@@ -287,9 +287,18 @@ func (s *slots) victim(sess *routing.Session, maxAll, maxPrincipal, maxSess int,
 			(s.perPrincipal[principal] >= share || s.perPrincipal[p.sess.Principal] <= share):
 			continue
 		}
-		rate, stalled := p.prog.stalled(now, now.Sub(p.start), window, floor, floor/8)
-		if stalled && (pick == nil || rate < slowest) {
-			pick, slowest = p, rate
+		kind := p.prog.stalled(now, now.Sub(p.start), window, floor, floor/8)
+		if kind == notStalled {
+			continue
+		}
+		// Preferred: stalled on its client over the fallback; then one of
+		// an application above its share; then the oldest.
+		over := s.perPrincipal[p.sess.Principal] > max(1, maxAll/max(1, len(s.perPrincipal)))
+		switch {
+		case pick == nil, kind < pickKind,
+			kind == pickKind && over && !pickOver,
+			kind == pickKind && over == pickOver && p.start.Before(pick.start):
+			pick, pickKind, pickOver = p, kind, over
 		}
 	}
 	return pick
@@ -333,6 +342,36 @@ type progress struct {
 	bytes     float64 // decayed
 	blocked   [2]time.Time
 	streaming atomic.Bool // an event stream or an upgraded connection
+	// What the request waits for the service: its answer's headers once
+	// the request body is sent (bodyDone, headers), or a read of the
+	// answer's body (onService, guarded by mu).
+	bodyDone  atomic.Bool
+	headers   atomic.Bool
+	onService bool
+}
+
+// forService tells whether the request now waits for the service rather
+// than for its client. The caller holds mu.
+func (p *progress) forService() bool {
+	return p.onService || (p.bodyDone.Load() && !p.headers.Load())
+}
+
+// serviceBody marks the reads of the answer's body from the service: while
+// one waits, the request waits for the service.
+type serviceBody struct {
+	io.ReadCloser
+	prog *progress
+}
+
+func (b *serviceBody) Read(p []byte) (int, error) {
+	b.prog.mu.Lock()
+	b.prog.onService = true
+	b.prog.mu.Unlock()
+	n, err := b.ReadCloser.Read(p)
+	b.prog.mu.Lock()
+	b.prog.onService = false
+	b.prog.mu.Unlock()
+	return n, err
 }
 
 func (p *progress) decay(now time.Time, window time.Duration) {
@@ -364,14 +403,21 @@ func (p *progress) end(dir int, now time.Time, n int, window time.Duration) {
 	p.bytes += float64(n)
 }
 
-// stalled tells whether the request may be ended for a waiter, and its
-// rate. It may when it spent at least half the window waiting for its
-// client and moved less than floor bytes per second meanwhile; or, the
-// fallback, when it is older than three windows, moved less than minRate
-// bytes per second over the window, and is no event stream or upgraded
-// connection, whatever it waits for. A request that moves its bytes, and an
-// idle event stream, may not.
-func (p *progress) stalled(now time.Time, age, window time.Duration, floor, minRate int64) (float64, bool) {
+// The kinds of an evictable request, the first preferred.
+const (
+	notStalled  = iota
+	onClient    // spent half the window waiting for its client
+	movesLittle // the fallback
+)
+
+// stalled tells whether the request may be ended for a waiter, and how.
+// It may when it spent at least half the window waiting for its client and
+// moved less than floor bytes per second meanwhile (onClient); or, the
+// fallback (movesLittle), when it is older than three windows, moved less
+// than minRate bytes per second over the window, is no event stream or
+// upgraded connection, and does not now wait for the service (a long poll).
+// A request that moves its bytes, and an idle event stream, may not.
+func (p *progress) stalled(now time.Time, age, window time.Duration, floor, minRate int64) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.decay(now, window)
@@ -382,10 +428,13 @@ func (p *progress) stalled(now time.Time, age, window time.Duration, floor, minR
 		}
 	}
 	rate := p.bytes / window.Seconds()
-	if wait >= window.Seconds()/2 && rate < float64(floor) {
-		return rate, true
+	switch {
+	case wait >= window.Seconds()/2 && rate < float64(floor):
+		return onClient
+	case age >= 3*window && rate < float64(minRate) && !p.streaming.Load() && !p.forService():
+		return movesLittle
 	}
-	return rate, age >= 3*window && rate < float64(minRate) && !p.streaming.Load()
+	return notStalled
 }
 
 func (h *Handler) refused(sess *routing.Session, maxAll, maxSess, maxSource int) {
@@ -531,6 +580,9 @@ func (b *meteredBody) Read(p []byte) (int, error) {
 	b.prog.begin(reading, now)
 	n, err := b.ReadCloser.Read(p)
 	b.prog.end(reading, time.Now(), n, b.window)
+	if err != nil {
+		b.prog.bodyDone.Store(true)
+	}
 	_ = b.rc.SetReadDeadline(time.Time{})
 	b.m.moved(n, time.Since(now))
 	return n, err

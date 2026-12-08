@@ -182,7 +182,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// forwarded one is bound by MaxDuration and the meters instead, so a
 	// WebSocket is not cut by it.
 	_ = rc.SetReadDeadline(time.Time{})
-	if r.Body != nil && r.Body != http.NoBody {
+	if r.Body == nil || r.Body == http.NoBody {
+		pl.prog.bodyDone.Store(true)
+	} else {
 		r.Body = &meteredBody{ctx: ctx, ReadCloser: r.Body, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}
 	}
 	h.forward(&meteredWriter{ResponseWriter: w, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}, r, prefix, sess, stream, &pl.prog)
@@ -306,6 +308,10 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 			if res.StatusCode == http.StatusSwitchingProtocols ||
 				strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "text/event-stream") {
 				prog.streaming.Store(true)
+			}
+			prog.headers.Store(true)
+			if res.Body != nil && res.StatusCode != http.StatusSwitchingProtocols {
+				res.Body = &serviceBody{ReadCloser: res.Body, prog: prog}
 			}
 			h.originHeaders(res.Header, prefix, sess)
 			h.cookies(res.Header, prefix, sess)
