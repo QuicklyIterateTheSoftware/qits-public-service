@@ -1,52 +1,51 @@
 # How qits-deployments deploys this repository. It reads this file from the git host at the built
 # sha, so the answer travels with the commit.
 #
-# THE APPLICATION is qits-public (image qits/qits-public, idp client <env>-qits-public, wire alias
-# <env>-qits-public): the claiming services dial tasks.<env>-qits-public:9443, and the workload
-# certificate this service presents there carries the DNS name <env>-qits-public.
+# THE APPLICATION is qits-public (image qits/qits-public). It has no wire alias and no idp client:
+# no service dials it on a private network, and it dials nothing (qits-3523). The claiming services
+# reach it at its public name through the internet, as anyone does.
 application: qits-public
 
 # THE PUBLIC NAME (qits-3262, reconcile of 2026-12-06): public.qits.<domain>. `public_name: true`
-# tells qits-dns to write this one host as a public CNAME to node.<domain>. It needs the
-# qits-deployments release that knows the key: an older deployer refuses the file.
+# tells qits-dns to write this one host as a public CNAME to node.<domain>.
 host: public
 public_name: true
-
-# A host needs a route. /public is this service's plain listener (:8080) on the private edge:
-# health under /public/q. The public traffic does not come this way.
-routes: /public
 health_path: /q/health/ready
 
-# PRIVATE: on qits-private only. The public traffic comes through swarm's routing mesh on the
-# published port, which joins no second overlay. :9443 (registration) and :8080 are not
-# published, so only qits-private reaches them.
-exposure: private
+# ISOLATED (qits-3523, owner ruling 2026-12-08): attached to no overlay network. A compromise of
+# the public host must not reach any private service, so it shares no network with one. The public
+# traffic and the registration of claiming services both come through swarm's routing mesh on the
+# published port; no edge routes to it, so it has no `routes:`. The health check is the container's
+# own curl on localhost:8080. It needs the qits-deployments release that knows `exposure: isolated`
+# and a host without routes: an older deployer refuses this file.
+exposure: isolated
 
-# THE PUBLIC PORT, 443 (qits-3262 T9). The public edge gave it up in its release 2026.1207.183731
-# and publishes nothing, so this needs no `takes_over_publishes_from:`. The temporary 9444 goes in
-# the same update: nothing used it. A cold boot is the exception: the seed edge holds 443 until the
-# deployer deploys qits-edge and reaps it; a qits-public create before that is refused (qits-3262 T11).
+# THE PUBLIC PORT, 443, the only one: public requests and, with ALPN qits-public/1, the claiming
+# services' registration. :8080 (health) is not published. Ingress mode: no other service publishes
+# in ingress mode, so the routing mesh's network holds no private service either.
 publishes: 443:8443
 publish_mode: ingress
 
-# START-FIRST: the claiming services hold a session to every qits-public task, so the new task
-# serves within about 2 s of appearing in tasks.<env>-qits-public. On SIGTERM the old task stops
-# taking requests and lets the running ones finish for up to 110 s, inside the grace period.
+# START-FIRST: on SIGTERM the old task says goaway to every claiming session, so each service dials
+# the public name again and the mesh sends it to the new task; the old task lets the running
+# requests finish for up to 110 s, inside the grace period. A new task holds requests for a granted
+# prefix up to 10 s in its first 30 s while the services arrive.
 update_order: start-first
 stop_grace_period: 2m
 
 memory: 128m
 
-# Its own idp service client: the bearer for the claim table (qits-deployments) and for the
-# workload certificate and the trust anchors (qits-certificates).
-resources: idp:client
-
-# THE PUBLIC CERTIFICATE: the deployer hands the wildcard certificate and its key out as swarm
-# secrets and names the files in QITS_TLS_CERT_FILE and QITS_TLS_KEY_FILE. The service holds
-# nothing else of the edge's Let's Encrypt store; the ACME account key stays with the edge.
+# No `resources:`: no idp client, no database. What qits-public needs comes from the deployer at
+# deploy time, through the Docker API, with no network:
+# - the public certificate (`tls: wildcard`, swarm secrets, QITS_TLS_CERT_FILE/QITS_TLS_KEY_FILE);
+# - the trust anchors (QITS_TRUST_ANCHORS, which the deployer injects into every service): a
+#   claiming service's workload certificate must chain to them;
+# - the claim table (QITS_PUBLIC_CLAIM_TABLE, contract C2's body), built from every service's
+#   .config/qits/public.yml. A changed table or anchor bundle redeploys this service.
+# The service refuses to start without the table or the anchors.
 #
-# certificate_reload: restart. The service reads the files again when they change, but a swarm
-# secret never changes inside a running task: the deployer redeploys the service with the new
-# certificate instead. Start-first and one session per task make that restart drop no request.
+# certificate_reload: restart. A swarm secret never changes inside a running task: the deployer
+# redeploys the service with the new certificate. Start-first and goaway make that restart drop no
+# request.
 tls: wildcard
 certificate_reload: restart
