@@ -43,12 +43,10 @@ type Limits struct {
 	// BodyTimeout. Time between transfers (server-sent events waiting for
 	// the next event) does not count.
 	MinRate int64
-	// SharedAddr tells whether a client address is shared by many clients,
-	// so a cap per source would be a cap on everyone; default
-	// server.OnAttachedNetwork. Behind swarm's ingress mode every client
-	// shows the routing mesh's address, so there the per-source cap does
-	// not act at all.
-	SharedAddr func(addr string) bool
+	// SharedSources says every client shows one shared address, as behind
+	// swarm's ingress mode; then the per-source cap does not act. False, the
+	// default, keeps it.
+	SharedSources bool
 }
 
 func (l *Limits) maxDuration() time.Duration { return orDefault(l.MaxDuration, 5*time.Minute) }
@@ -67,20 +65,17 @@ func orDefaultInt(n, def int) int {
 	return def
 }
 
-// source is the per-source key of addr, or "" when the address is shared.
+// source is the per-source key of a request's address, or "" when
+// sources are shared.
 func (h *Handler) source(remote string) string {
+	if h.SharedSources {
+		return ""
+	}
 	host, _, err := net.SplitHostPort(remote)
 	if err != nil {
 		host = remote
 	}
-	shared := server.OnAttachedNetwork
-	if h.SharedAddr != nil {
-		shared = h.SharedAddr
-	}
-	if shared(host) {
-		return ""
-	}
-	return host
+	return server.SourceKey(host)
 }
 
 // slots counts the forwarded requests.

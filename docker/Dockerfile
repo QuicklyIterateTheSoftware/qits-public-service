@@ -59,4 +59,11 @@ EXPOSE 8080 8443
 # set and no_new_privs and executes itself again. It refuses to start if any step fails. See the
 # README, "No connection out".
 USER 0
+
+# CLIENT ADDRESSES: the deployment publishes in swarm's ingress mode (`publish_mode: ingress` in
+# .config/qits/deployments.yml), so every client shows the routing mesh's address, never its own
+# (qits-2797). A per-source cap would be one cap on everyone, so it is switched off here, where the
+# publish mode is decided; deployment_test.go keeps the two in step. Without this value the
+# per-source caps apply.
+ENV QITS_PUBLIC_CLIENT_ADDRESSES=shared-ingress
 ENTRYPOINT ["/work/qits-public"]

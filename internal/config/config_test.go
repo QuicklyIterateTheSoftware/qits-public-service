@@ -20,7 +20,7 @@ func setAll(t *testing.T, anchors string) {
 		"QITS_PUBLIC_FIRST_CLAIM_TIMEOUT", "QITS_PUBLIC_MAX_SESSIONS", "QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL",
 		"QITS_PUBLIC_MAX_HANDSHAKES", "QITS_PUBLIC_MAX_CONNECTIONS", "QITS_PUBLIC_MAX_REQUESTS", "QITS_PUBLIC_MAX_REQUESTS_PER_SESSION",
 		"QITS_PUBLIC_BODY_TIMEOUT", "QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", "QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE",
-		"QITS_PUBLIC_MAX_REQUEST_DURATION", "QITS_PUBLIC_MIN_TRANSFER_RATE"} {
+		"QITS_PUBLIC_MAX_REQUEST_DURATION", "QITS_PUBLIC_MIN_TRANSFER_RATE", "QITS_PUBLIC_CLIENT_ADDRESSES"} {
 		t.Setenv(name, "")
 	}
 	t.Setenv("QITS_DOMAIN", "example.test")
@@ -42,7 +42,7 @@ func TestDefaults(t *testing.T) {
 		c.SlotWait != 5*time.Second || c.CertTimeout != 3*time.Second || c.MaxPending != 512 ||
 		c.MaxHandshakes != 256 || c.MaxConnections != 256 || c.MaxRequests != 64 || c.MaxRequestsPerSession != 16 ||
 		c.BodyTimeout != 30*time.Second || c.MaxConnectionsPerSource != 32 || c.MaxRequestsPerSource != 16 ||
-		c.MaxRequestDuration != 5*time.Minute || c.MinTransferRate != 1024 ||
+		c.MaxRequestDuration != 5*time.Minute || c.MinTransferRate != 1024 || c.SharedSources ||
 		c.FirstClaimTimeout != 10*time.Second || c.MaxSessions != 128 || c.MaxSessionsPerPrincipal != 8 {
 		t.Fatalf("defaults: %+v", c)
 	}
@@ -92,6 +92,7 @@ func TestMissingConfigurationStopsTheStart(t *testing.T) {
 		"no transfer rate":                      func() { t.Setenv("QITS_PUBLIC_MIN_TRANSFER_RATE", "0") },
 		"a transfer rate of one byte":           func() { t.Setenv("QITS_PUBLIC_MIN_TRANSFER_RATE", "1") },
 		"a huge transfer rate":                  func() { t.Setenv("QITS_PUBLIC_MIN_TRANSFER_RATE", "100000000") },
+		"an unknown kind of client address":     func() { t.Setenv("QITS_PUBLIC_CLIENT_ADDRESSES", "shared") },
 		"a minute's handshake":                  func() { t.Setenv("QITS_PUBLIC_HANDSHAKE_TIMEOUT", "2m") },
 	} {
 		setAll(t, string(ca.PEM))
@@ -164,5 +165,19 @@ func TestTheDefaultLimitsFitTheDeclaredMemory(t *testing.T) {
 	}
 	if err := c.Fits(256 << 20); err == nil {
 		t.Fatalf("a worst case of %d MiB fits 256 MiB", c.Budget()>>20)
+	}
+}
+
+// Only the explicit value says the client addresses are shared; without
+// it the per-source caps apply.
+func TestSharedClientAddressesAreExplicit(t *testing.T) {
+	setAll(t, string(testpki.NewCA(t, "anchors").PEM))
+	t.Setenv("QITS_PUBLIC_CLIENT_ADDRESSES", "shared-ingress")
+	if c, err := Load(); err != nil || !c.SharedSources {
+		t.Fatalf("shared-ingress: %v %v", c.SharedSources, err)
+	}
+	t.Setenv("QITS_PUBLIC_CLIENT_ADDRESSES", "own")
+	if c, err := Load(); err != nil || c.SharedSources {
+		t.Fatalf("own: %v %v", c.SharedSources, err)
 	}
 }

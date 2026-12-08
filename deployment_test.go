@@ -106,3 +106,17 @@ func TestTheImageStartsAsRootForTheEgressLock(t *testing.T) {
 		t.Error("the binary is not root-owned and read-only for the service's user")
 	}
 }
+
+// Ingress-mode publishing hides every client's address behind the mesh's,
+// so the image must say the client addresses are shared; host mode would
+// show them, and then the image must not.
+func TestTheClientAddressSettingFollowsThePublishMode(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("docker", "Dockerfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := strings.Contains(string(raw), "\nENV QITS_PUBLIC_CLIENT_ADDRESSES=shared-ingress\n")
+	if ingress := declaration(t)["publish_mode"] == "ingress"; ingress != shared {
+		t.Fatalf("publish_mode ingress %v, but the image says shared client addresses %v", ingress, shared)
+	}
+}

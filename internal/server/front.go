@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -78,10 +79,11 @@ type Front struct {
 	// have caps of their own (package register).
 	MaxConns          int
 	MaxConnsPerSource int
-	// SharedAddr tells whether a source address is shared by many clients
-	// and so takes no per-source cap; default OnAttachedNetwork.
-	SharedAddr func(addr string) bool
-	Log        *slog.Logger
+	// SharedSources says every client shows one shared address, as behind
+	// swarm's ingress mode (QITS_PUBLIC_CLIENT_ADDRESSES=shared-ingress);
+	// then no per-source cap acts. False, the default, keeps them.
+	SharedSources bool
+	Log           *slog.Logger
 
 	mu          sync.Mutex
 	ln          net.Listener
@@ -155,8 +157,8 @@ func (f *Front) leave(r *registration) {
 // conn is one public connection after its handshake.
 type conn struct {
 	tc     net.Conn // the *tls.Conn the HTTP server holds
-	source string   // "" when the address is shared (see SharedAddr)
-	idle   bool     // no request running (new or idle)
+	source string   // SourceKey of its address; "" when sources are shared
+	busy   int      // requests on it that hold a forwarding place
 	since  time.Time
 }
 
@@ -165,7 +167,10 @@ type conn struct {
 // longest (of all, or of that source) is closed to make room; when none is
 // idle the new one is closed. So one client cannot hold every place: an idle
 // connection is the first to go, and a busy one ends by the request limits.
-// The count drops when the connection closes.
+// A connection is busy only while one of its requests holds a forwarding
+// place (Forwarding); anything else, a request for an unclaimed path or a
+// slow body that is not forwarded, leaves it evictable. The count drops
+// when the connection closes.
 func (f *Front) admit(raw *trackedConn, tc net.Conn, addr string) bool {
 	max, perSource := f.MaxConns, f.MaxConnsPerSource
 	if max <= 0 {
@@ -174,8 +179,8 @@ func (f *Front) admit(raw *trackedConn, tc net.Conn, addr string) bool {
 	if perSource <= 0 {
 		perSource = 32
 	}
-	source := addr
-	if f.shared(addr) {
+	source := SourceKey(addr)
+	if f.SharedSources {
 		source = ""
 	}
 	for {
@@ -192,7 +197,7 @@ func (f *Front) admit(raw *trackedConn, tc net.Conn, addr string) bool {
 			victim, reason = f.oldestIdle(""), "too-many-connections"
 		}
 		if reason == "" {
-			f.conns[tc] = &conn{tc: tc, source: source, idle: true, since: time.Now()}
+			f.conns[tc] = &conn{tc: tc, source: source, since: time.Now()}
 			if source != "" {
 				f.perSource[source]++
 			}
@@ -223,7 +228,7 @@ func (f *Front) admit(raw *trackedConn, tc net.Conn, addr string) bool {
 func (f *Front) oldestIdle(source string) *conn {
 	var best *conn
 	for _, c := range f.conns {
-		if !c.idle || (source != "" && c.source != source) {
+		if c.busy > 0 || (source != "" && c.source != source) {
 			continue
 		}
 		if best == nil || c.since.Before(best.since) {
@@ -253,49 +258,60 @@ func (f *Front) forgetLocked(tc net.Conn) {
 	}
 }
 
-// connState follows the HTTP server's view of each connection: idle (no
-// request running) or busy.
-func (f *Front) connState(tc net.Conn, state http.ConnState) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	c, ok := f.conns[tc]
-	if !ok {
-		return
+type connKey struct{}
+
+// connContext puts the connection into its requests' context, so
+// Forwarding can find it.
+func (f *Front) connContext(ctx context.Context, c net.Conn) context.Context {
+	return context.WithValue(ctx, connKey{}, &connRef{f: f, tc: c})
+}
+
+type connRef struct {
+	f  *Front
+	tc net.Conn
+}
+
+// Forwarding marks the connection of the request ctx belongs to as busy
+// until done is called: it holds a forwarding place and is not evicted. A
+// context with no connection of a Front marks nothing.
+func Forwarding(ctx context.Context) (done func()) {
+	ref, _ := ctx.Value(connKey{}).(*connRef)
+	if ref == nil {
+		return func() {}
 	}
-	idle := state == http.StateNew || state == http.StateIdle
-	if idle != c.idle {
-		c.idle, c.since = idle, time.Now()
+	ref.f.mu.Lock()
+	if c := ref.f.conns[ref.tc]; c != nil {
+		c.busy++
+	}
+	ref.f.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			ref.f.mu.Lock()
+			defer ref.f.mu.Unlock()
+			if c := ref.f.conns[ref.tc]; c != nil {
+				if c.busy--; c.busy == 0 {
+					c.since = time.Now()
+				}
+			}
+		})
 	}
 }
 
-// shared tells whether addr is an address many clients share, so a cap per
-// source would be a cap on everyone. Behind swarm's ingress mode every
-// client shows the address of the routing mesh, which sits on a network
-// this container is attached to (qits-2797); such an address is no source.
-func (f *Front) shared(addr string) bool {
-	if f.SharedAddr != nil {
-		return f.SharedAddr(addr)
-	}
-	return OnAttachedNetwork(addr)
-}
-
-// OnAttachedNetwork tells whether addr lies in a network one of this
-// host's interfaces is on (loopback included).
-func OnAttachedNetwork(addr string) bool {
-	ip := net.ParseIP(addr)
-	if ip == nil {
-		return true
-	}
-	addrs, err := net.InterfaceAddrs()
+// SourceKey is the per-source key of a client address: an IPv4 address
+// (also written IPv4-mapped in IPv6) as itself, an IPv6 address as its /64,
+// which one client usually holds whole.
+func SourceKey(addr string) string {
+	ip, err := netip.ParseAddr(addr)
 	if err != nil {
-		return true
+		return addr
 	}
-	for _, a := range addrs {
-		if n, ok := a.(*net.IPNet); ok && n.Contains(ip) {
-			return true
-		}
+	ip = ip.Unmap()
+	if ip.Is4() {
+		return ip.String()
 	}
-	return false
+	p, _ := ip.Prefix(64)
+	return p.String()
 }
 
 func (f *Front) perSourceInit() {
@@ -492,13 +508,7 @@ func (f *Front) Serve(ln net.Listener, srv *http.Server) error {
 	public := f.public
 	f.mu.Unlock()
 	srv.TLSConfig = PublicTLS(f.Certs)
-	prior := srv.ConnState
-	srv.ConnState = func(c net.Conn, st http.ConnState) {
-		f.connState(c, st)
-		if prior != nil {
-			prior(c, st)
-		}
-	}
+	srv.ConnContext = f.connContext
 	go func() { _ = srv.Serve(public) }()
 	for {
 		raw, err := ln.Accept()

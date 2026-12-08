@@ -93,6 +93,12 @@ type Config struct {
 	// Behind swarm's ingress every client shows the mesh's address, which
 	// takes no per-source cap, so there it does not act.
 	MaxConnectionsPerSource int
+	// SharedSources is QITS_PUBLIC_CLIENT_ADDRESSES=shared-ingress: every
+	// client shows one shared address (swarm's ingress mode publishes so),
+	// and the per-source caps do not act. `own` or no value: each client
+	// shows its own address and the per-source caps apply. Any other value
+	// stops the start.
+	SharedSources bool
 	// MaxRequests caps the public requests forwarded at once, and
 	// MaxRequestsPerSession those on one claiming session; past a cap a
 	// request answers 503 (QITS_PUBLIC_MAX_REQUESTS, default 64;
@@ -228,6 +234,13 @@ func Load() (Config, error) {
 	}
 	if c.MaxConnectionsPerSource, err = positiveAtMost("QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", 32, 4096); err != nil {
 		return c, err
+	}
+	switch v := get("QITS_PUBLIC_CLIENT_ADDRESSES", "own"); v {
+	case "own":
+	case "shared-ingress":
+		c.SharedSources = true
+	default:
+		return c, fmt.Errorf("QITS_PUBLIC_CLIENT_ADDRESSES: %q is neither `own` nor `shared-ingress`", v)
 	}
 	if c.MaxRequestsPerSource, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE", 16, 1024); err != nil {
 		return c, err

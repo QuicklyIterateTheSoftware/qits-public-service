@@ -205,13 +205,17 @@ worst case fits it:
 
 - TLS handshakes at once: 256; past it the oldest is closed, never the new one.
 - Public connections after their handshake: 256 in all, 32 per client address. Past a cap the
-  connection idle the longest (in all, or of that address) is closed to make room; a connection is
-  idle while no request runs on it, and half a request counts as idle. Only when none is idle is the
-  new one closed. So one client holding every place locks no one out. Registrations do not count
+  connection idle the longest (in all, or of that address) is closed to make room. A connection is
+  busy only while one of its requests holds a forwarding place; one that forwards nothing (an
+  unclaimed path, half a request, a body that is never read) is always evictable. Only when every
+  connection is busy is the new one closed. So one client holding every place locks no one out. Registrations do not count
   here: their sessions have their own caps.
 - HTTP/2: 16 streams per connection, 64 KiB of unread request body per connection and 32 KiB per
-  stream, headers at most 16 KiB (also HTTP/1.1). Headers must arrive within 10 s; an idle
-  connection closes after 60 s; an HTTP/2 connection that can write nothing for 30 s closes.
+  stream, headers at most 16 KiB (also HTTP/1.1). Headers must arrive within 10 s; a request that is
+  not forwarded must be read within 30 s; an idle connection closes after 60 s; an HTTP/2
+  connection that can write nothing for 30 s closes. An HTTP/1.1 request with a body that is not
+  forwarded (400, 404, 503) is answered with `Connection: close` and the connection closes at once;
+  the body is not read.
 - Bodies, both ways: a transfer has a budget of 30 s of waiting (`QITS_PUBLIC_BODY_TIMEOUT`). Each
   read of a request body and each write of a response spends the time it waits for the client, and
   earns one second per 1024 bytes moved (`QITS_PUBLIC_MIN_TRANSFER_RATE`), up to 30 s. When the
@@ -226,12 +230,14 @@ worst case fits it:
   request can hold yamux's smallest receive window, 256 KiB.
 - Registrations waiting for their certificate: 512; claiming sessions: 128.
 
-**Client addresses.** The service publishes in swarm's ingress mode (`publish_mode: ingress`), so
-every client shows the address of the routing mesh, not its own (qits-2797). The real client address
-is not visible. A per-address cap applies only to an address outside every network the container is
-attached to; the mesh's address is on the ingress network, so behind ingress the per-address caps do
-not act at all, and never become one cap on everyone. There, idle eviction, the timeouts, the rate
-and duration limits and the total caps are what protect the service.
+**Client addresses.** A per-address cap counts an IPv4 address (also written IPv4-mapped) by
+itself and an IPv6 address by its /64. But the service publishes in swarm's ingress mode
+(`publish_mode: ingress`), so every client shows the address of the routing mesh, not its own
+(qits-2797): the real client address is not visible, and a per-address cap would be one cap on
+everyone. So the image sets `QITS_PUBLIC_CLIENT_ADDRESSES=shared-ingress`, and in this deployment
+**the per-address caps are inactive**. Idle eviction, the timeouts, the rate and duration limits and
+the total caps carry the protection. The setting is explicit: without it, or with `own`, the
+per-address caps apply; `deployment_test.go` keeps it in step with the publish mode.
 
 `internal/config` `Budget` adds up the worst case of every limit (~174 MiB with the defaults). At
 start the service reads the container's memory from its cgroup, sets the Go heap's soft limit to
@@ -273,8 +279,9 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_PUBLIC_BODY_TIMEOUT` | `30s`, at most `5m` | The waiting budget of a body transfer, each way. |
 | `QITS_PUBLIC_MIN_TRANSFER_RATE` | `1024` bytes/s, from `64` to `1048576` | The slowest a client may send or read a body while the transfer waits for it. |
 | `QITS_PUBLIC_MAX_REQUEST_DURATION` | `5m`, at most `1h` | Every forwarded request ends then. |
-| `QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE` | `32`, at most `4096` | Public connections of one client address (not acting behind ingress). |
-| `QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE` | `16`, at most `1024` | Forwarded requests of one client address (not acting behind ingress). |
+| `QITS_PUBLIC_CLIENT_ADDRESSES` | `own`; the image sets `shared-ingress` | `own`: each client shows its own address and the per-address caps apply. `shared-ingress`: every client shows the mesh's address; the per-address caps do not act. |
+| `QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE` | `32`, at most `4096` | Public connections of one client address (IPv6: one /64). |
+| `QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE` | `16`, at most `1024` | Forwarded requests of one client address (IPv6: one /64). |
 | `QITS_PUBLIC_HANDSHAKE_TIMEOUT` | `10s`, at most `1m` | A public (browser) TLS handshake. |
 | `QITS_PUBLIC_SUMMARY_INTERVAL` | `5m` | How often the `summary` line is written. |
 | `QITS_PUBLIC_FIRST_CLAIM_TIMEOUT` | `10s`, at most `1m` | A session with no granted claim by then ends. |

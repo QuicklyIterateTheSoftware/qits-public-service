@@ -55,6 +55,20 @@ type Handler struct {
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	server.SecurityHeaders(w.Header())
+	// A request that is not forwarded has its body never read: the
+	// connection closes after the answer instead of draining it, so a slow
+	// body cannot keep it.
+	forwarded := false
+	if r.ProtoMajor == 1 && r.Body != nil && r.Body != http.NoBody {
+		w.Header().Set("Connection", "close")
+		// The server would read up to 256 KiB of the unread body before it
+		// closes; a read deadline in the past stops that at once.
+		defer func() {
+			if !forwarded {
+				_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+			}
+		}()
+	}
 	p := r.URL.Path
 	if !canonical(r.URL) {
 		h.Stats.BadRequest()
@@ -109,6 +123,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer h.give(sess, source)
+	forwarded = true
+	w.Header().Del("Connection")
+	// Busy for eviction only now, while it holds a forwarding place.
+	defer server.Forwarding(r.Context())()
 	h.Stats.Served(prefix)
 	// The whole request, a WebSocket included, ends at MaxDuration.
 	end := time.Now().Add(h.maxDuration())
@@ -116,6 +134,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	r = r.WithContext(ctx)
 	rc := http.NewResponseController(w)
+	// The server's ReadTimeout is for requests that are not forwarded; a
+	// forwarded one is bound by MaxDuration and the meters instead, so a
+	// WebSocket is not cut by it.
+	_ = rc.SetReadDeadline(time.Time{})
 	if r.Body != nil && r.Body != http.NoBody {
 		r.Body = &meteredBody{ReadCloser: r.Body, rc: rc, m: h.meter(end)}
 	}

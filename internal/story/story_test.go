@@ -74,7 +74,7 @@ type options struct {
 	maxPerSource               int
 	queueWait, maxDuration     time.Duration
 	minRate                    int64
-	sharedAddr                 func(string) bool
+	sharedSources              bool
 }
 
 func start(t *testing.T, o options) *env {
@@ -107,7 +107,7 @@ func start(t *testing.T, o options) *env {
 		Started: time.Now(), HoldWindow: o.holdWindow, HoldMax: o.holdMax,
 		Limits: proxy.Limits{MaxStreams: o.maxRequests, MaxStreamsPerSession: o.maxPerSession, BodyTimeout: o.bodyTimeout,
 			MaxStreamsPerSource: o.maxPerSource, QueueWait: o.queueWait, MaxDuration: o.maxDuration, MinRate: o.minRate,
-			SharedAddr: o.sharedAddr},
+			SharedSources: o.sharedSources},
 	}
 	if o.addr == "" {
 		o.addr = "127.0.0.1:0"
@@ -1348,11 +1348,10 @@ func TestARequestWaitsBrieflyForAPlace(t *testing.T) {
 }
 
 // One client address holds at most MaxStreamsPerSource forwarded requests;
-// another address is not held back. An address many clients share takes no
-// per-source cap.
+// another address is not held back. When the deployment says every client
+// shows one shared address, no per-source cap acts.
 func TestForwardedRequestsPerSourceAreCapped(t *testing.T) {
-	e := start(t, options{maxRequests: 10, maxPerSession: 10, maxPerSource: 1, queueWait: 200 * time.Millisecond,
-		sharedAddr: func(string) bool { return false }})
+	e := start(t, options{maxRequests: 10, maxPerSession: 10, maxPerSource: 1, queueWait: 200 * time.Millisecond})
 	b := &blocker{release: make(chan struct{})}
 	defer close(b.release)
 	c := e.dial(t, "qits-onboarding-service")
@@ -1366,7 +1365,8 @@ func TestForwardedRequestsPerSourceAreCapped(t *testing.T) {
 	go e.getFrom("127.0.0.2", "/onboarding/api/redeem")
 	b.until(t, 2)
 
-	shared := start(t, options{maxRequests: 10, maxPerSession: 10, maxPerSource: 1, queueWait: 200 * time.Millisecond})
+	shared := start(t, options{maxRequests: 10, maxPerSession: 10, maxPerSource: 1, queueWait: 200 * time.Millisecond,
+		sharedSources: true})
 	sb := &blocker{release: make(chan struct{})}
 	defer close(sb.release)
 	sc := shared.dial(t, "qits-onboarding-service")
@@ -1503,5 +1503,33 @@ func TestARequestEndsAtTheLongestDuration(t *testing.T) {
 	res.Body.Close()
 	if took := time.Since(began); took > 3*time.Second || took < 400*time.Millisecond {
 		t.Fatalf("the stream ran %s, want about 500ms", took)
+	}
+}
+
+// A request that is not forwarded, with a body that never comes, is
+// answered and its connection closed; the body is not waited for.
+func TestARequestThatIsNotForwardedClosesItsConnection(t *testing.T) {
+	e := start(t, options{})
+	conn, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.publicCA.Pool(), ServerName: publicHost, NextProtos: []string{"http/1.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = conn.Write([]byte("POST /nothing HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n0123"))
+	br := bufio.NewReader(conn)
+	res, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusNotFound || !res.Close {
+		t.Fatalf("answered %d, close %v", res.StatusCode, res.Close)
+	}
+	if _, err := br.ReadByte(); err == nil {
+		t.Fatal("the connection stayed open for the body")
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatal("the connection stayed open for the body")
 	}
 }

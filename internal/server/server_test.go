@@ -298,7 +298,14 @@ func startLimited(t *testing.T, maxRegistering int, tune ...func(*server.Front))
 	// /block holds its request until the test ends; every other path is 404.
 	release := make(chan struct{})
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/block" {
+		switch r.URL.Path {
+		case "/hold": // runs, but forwards nothing: evictable
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		case "/block": // holds a forwarding place: busy
+			defer server.Forwarding(r.Context())()
 			select {
 			case <-release:
 			case <-r.Context().Done():
@@ -589,13 +596,12 @@ func TestBusyConnectionsAreNotEvicted(t *testing.T) {
 	}
 }
 
-// One source address holds at most MaxConnsPerSource connections; its own
-// idle one makes room, others are untouched. An address many clients share
-// (the routing mesh's, on an attached network) takes no per-source cap.
+// One source address holds at most MaxConnsPerSource connections, also on
+// loopback (the cap applies unless the deployment says sources are
+// shared); its own idle one makes room, others are untouched.
 func TestConnectionsPerSourceAreCapped(t *testing.T) {
 	e := startLimited(t, 0, func(f *server.Front) {
 		f.MaxConns, f.MaxConnsPerSource = 10, 2
-		f.SharedAddr = func(string) bool { return false }
 	})
 	other, ok := publicConnFrom(t, e, "127.0.0.2")
 	if !ok {
@@ -614,7 +620,9 @@ func TestConnectionsPerSourceAreCapped(t *testing.T) {
 		t.Fatal("another source's connection was closed")
 	}
 
-	shared := startLimited(t, 0, func(f *server.Front) { f.MaxConns, f.MaxConnsPerSource = 10, 1 })
+	// Behind swarm's ingress every client shows the mesh's address; the
+	// deployment says so, and no per-source cap acts.
+	shared := startLimited(t, 0, func(f *server.Front) { f.MaxConns, f.MaxConnsPerSource, f.SharedSources = 10, 1, true })
 	var conns []net.Conn
 	for range 3 {
 		c, ok := publicConnFrom(t, shared, "127.0.0.1")
@@ -625,7 +633,7 @@ func TestConnectionsPerSourceAreCapped(t *testing.T) {
 	}
 	for _, c := range conns {
 		if closed(c) {
-			t.Fatal("a per-source cap acted on a shared (loopback) address")
+			t.Fatal("a per-source cap acted with shared sources")
 		}
 	}
 }
@@ -675,7 +683,7 @@ func isTimeout(err error) bool {
 // connections and stalled HTTP/2 writes.
 func TestThePublicServerHasLimits(t *testing.T) {
 	s := server.Public("", server.NotFound(), loaded(t, testpki.NewCA(t, "public")))
-	if s.MaxHeaderBytes != 16<<10 || s.ReadHeaderTimeout != 10*time.Second || s.IdleTimeout != time.Minute {
+	if s.MaxHeaderBytes != 16<<10 || s.ReadTimeout != 30*time.Second || s.ReadHeaderTimeout != 10*time.Second || s.IdleTimeout != time.Minute {
 		t.Fatalf("%+v", s)
 	}
 	h := s.HTTP2
@@ -710,5 +718,42 @@ func TestABusyHTTP2ConnectionIsNotEvicted(t *testing.T) {
 	case err := <-done:
 		t.Fatalf("the running HTTP/2 request ended: %v", err)
 	default:
+	}
+}
+
+// A connection whose request runs but forwards nothing (here a handler
+// that holds it without a forwarding place) stays evictable: it cannot keep
+// its place by keeping a request open.
+func TestAConnectionThatForwardsNothingIsEvictable(t *testing.T) {
+	e := startLimited(t, 0, func(f *server.Front) { f.MaxConns = 1 })
+	c, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test", NextProtos: []string{"http/1.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Write([]byte("GET /hold HTTP/1.1\r\nHost: a\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if _, ok := publicConn(t, e); !ok {
+		t.Fatal("a connection that forwards nothing kept its place")
+	}
+	if !closed(c) {
+		t.Fatal("the connection that forwards nothing stayed open")
+	}
+}
+
+func TestTheSourceKey(t *testing.T) {
+	for in, want := range map[string]string{
+		"203.0.113.7":          "203.0.113.7",
+		"::ffff:203.0.113.7":   "203.0.113.7",
+		"2001:db8:1:2:3:4:5:6": "2001:db8:1:2::/64",
+		"2001:db8:1:2:ffff::1": "2001:db8:1:2::/64",
+		"2001:db8:1:3::1":      "2001:db8:1:3::/64",
+		"fe80::1%eth0":         "fe80::/64",
+	} {
+		if got := server.SourceKey(in); got != want {
+			t.Errorf("%s: %s, want %s", in, got, want)
+		}
 	}
 }

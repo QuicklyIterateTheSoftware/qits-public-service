@@ -75,8 +75,11 @@ func Public(addr string, handler http.Handler, source certsource.CertSource) *ht
 		Handler:           handler,
 		TLSConfig:         PublicTLS(source),
 		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    MaxHeaderBytes,
+		// A backstop for a request that is not forwarded (the proxy clears
+		// it for one that is: MaxDuration and the meters bind that one).
+		ReadTimeout:    ReadTimeout,
+		IdleTimeout:    60 * time.Second,
+		MaxHeaderBytes: MaxHeaderBytes,
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams:          MaxStreamsPerConn,
 			MaxReceiveBufferPerConnection: 64 << 10,
@@ -89,9 +92,11 @@ func Public(addr string, handler http.Handler, source certsource.CertSource) *ht
 	}
 }
 
-// MaxHeaderBytes and MaxStreamsPerConn are the public server's header and
+// ReadTimeout, MaxHeaderBytes and MaxStreamsPerConn are the public
+// server's read deadline (for a request that is not forwarded), header and
 // HTTP/2 stream limits.
 const (
+	ReadTimeout       = 30 * time.Second
 	MaxHeaderBytes    = 16 << 10
 	MaxStreamsPerConn = 16
 )
