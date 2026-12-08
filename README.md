@@ -10,6 +10,41 @@ owner ruling 2026-12-08). A claiming service reaches it at the public name, thro
 like any outside client; public requests travel back down the session the service opened. So a
 compromise of the public host reaches no private service.
 
+## No connection out
+
+`exposure: isolated` puts qits-public on no overlay network, but that alone blocks nothing: a task
+that publishes a port is on swarm's `ingress` network and on `docker_gwbridge`, and both route out
+through the host. So the service locks itself (qits-3523):
+
+1. The container starts as root with `cap_add: NET_ADMIN` and nothing else added. Only as the
+   container's first process (pid 1) does it go on.
+2. It installs nftables rules in its own network namespace (table `inet qits_public`, chain
+   `output`, policy drop): packets of existing connections pass (the answers to inbound requests),
+   and new connections over loopback to `127.0.0.1` or `::1` pass (the container's health check).
+   A new TCP connection anywhere else is rejected (`connect` fails at once with "no route to
+   host"); anything else is dropped (`send` fails with EPERM). Docker's DNS (`127.0.0.11`) is
+   blocked too: no name lookups.
+3. It checks that forbidden connections fail: to the default gateway on the swarm port 2377 and on
+   22, DNS at the gateway and at `127.0.0.11`, an address beyond the default route (`192.0.2.1`),
+   and over IPv6 when there is an IPv6 default route.
+4. It drops every capability from the bounding set, sets no_new_privs, becomes user and group
+   1001 and executes itself again. Code that runs later, even with full control of the process,
+   cannot change the rules: that needs `CAP_NET_ADMIN`, which nothing can give back.
+5. The new process checks that it holds no privilege (`/proc/self/status`) and runs the check of
+   step 3 again. Then it serves.
+
+If any step fails the service does not start (the log says which step). There is no setting that
+skips the lock; outside its container, or without `NET_ADMIN`, the service does not start.
+
+The check of step 3 runs again every minute. When a forbidden connection is not blocked it logs
+ERROR (`event: egress-open`) and readiness (`/q/health/ready`, check `egress lock`) is DOWN.
+
+The rules were proven with Docker on a workstation (plain containers, not swarm): a process as user
+1001 in the locked container could not reach the host's ports (2377, 7946, 5355), the internet, or
+any DNS, could not open raw or packet sockets, and could not delete the table (EPERM); inbound
+requests on the published port and the health check on localhost were answered. Without the lock
+the same container reached all of them.
+
 ## Listeners
 
 | Port | What | Reachable from |
@@ -251,6 +286,9 @@ A limit cannot be turned off: zero, a negative value or one above its maximum st
 has no idp client.
 
 ## Building and tests
+
+The service starts only as a container's first process, as root with `NET_ADMIN` (see "No
+connection out"); `go run .` on a workstation refuses to start. The tests do not need it.
 
     go vet ./... && go test ./...
 

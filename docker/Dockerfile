@@ -47,10 +47,16 @@ FROM mirror.qits.${QITS_DOMAIN}/redhat/ubi9/ubi-minimal:9.6
 WORKDIR /work
 
 # curl-minimal is already in the image, for the deployer's health check.
-COPY --from=build --chown=1001:root /out/qits-public /work/qits-public
+# Owned by root and not writable by the service's user 1001.
+COPY --from=build --chown=0:0 --chmod=0755 /out/qits-public /work/qits-public
 
 # 8443: public TLS and the registration of claiming services (the only published port).
 # 8080: health, for the container's own health check.
 EXPOSE 8080 8443
-USER 1001
+# ROOT ONLY FOR THE FIRST MOMENT (qits-3523): the process starts as root with CAP_NET_ADMIN
+# (`cap_add: NET_ADMIN`), installs nftables rules in its own network namespace that block every
+# new outbound connection, checks them, then drops to 1001:1001 with an empty capability bounding
+# set and no_new_privs and executes itself again. It refuses to start if any step fails. See the
+# README, "No connection out".
+USER 0
 ENTRYPOINT ["/work/qits-public"]

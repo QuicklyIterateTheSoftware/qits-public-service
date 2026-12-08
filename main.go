@@ -14,6 +14,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 	"qits.wohlben.eu/qits-public-service/internal/certsource"
 	"qits.wohlben.eu/qits-public-service/internal/claims"
 	"qits.wohlben.eu/qits-public-service/internal/config"
+	"qits.wohlben.eu/qits-public-service/internal/egress"
 	"qits.wohlben.eu/qits-public-service/internal/memlimit"
 	"qits.wohlben.eu/qits-public-service/internal/proxy"
 	"qits.wohlben.eu/qits-public-service/internal/register"
@@ -37,6 +39,13 @@ import (
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil)).With("service", Publisher)
 	slog.SetDefault(log)
+	if os.Geteuid() == 0 {
+		// The first stage: lock the egress, give up root, start again. It
+		// returns only on failure.
+		err := lockEgress(log)
+		log.Error("qits-public refuses to start: it could not lock its outbound connections", "error", err)
+		os.Exit(1)
+	}
 	if err := run(log); err != nil {
 		log.Error("qits-public stopped", "error", err)
 		os.Exit(1)
@@ -46,6 +55,18 @@ func main() {
 func run(log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// The second stage: no privilege left, and the lock holds, or no start.
+	if err := egress.SelfUnprivileged(); err != nil {
+		return fmt.Errorf("refusing to start: %w", err)
+	}
+	egressWatch := &egress.Watch{Dial: egress.DialNet, Interval: time.Minute, Log: log,
+		Targets: func() []egress.Target { return egress.Targets(egress.DefaultGateway()) }}
+	if err := egressWatch.Once(ctx); err != nil {
+		return fmt.Errorf("refusing to start: %w", err)
+	}
+	log.Info("outbound connections are blocked and the process holds no privilege", "event", "egress-locked")
+	go egressWatch.Run(ctx)
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -87,6 +108,7 @@ func run(log *slog.Logger) error {
 
 	var probes health.Registry
 	probes.AddReadiness("public certificate", func(context.Context) error { return certs.Ready() })
+	probes.AddReadiness("egress lock", egressWatch.Ready)
 
 	handler := &proxy.Handler{
 		Registry:   registry,
@@ -152,6 +174,30 @@ func run(log *slog.Logger) error {
 	_ = plain.Shutdown(context.Background())
 	counts.Log(log, cfg.SummaryInterval)
 	return err
+}
+
+// lockEgress is the first stage, as root with CAP_NET_ADMIN: install the
+// rules that drop every new outbound connection, check that they block,
+// then give up root and every capability for good and execute this program
+// again (package egress). Only the container's first process does it: run
+// as root anywhere else, the rules would land in the host's network
+// namespace.
+func lockEgress(log *slog.Logger) error {
+	if os.Getpid() != 1 {
+		return errors.New("started as root but not as the container's first process; the egress lock is only installed in a container")
+	}
+	if err := egress.Install(); err != nil {
+		if errors.Is(err, syscall.EPERM) {
+			return fmt.Errorf("%w: %w", egress.ErrNotPermitted, err)
+		}
+		return err
+	}
+	if err := egress.Check(context.Background(), egress.DialNet, egress.Targets(egress.DefaultGateway())); err != nil {
+		return err
+	}
+	log.Info("installed the egress rules; giving up root and every capability", "event", "egress-rules",
+		"table", "inet "+egress.Table)
+	return egress.DropAndExec()
 }
 
 // Publisher names this service in its logs and telemetry.

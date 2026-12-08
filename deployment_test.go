@@ -40,6 +40,9 @@ func TestTheDeploymentSharesNoNetworkWithAPrivateService(t *testing.T) {
 		"publish_mode": "ingress",
 		"public_name":  "true",
 		"tls":          "wildcard",
+		// The egress lock (qits-3523): the process needs NET_ADMIN for its
+		// first moment, to block every outbound connection.
+		"cap_add": "NET_ADMIN",
 	}
 	for k, v := range want {
 		if d[k] != v {
@@ -80,5 +83,26 @@ func TestNoInternalRegistrationAddressRemains(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The image starts as root, so the egress lock can be installed, and the
+// binary is not writable by the user the service drops to.
+func TestTheImageStartsAsRootForTheEgressLock(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("docker", "Dockerfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var user string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "USER ") {
+			user = strings.TrimSpace(strings.TrimPrefix(line, "USER "))
+		}
+	}
+	if user != "0" {
+		t.Errorf("the image runs as %q; the egress lock needs root at start", user)
+	}
+	if !strings.Contains(string(raw), "--chown=0:0 --chmod=0755 /out/qits-public") {
+		t.Error("the binary is not root-owned and read-only for the service's user")
 	}
 }

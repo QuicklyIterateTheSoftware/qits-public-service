@@ -20,6 +20,15 @@ health_path: /q/health/ready
 # and a host without routes: an older deployer refuses this file.
 exposure: isolated
 
+# NO CONNECTION OUT (qits-3523, finding 1). Isolated is not enough: a task that publishes a port is
+# on swarm's `ingress` network and `docker_gwbridge`, which route out through the host, so code in
+# the container could reach the host's ports and the internet. NET_ADMIN lets the process, as root
+# for its first moment, install nftables rules in its own network namespace that block every new
+# outbound connection; it then drops root and every capability for good (empty bounding set,
+# no_new_privs) before it serves. It refuses to start without the capability. The capability acts
+# only on the container's own network namespace.
+cap_add: NET_ADMIN
+
 # THE PUBLIC PORT, 443, the only one: public requests and, with ALPN qits-public/1, the claiming
 # services' registration. :8080 (health) is not published. Ingress mode: no other service publishes
 # in ingress mode, so the routing mesh's network holds no private service either.
