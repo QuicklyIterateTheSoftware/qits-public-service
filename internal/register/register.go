@@ -64,20 +64,32 @@ type Server struct {
 	Log    *slog.Logger
 	// HandshakeTimeout bounds the wait for the control stream (default 10 s).
 	HandshakeTimeout time.Duration
+	// FirstClaimTimeout is how long a session may stay without a granted
+	// claim (default 10 s); then it ends. An authenticated client cannot
+	// hold a session idle.
+	FirstClaimTimeout time.Duration
+	// MaxSessions caps the sessions of all principals together (default
+	// 128), MaxSessionsPerPrincipal those of one application (default 8).
+	// A session past a cap is closed before yamux starts. Zero means the
+	// default, never no limit.
+	MaxSessions             int
+	MaxSessionsPerPrincipal int
 
 	mu       sync.Mutex
 	conns    map[*routing.Session]*conn
+	held     map[string]int // sessions per principal, reserved before yamux
+	total    int
 	closed   bool
 	draining bool
 	ids      atomic.Int64
 }
 
 type conn struct {
-	session  *routing.Session
-	yamux    *yamux.Session
-	identity string // "" when the certificate names a principal qits-public accepts
-	writeMu  sync.Mutex
-	control  net.Conn
+	session *routing.Session
+	yamux   *yamux.Session
+	writeMu sync.Mutex
+	control net.Conn
+	granted atomic.Bool // a claim was granted
 }
 
 func (c *conn) send(m Message) error {
@@ -136,6 +148,63 @@ func (s *Server) list() []*conn {
 	return conns
 }
 
+// NoClaim is the reason a session ends that claimed nothing within
+// FirstClaimTimeout. TooManySessions and TooManyForPrincipal are the reasons
+// a registration past a session cap is closed.
+const (
+	NoClaim             = "no-claim"
+	TooManySessions     = "too-many-sessions"
+	TooManyForPrincipal = "too-many-sessions-of-principal"
+)
+
+func (s *Server) firstClaimTimeout() time.Duration {
+	if s.FirstClaimTimeout > 0 {
+		return s.FirstClaimTimeout
+	}
+	return 10 * time.Second
+}
+
+// reserve takes a session place for principal, or names the cap that is
+// full.
+func (s *Server) reserve(principal string) string {
+	maxAll, maxOne := s.MaxSessions, s.MaxSessionsPerPrincipal
+	if maxAll <= 0 {
+		maxAll = 128
+	}
+	if maxOne <= 0 {
+		maxOne = 8
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.total >= maxAll {
+		return TooManySessions
+	}
+	if s.held[principal] >= maxOne {
+		return TooManyForPrincipal
+	}
+	if s.held == nil {
+		s.held = map[string]int{}
+	}
+	s.held[principal]++
+	s.total++
+	return ""
+}
+
+func (s *Server) unreserve(principal string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.total--
+	if s.held[principal]--; s.held[principal] <= 0 {
+		delete(s.held, principal)
+	}
+}
+
+func (s *Server) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.total
+}
+
 func (s *Server) timeout() time.Duration {
 	if s.HandshakeTimeout > 0 {
 		return s.HandshakeTimeout
@@ -153,7 +222,23 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		return
 	}
 	leaf := state.PeerCertificates[0]
+	serial := leaf.SerialNumber.Text(16)
 	principal, identityErr := Principal(leaf)
+	if identityErr != nil {
+		// Only an application registers: anything else is closed before
+		// yamux starts, so it costs no session.
+		s.log().Warn("refused a registration: the certificate names no application principal", "event", "refused",
+			"reason", routing.BadIdentity, "detail", identityErr.Error(), "serial", serial)
+		_ = tc.Close()
+		return
+	}
+	if reason := s.reserve(principal); reason != "" {
+		s.log().Warn("refused a registration: too many sessions", "event", "refused", "reason", reason,
+			"principal", principal, "serial", serial, "sessions", s.count())
+		_ = tc.Close()
+		return
+	}
+	defer s.unreserve(principal)
 
 	ycfg := yamux.DefaultConfig()
 	ycfg.LogOutput = io.Discard
@@ -184,8 +269,8 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 	sess := &routing.Session{
 		ID:        fmt.Sprintf("%s#%d", principal, s.ids.Add(1)),
 		Principal: principal,
-		Instance:  "serial:" + leaf.SerialNumber.Text(16),
-		Serial:    leaf.SerialNumber.Text(16),
+		Instance:  "serial:" + serial,
+		Serial:    serial,
 		Open: func() (net.Conn, error) {
 			st, err := ys.OpenStream()
 			if err != nil {
@@ -195,9 +280,6 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		},
 	}
 	c := &conn{session: sess, yamux: ys, control: control}
-	if identityErr != nil {
-		c.identity = identityErr.Error()
-	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -223,6 +305,16 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		<-ys.CloseChan()
 		_ = control.Close()
 	}()
+	// A session that holds no granted claim by the deadline ends.
+	firstClaim := time.AfterFunc(s.firstClaimTimeout(), func() {
+		if c.granted.Load() {
+			return
+		}
+		s.log().Warn("ended a session that claimed nothing in time", "event", "refused", "reason", NoClaim,
+			"session", sess.ID, "principal", sess.Principal, "instance", sess.Instance, "serial", sess.Serial)
+		_ = ys.Close()
+	})
+	defer firstClaim.Stop()
 	scanner := bufio.NewScanner(control)
 	scanner.Buffer(make([]byte, 4096), 64<<10)
 	for scanner.Scan() {
@@ -249,12 +341,6 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 // claim answers one claim. It returns false when the session must end.
 func (s *Server) claim(c *conn, m Message) bool {
 	sess := c.session
-	if c.identity != "" {
-		s.log().Warn("refused a claim: the certificate names no application principal", "event", "refused",
-			"reason", routing.BadIdentity, "detail", c.identity, "session", sess.ID)
-		_ = c.send(Message{Op: "refused", Reason: routing.BadIdentity})
-		return false
-	}
 	sess.Service, sess.Version = m.Service, m.Version
 	if m.Instance != "" {
 		sess.Instance = m.Instance
@@ -299,6 +385,7 @@ func (s *Server) claim(c *conn, m Message) bool {
 	s.log().Info("a service claimed prefixes", "event", "registered", "session", sess.ID,
 		"principal", sess.Principal, "instance", sess.Instance, "serial", sess.Serial, "service", sess.Service,
 		"version", sess.Version, "prefixes", strings.Join(prefixes, ","))
+	c.granted.Store(true)
 	s.handOver(sess, prefixes)
 	if prefixes == nil {
 		prefixes = []string{}

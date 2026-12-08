@@ -61,7 +61,9 @@ func run(log *slog.Logger) error {
 
 	registry := routing.NewRegistry()
 	registry.SetTable(1, cfg.Claims.Granted)
-	reg := &register.Server{Registry: registry, Table: cfg.Claims, TaskID: cfg.TaskID, Log: log}
+	reg := &register.Server{Registry: registry, Table: cfg.Claims, TaskID: cfg.TaskID, Log: log,
+		FirstClaimTimeout: cfg.FirstClaimTimeout, MaxSessions: cfg.MaxSessions,
+		MaxSessionsPerPrincipal: cfg.MaxSessionsPerPrincipal}
 	log.Info("the claim table handed over at deploy", "version", cfg.Claims.Version, "claims", len(cfg.Claims.Claims))
 
 	counts := &stats.Stats{}

@@ -81,6 +81,16 @@ type Config struct {
 	// HandshakeTimeout bounds a public TLS handshake
 	// (QITS_PUBLIC_HANDSHAKE_TIMEOUT, default 10s).
 	HandshakeTimeout time.Duration
+	// FirstClaimTimeout is how long a registered session may stay without a
+	// granted claim (QITS_PUBLIC_FIRST_CLAIM_TIMEOUT, default 10s, at most
+	// 1m).
+	FirstClaimTimeout time.Duration
+	// MaxSessions and MaxSessionsPerPrincipal cap the claiming sessions, of
+	// all principals and of one (QITS_PUBLIC_MAX_SESSIONS, default 128, at
+	// most 1024; QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL, default 8, at most
+	// 64).
+	MaxSessions             int
+	MaxSessionsPerPrincipal int
 	// SummaryInterval is how often the traffic summary line is logged
 	// (QITS_PUBLIC_SUMMARY_INTERVAL, default 5m).
 	SummaryInterval time.Duration
@@ -161,6 +171,15 @@ func Load() (Config, error) {
 		return c, err
 	}
 	if c.MaxPending, err = positive("QITS_PUBLIC_MAX_PENDING", 4096); err != nil {
+		return c, err
+	}
+	if c.FirstClaimTimeout, err = durationAtMost("QITS_PUBLIC_FIRST_CLAIM_TIMEOUT", 10*time.Second, time.Minute); err != nil {
+		return c, err
+	}
+	if c.MaxSessions, err = positiveAtMost("QITS_PUBLIC_MAX_SESSIONS", 128, 1024); err != nil {
+		return c, err
+	}
+	if c.MaxSessionsPerPrincipal, err = positiveAtMost("QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL", 8, 64); err != nil {
 		return c, err
 	}
 	c.TaskID = get("QITS_PUBLIC_TASK_ID", "")
@@ -245,4 +264,17 @@ func durationAtMost(name string, def, max time.Duration) (time.Duration, error) 
 		return def, fmt.Errorf("%s: %s is more than the most allowed, %s", name, d, max)
 	}
 	return d, nil
+}
+
+// positiveAtMost is positive with an upper bound: a larger value stops the
+// start.
+func positiveAtMost(name string, def, max int) (int, error) {
+	n, err := positive(name, def)
+	if err != nil {
+		return n, err
+	}
+	if n > max {
+		return def, fmt.Errorf("%s: %d is more than the most allowed, %d", name, n, max)
+	}
+	return n, nil
 }

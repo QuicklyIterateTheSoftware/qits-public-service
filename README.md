@@ -41,7 +41,8 @@ ruling of 2026-12-08). Every line has `event` where an operator needs to find it
 |---|---|---|---|
 | `registered` | INFO | a claim is granted | `principal`, `instance`, `serial`, `service`, `version`, `prefixes`, `session` |
 | `handover` | INFO | a task of an application joins a prefix another of its tasks holds | `principal`, `prefix`, `from`, `to` (instances), `fromSerial`, `toSerial` |
-| `refused` | WARN | a claim is refused | `reason` (`not-declared`, `held-by-other`, `bad-identity`, `reserved`, `draining`), `principal`, `instance`, `serial`, `prefix` |
+| `refused` | WARN | a claim is refused | `reason` (`not-declared`, `held-by-other`, `reserved`, `draining`), `principal`, `instance`, `serial`, `prefix` |
+| `refused` | WARN | a registration is closed before yamux, or a session ends with no claim | `reason` (`bad-identity`, `too-many-sessions`, `too-many-sessions-of-principal`, `no-claim`), `principal`, `serial` |
 | `refused` | INFO, limited per address | a registration handshake fails | `reason: handshake`, `remote`, `error` |
 | `release` | INFO | a service releases its prefixes | `principal`, `instance`, `serial` |
 | `session-end` | INFO | a session ends | `principal`, `instance`, `serial`, `service` |
@@ -78,8 +79,14 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   hand-made certificate, does not pass. The certificate must be signed by an anchor itself: the
   anchors sign every leaf directly and publish no separate issuing CA for workload certificates, so
   the anchor cannot be narrowed further, but a chain through an intermediate is refused.
-- The principal must be an application the claim table names; any other holds no session (refused
-  `not-declared`, session ended). A session claims only prefixes the table gives that application.
+- The principal must be an application. A certificate with any other principal is closed right
+  after the TLS handshake, before yamux starts (logged `refused`, `bad-identity`). An application
+  the claim table does not name holds no session (refused `not-declared`, session ended). A session
+  claims only prefixes the table gives that application.
+- Sessions are capped: at most 8 per application (`QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL`) and 128
+  in all (`QITS_PUBLIC_MAX_SESSIONS`). A registration past a cap is closed before yamux starts
+  (logged `refused`, `too-many-sessions-of-principal` or `too-many-sessions`). A session that has no
+  granted claim 10 s after it opened (`QITS_PUBLIC_FIRST_CLAIM_TIMEOUT`) ends (`no-claim`).
 - Bad registrations cannot lock out valid ones. Nothing is refused for a source address or a count
   of failures: behind swarm's ingress every client shows the mesh's address (qits-2797), so such a
   limit would let anyone on the internet stop every registration. Host-mode publishing would show
@@ -105,11 +112,10 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
 - Control stream, service to qits-public: `{"op":"claim","prefixes":["/a"],"service":"<app>","version":"<calver>","instance":"<host name>"}`,
   `{"op":"release"}`.
 - qits-public to service: `{"op":"claimed","prefixes":[...],"task":"<task id>"}`,
-  `{"op":"refused","reason":"not-declared|held-by-other|bad-identity|reserved|draining","prefix":"/a"}`,
+  `{"op":"refused","reason":"not-declared|held-by-other|reserved|draining","prefix":"/a"}`,
   `{"op":"goaway"}`.
 - A claim is all or nothing. It names only prefixes the table grants to the principal. `/`, `/q`,
-  `/.well-known` and anything under the last two are reserved. A principal that is no application
-  gets `bad-identity` and the session ends.
+  `/.well-known` and anything under the last two are reserved.
 - `release`: qits-public sends no new request to the session; running ones finish. The service then
   drains and closes the session. Note: closing a yamux session resets its streams, so a service
   must not let `http.Server.Shutdown` close the session before the drain.
@@ -187,6 +193,9 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_PUBLIC_MAX_PENDING` | `4096` | Registrations waiting for their certificate; past it the oldest is closed. |
 | `QITS_PUBLIC_HANDSHAKE_TIMEOUT` | `10s` | A public (browser) TLS handshake. |
 | `QITS_PUBLIC_SUMMARY_INTERVAL` | `5m` | How often the `summary` line is written. |
+| `QITS_PUBLIC_FIRST_CLAIM_TIMEOUT` | `10s`, at most `1m` | A session with no granted claim by then ends. |
+| `QITS_PUBLIC_MAX_SESSIONS` | `128`, at most `1024` | Claiming sessions in all. |
+| `QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL` | `8`, at most `64` | Claiming sessions of one application. |
 
 `QITS_DOMAIN` is required unless `QITS_PUBLIC_HOST` is set. No `QITS_RESOURCE_IDP_*`: the service
 has no idp client.

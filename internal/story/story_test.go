@@ -64,6 +64,10 @@ type options struct {
 	publicCA, anchors *testpki.CA
 	// log receives the registration's log lines.
 	log *slog.Logger
+	// firstClaim, maxSessions and maxPerPrincipal tune the registration's
+	// limits; zero keeps the defaults.
+	firstClaim                   time.Duration
+	maxSessions, maxPerPrincipal int
 }
 
 func start(t *testing.T, o options) *env {
@@ -80,7 +84,8 @@ func start(t *testing.T, o options) *env {
 	table := &claims.Table{Version: 1, Claims: o.claims}
 	registry := routing.NewRegistry()
 	registry.SetTable(1, table.Granted)
-	reg := &register.Server{Registry: registry, Table: table, TaskID: "task-1", Log: o.log}
+	reg := &register.Server{Registry: registry, Table: table, TaskID: "task-1", Log: o.log,
+		FirstClaimTimeout: o.firstClaim, MaxSessions: o.maxSessions, MaxSessionsPerPrincipal: o.maxPerPrincipal}
 
 	certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), o.publicCA.Server(t, "*.qits.example.test"))
 	certs := certsource.NewFileSource(certFile, keyFile)
@@ -374,11 +379,11 @@ func TestAClaimByAnotherIdentityIsRefused(t *testing.T) {
 		Addr: e.addr, Roots: e.publicCA.Pool(), ServerName: publicHost,
 		Cert: e.anchors.Issue(t, testpki.Spec{URIs: []string{"urn:qits:principal:project:p1"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}),
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m, _ := project.Claim("/onboarding/api/redeem"); m.Op != "refused" || m.Reason != routing.BadIdentity {
-		t.Errorf("a project principal: %+v", m)
+	// It is closed before yamux starts: no claim is answered.
+	if err == nil {
+		if m, err := project.Claim("/onboarding/api/redeem"); err == nil {
+			t.Errorf("a project principal got an answer: %+v", m)
+		}
 	}
 }
 
@@ -969,5 +974,81 @@ func TestEveryLogLineCarriesTheCertificateSerial(t *testing.T) {
 				t.Errorf("%s: serial %v, instance %v; want serial %s beside the sent instance", event, l["serial"], l["instance"], serial)
 			}
 		}
+	}
+}
+
+// closes waits for c's session to end.
+func closes(c *testclient.Client, within time.Duration) bool {
+	select {
+	case <-c.Session.CloseChan():
+		return true
+	case <-time.After(within):
+		return false
+	}
+}
+
+// An authenticated session that claims nothing ends at the first-claim
+// deadline; one that claimed stays.
+func TestASessionWithNoClaimEnds(t *testing.T) {
+	lines := &logLines{}
+	e := start(t, options{firstClaim: 300 * time.Millisecond, log: slog.New(slog.NewJSONHandler(lines, nil))})
+	idle := e.dial(t, "qits-onboarding-service")
+	busy := e.dial(t, "qits-githost-goservice")
+	busy.Serve(echo("g"))
+	mustClaim(t, busy, "/githost/public")
+	if !closes(idle, 3*time.Second) {
+		t.Fatal("a session with no claim stayed open")
+	}
+	if closes(busy, 500*time.Millisecond) {
+		t.Fatal("a session with a granted claim was ended")
+	}
+	r := lines.events("refused")
+	if len(r) != 1 || r[0]["reason"] != register.NoClaim || r[0]["principal"] != onboarding || r[0]["serial"] == nil {
+		t.Fatalf("refusal lines: %v", r)
+	}
+}
+
+// One principal holds at most MaxSessionsPerPrincipal sessions, all of them
+// at most MaxSessions; a session past a cap is closed and the others go on.
+// A place frees when a session ends.
+func TestSessionsAreCapped(t *testing.T) {
+	lines := &logLines{}
+	e := start(t, options{maxSessions: 3, maxPerPrincipal: 2, log: slog.New(slog.NewJSONHandler(lines, nil))})
+	claimed := func(c *testclient.Client, prefix string) bool {
+		m, err := c.Claim(prefix)
+		return err == nil && m.Op == "claimed"
+	}
+	a1, a2, a3 := e.dial(t, "qits-githost-goservice"), e.dial(t, "qits-githost-goservice"), e.dial(t, "qits-githost-goservice")
+	if !claimed(a1, "/githost/public") || !claimed(a2, "/githost/public") {
+		t.Fatal("the first two sessions of a principal were refused")
+	}
+	if claimed(a3, "/githost/public") || !closes(a3, 3*time.Second) {
+		t.Fatal("a third session of one principal was taken")
+	}
+	b1, b2 := e.dial(t, "qits-onboarding-service"), e.dial(t, "qits-onboarding-service")
+	if !claimed(b1, "/onboarding/api/redeem") {
+		t.Fatal("another principal's first session was refused")
+	}
+	if claimed(b2, "/onboarding/api/redeem") || !closes(b2, 3*time.Second) {
+		t.Fatal("a session past the total cap was taken")
+	}
+	reasons := map[any]int{}
+	for _, l := range lines.events("refused") {
+		reasons[l["reason"]]++
+	}
+	if reasons[register.TooManyForPrincipal] != 1 || reasons[register.TooManySessions] != 1 {
+		t.Fatalf("refusal reasons: %v", reasons)
+	}
+	_ = a1.Session.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		b3 := e.dial(t, "qits-onboarding-service")
+		if claimed(b3, "/onboarding/api/redeem") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("an ended session freed no place")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
