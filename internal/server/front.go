@@ -58,7 +58,7 @@ type Front struct {
 	// goroutine and a socket.
 	CertTimeout time.Duration
 	// MaxPending caps the registrations waiting for their client's
-	// certificate (default 4096). Past it the oldest is closed; a new one is
+	// certificate (default 512). Past it the oldest is closed; a new one is
 	// never refused.
 	MaxPending int
 	// Stats counts failed and limited registration handshakes; nil counts
@@ -66,7 +66,16 @@ type Front struct {
 	Stats *stats.Stats
 	// HandshakeTimeout bounds a public TLS handshake (default 10 s).
 	HandshakeTimeout time.Duration
-	Log              *slog.Logger
+	// MaxHandshakes caps the connections whose TLS handshake runs and that
+	// are not a registration waiting for its certificate (default 256).
+	// Past it the oldest is closed, never the new one, so a flood of slow
+	// handshakes delays the others but locks none out.
+	MaxHandshakes int
+	// MaxConns caps the public connections after their handshake (default
+	// 256). Past it a new one is closed. Registrations are not counted
+	// here: their sessions have caps of their own (package register).
+	MaxConns int
+	Log      *slog.Logger
 
 	mu          sync.Mutex
 	ln          net.Listener
@@ -74,7 +83,124 @@ type Front struct {
 	closing     bool
 	registering chan struct{}
 	pending     *list.List
+	handshaking *list.List
+	open        int // public connections after their handshake
+	warned      map[string]time.Time
 	hold        func() // tests: runs inside a verification slot
+}
+
+// warn logs a WARN line for key at most once every 10 s.
+func (f *Front) warn(key, msg string, args ...any) {
+	f.mu.Lock()
+	if f.warned == nil {
+		f.warned = map[string]time.Time{}
+	}
+	now := time.Now()
+	if now.Sub(f.warned[key]) < 10*time.Second {
+		f.mu.Unlock()
+		return
+	}
+	f.warned[key] = now
+	f.mu.Unlock()
+	f.log().Warn(msg, args...)
+}
+
+// enter counts r among the running handshakes; past MaxHandshakes the
+// oldest is closed.
+func (f *Front) enter(r *registration) {
+	f.mu.Lock()
+	if f.handshaking == nil {
+		f.handshaking = list.New()
+	}
+	r.handshake = f.handshaking.PushBack(r)
+	max := f.MaxHandshakes
+	if max <= 0 {
+		max = 256
+	}
+	var shed []*registration
+	for f.handshaking.Len() > max {
+		old := f.handshaking.Remove(f.handshaking.Front()).(*registration)
+		old.handshake, old.shed = nil, true
+		shed = append(shed, old)
+	}
+	running := f.handshaking.Len()
+	f.mu.Unlock()
+	for _, old := range shed {
+		f.Stats.PublicHandshakeShed()
+		_ = old.raw.Close()
+	}
+	if len(shed) > 0 {
+		f.warn("handshakes", "too many TLS handshakes at once; closed the oldest", "event", "shed",
+			"handshakes", running, "max", max)
+	}
+}
+
+// leave takes r out of the running handshakes.
+func (f *Front) leave(r *registration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.handshake != nil {
+		f.handshaking.Remove(r.handshake)
+		r.handshake = nil
+	}
+}
+
+// admit counts a public connection after its handshake, or reports false
+// when MaxConns are open. The count drops when the connection closes.
+func (f *Front) admit(c *trackedConn) bool {
+	max := f.MaxConns
+	if max <= 0 {
+		max = 256
+	}
+	f.mu.Lock()
+	if f.open >= max {
+		open := f.open
+		f.mu.Unlock()
+		f.Stats.ConnectionRefused()
+		f.warn("conns", "too many public connections; closed a new one", "event", "refused",
+			"reason", "too-many-connections", "connections", open, "max", max)
+		return false
+	}
+	f.open++
+	f.mu.Unlock()
+	return c.track(func() {
+		f.mu.Lock()
+		f.open--
+		f.mu.Unlock()
+	})
+}
+
+// trackedConn runs a function once when it closes.
+type trackedConn struct {
+	net.Conn
+	mu      sync.Mutex
+	closed  bool
+	onClose func()
+}
+
+func (c *trackedConn) Close() error {
+	c.mu.Lock()
+	fn := c.onClose
+	c.onClose, c.closed = nil, true
+	c.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return c.Conn.Close()
+}
+
+// track sets fn to run at Close. If c is closed already it runs fn now and
+// reports false.
+func (c *trackedConn) track(fn func()) bool {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		fn()
+		return false
+	}
+	c.onClose = fn
+	c.mu.Unlock()
+	return true
 }
 
 // errBusy ends a registration whose certificate found no verification slot
@@ -103,11 +229,12 @@ func orDefault(d, def time.Duration) time.Duration {
 
 // registration is one registration handshake's state.
 type registration struct {
-	raw     net.Conn
-	pending *list.Element // in f.pending until the certificate arrives
-	started bool          // the client asked for the registration protocol
-	arrived bool          // its certificate arrived
-	shed    bool          // closed to make room for a newer one
+	raw       net.Conn
+	handshake *list.Element // in f.handshaking until it is known as a registration, or done
+	pending   *list.Element // in f.pending until the certificate arrives
+	started   bool          // the client asked for the registration protocol
+	arrived   bool          // its certificate arrived
+	shed      bool          // closed to make room for a newer one
 }
 
 // await puts r among the registrations waiting for a certificate; past
@@ -120,7 +247,7 @@ func (f *Front) await(r *registration) {
 	r.pending = f.pending.PushBack(r)
 	max := f.MaxPending
 	if max <= 0 {
-		max = 4096
+		max = 512
 	}
 	var shed []*registration
 	for f.pending.Len() > max {
@@ -186,6 +313,7 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 			}
 			r.started = true
 			_ = r.raw.SetDeadline(time.Now().Add(certTimeout))
+			f.leave(r)
 			f.await(r)
 			return register, nil
 		},
@@ -268,7 +396,8 @@ func (f *Front) log() *slog.Logger {
 	return slog.Default()
 }
 
-func (f *Front) handle(raw net.Conn, public *chanListener) {
+func (f *Front) handle(accepted net.Conn, public *chanListener) {
+	raw := &trackedConn{Conn: accepted}
 	addr := raw.RemoteAddr().String()
 	if host, _, err := net.SplitHostPort(addr); err == nil {
 		addr = host
@@ -278,8 +407,10 @@ func (f *Front) handle(raw net.Conn, public *chanListener) {
 	// a context would cut a registration waiting for its slot.
 	_ = raw.SetDeadline(time.Now().Add(orDefault(f.HandshakeTimeout, 10*time.Second)))
 	r := &registration{raw: raw}
+	f.enter(r)
 	tc := tls.Server(raw, f.TLSConfig(r))
 	err := tc.HandshakeContext(context.Background())
+	f.leave(r)
 	f.settle(r)
 	if err != nil {
 		_ = raw.Close()
@@ -317,6 +448,10 @@ func (f *Front) handle(raw net.Conn, public *chanListener) {
 	_ = raw.SetDeadline(time.Time{})
 	if tc.ConnectionState().NegotiatedProtocol == f.RegisterALPN {
 		f.Register(tc)
+		_ = tc.Close()
+		return
+	}
+	if !f.admit(raw) {
 		_ = tc.Close()
 		return
 	}

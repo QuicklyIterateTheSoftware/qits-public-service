@@ -469,3 +469,115 @@ func TestTheLimiterRefillsAndForgets(t *testing.T) {
 		t.Fatal("a nil limiter holds back")
 	}
 }
+
+// publicConn opens a public HTTP/1.1 connection and answers whether a
+// request on it is served.
+func publicConn(t *testing.T, e *limitedEnv) (net.Conn, bool) {
+	t.Helper()
+	c, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test", NextProtos: []string{"http/1.1"}})
+	if err != nil {
+		return nil, false
+	}
+	t.Cleanup(func() { c.Close() })
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := c.Write([]byte("GET /x HTTP/1.1\r\nHost: a\r\n\r\n")); err != nil {
+		return c, false
+	}
+	res, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		return c, false
+	}
+	res.Body.Close()
+	_ = c.SetDeadline(time.Time{})
+	return c, res.StatusCode == http.StatusNotFound
+}
+
+// Past MaxConns open public connections a new one is closed after its
+// handshake, counted and logged; a closed connection frees its place. The
+// registration does not count against the public connections.
+func TestPublicConnectionsAreCapped(t *testing.T) {
+	e := startLimited(t, 0, func(f *server.Front) { f.MaxConns = 2 })
+	first, ok1 := publicConn(t, e)
+	_, ok2 := publicConn(t, e)
+	if !ok1 || !ok2 {
+		t.Fatal("the first two connections were not served")
+	}
+	if _, ok := publicConn(t, e); ok {
+		t.Fatal("a third public connection was served")
+	}
+	if !registersFrom(t, "127.0.0.1", e.addr, e.public, e.good) {
+		t.Fatal("a registration was refused because the public connections are full")
+	}
+	first.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, ok := publicConn(t, e); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a closed connection freed no place")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if sum := e.counts.Take(); sum.ConnectionsRefused < 1 {
+		t.Fatalf("counted %+v", sum)
+	}
+	if n := e.logged.count(`"reason":"too-many-connections"`); n != 1 {
+		t.Errorf("%d WARN lines, want 1 (once per 10 s)", n)
+	}
+}
+
+// Past MaxHandshakes connections that send nothing, the oldest is closed and
+// a new client is served: a flood of silent connections delays, but locks
+// out no one.
+func TestTheOldestHandshakeIsShed(t *testing.T) {
+	e := startLimited(t, 0, func(f *server.Front) { f.MaxHandshakes = 5 })
+	var silent []net.Conn
+	for range 10 {
+		c, err := net.Dial("tcp", e.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		silent = append(silent, c)
+	}
+	// The five oldest are closed: a read ends at once.
+	for i, c := range silent[:5] {
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c.Read(make([]byte, 1)); err == nil || isTimeout(err) {
+			t.Errorf("silent connection %d was not closed: %v", i, err)
+		}
+	}
+	if _, ok := publicConn(t, e); !ok {
+		t.Fatal("a public client was locked out by silent connections")
+	}
+	if !registersFrom(t, "127.0.0.1", e.addr, e.public, e.good) {
+		t.Fatal("a registration was locked out by silent connections")
+	}
+	if sum := e.counts.Take(); sum.PublicHandshakesShed < 5 {
+		t.Fatalf("counted %+v", sum)
+	}
+	if n := e.logged.count(`"event":"shed"`); n != 1 {
+		t.Errorf("%d WARN lines, want 1 (once per 10 s)", n)
+	}
+}
+
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// The public server's limits: small headers, 16 streams per HTTP/2
+// connection, small receive windows, deadlines on headers, idle
+// connections and stalled HTTP/2 writes.
+func TestThePublicServerHasLimits(t *testing.T) {
+	s := server.Public("", server.NotFound(), loaded(t, testpki.NewCA(t, "public")))
+	if s.MaxHeaderBytes != 16<<10 || s.ReadHeaderTimeout != 10*time.Second || s.IdleTimeout != time.Minute {
+		t.Fatalf("%+v", s)
+	}
+	h := s.HTTP2
+	if h == nil || h.MaxConcurrentStreams != 16 || h.MaxReceiveBufferPerConnection != 64<<10 ||
+		h.MaxReceiveBufferPerStream != 32<<10 || h.WriteByteTimeout != 30*time.Second {
+		t.Fatalf("HTTP/2: %+v", h)
+	}
+}

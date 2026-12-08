@@ -60,12 +60,38 @@ func PublicTLS(source certsource.CertSource) *tls.Config {
 
 // Public is the public listener's server. The caller serves it with
 // ServeTLS(listener, "", "").
+//
+// Its limits bound the memory one connection can hold (see Budget in
+// limits.go): headers of at most 16 KiB, 16 streams per HTTP/2
+// connection, 64 KiB of unread request body per connection and 32 KiB per
+// stream. Headers must arrive within 10 s; an idle connection closes after
+// 60 s; an HTTP/2 connection that can write nothing for 30 s closes. The
+// bodies' own deadlines are the proxy's (each read and write must make
+// progress within the body timeout), so a long download or server-sent
+// events are not cut.
 func Public(addr string, handler http.Handler, source certsource.CertSource) *http.Server {
 	return &http.Server{
 		Addr:              addr,
 		Handler:           handler,
 		TLSConfig:         PublicTLS(source),
-		ReadHeaderTimeout: 30 * time.Second,
-		IdleTimeout:       2 * time.Minute,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    MaxHeaderBytes,
+		HTTP2: &http.HTTP2Config{
+			MaxConcurrentStreams:          MaxStreamsPerConn,
+			MaxReceiveBufferPerConnection: 64 << 10,
+			MaxReceiveBufferPerStream:     32 << 10,
+			MaxDecoderHeaderTableSize:     4 << 10,
+			MaxEncoderHeaderTableSize:     4 << 10,
+			MaxReadFrameSize:              16 << 10,
+			WriteByteTimeout:              30 * time.Second,
+		},
 	}
 }
+
+// MaxHeaderBytes and MaxStreamsPerConn are the public server's header and
+// HTTP/2 stream limits.
+const (
+	MaxHeaderBytes    = 16 << 10
+	MaxStreamsPerConn = 16
+)

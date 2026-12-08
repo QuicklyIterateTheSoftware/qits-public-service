@@ -46,7 +46,7 @@ ruling of 2026-12-08). Every line has `event` where an operator needs to find it
 | `refused` | INFO, limited per address | a registration handshake fails | `reason: handshake`, `remote`, `error` |
 | `release` | INFO | a service releases its prefixes | `principal`, `instance`, `serial` |
 | `session-end` | INFO | a session ends | `principal`, `instance`, `serial`, `service` |
-| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one) |
+| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one), `handshakesShed`, `connectionsRefused`, `requestsRefusedFull` (the memory limits below) |
 
 `instance` is what the client sent; `serial` is its workload certificate's serial (hex), which the
 client cannot choose. A line about a session carries both.
@@ -97,8 +97,8 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   stalls after its ClientHello holds no slot: it costs a goroutine and a socket. A registration must
   send its certificate within 3 s of its ClientHello (`QITS_PUBLIC_CERT_TIMEOUT`); one whose
   certificate finds every slot in use waits up to 5 s for one (`QITS_PUBLIC_SLOT_WAIT`), then ends
-  and its client dials again. At most 4096 registrations wait for their certificate at once
-  (`QITS_PUBLIC_MAX_PENDING`); past that the oldest is closed, never the new one. A flood delays a
+  and its client dials again. At most 512 registrations wait for their certificate at once
+  (`QITS_PUBLIC_MAX_PENDING`, default 512); past that the oldest is closed, never the new one. A flood delays a
   valid registration; it never locks it out. A failure counts only for a certificate that was
   checked; a stalled, shed or busy registration is counted apart, as no failure.
 - The log lines of failed registration handshakes are limited per source address: 20, then one more
@@ -163,6 +163,28 @@ is loaded.
 The reader is behind the interface `certsource.CertSource` (`GetCertificate(*tls.ClientHelloInfo)`),
 the shape of qits-integrations-golib `tlsserve.CertSource`.
 
+## Memory limits
+
+The deployment declares `memory: 256m`. Everything an anonymous client can fill is capped, so the
+worst case fits it:
+
+- TLS handshakes at once: 256; past it the oldest is closed, never the new one.
+- Public connections after their handshake: 256; past it a new one is closed. Registrations do not
+  count here: their sessions have their own caps.
+- HTTP/2: 16 streams per connection, 64 KiB of unread request body per connection and 32 KiB per
+  stream, headers at most 16 KiB (also HTTP/1.1). Headers must arrive within 10 s; an idle
+  connection closes after 60 s; an HTTP/2 connection that can write nothing for 30 s closes.
+- Bodies: each read of a request body and each write of a response must make progress within 30 s
+  (`QITS_PUBLIC_BODY_TIMEOUT`). A long download or server-sent events are not cut; a stalled one is.
+- Forwarded requests at once: 64 in all, 16 per claiming session; past it 503 with `Retry-After`.
+  Each can hold yamux's smallest receive window, 256 KiB.
+- Registrations waiting for their certificate: 512; claiming sessions: 128.
+
+`internal/config` `Budget` adds up the worst case of every limit (~174 MiB with the defaults). At
+start the service reads the container's memory from its cgroup, sets the Go heap's soft limit to
+85 % of it, and refuses to start if the worst case does not fit under that. A limit past its cap
+logs one WARN line per 10 s with the counts, and the summary line counts every refusal.
+
 ## Known limit: one origin
 
 Every claimant is served from the one origin `public.qits.<domain>`. The browser's same-origin
@@ -187,16 +209,22 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_PUBLIC_TASK_ID` | the host name | Names this task in `claimed`. |
 | `QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY` | `24h10m` | The longest window of a registering client certificate. A larger value stops the start. |
 | `QITS_PUBLIC_HANDSHAKE_FAILURE_BURST`, `QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL` | `20`, `3s` | The limit on log lines of failed registration handshakes per source address. |
-| `QITS_PUBLIC_MAX_REGISTERING` | `64` | Registration certificate checks at once; more wait. |
-| `QITS_PUBLIC_SLOT_WAIT` | `5s` | How long an arrived certificate waits for a check slot. |
-| `QITS_PUBLIC_CERT_TIMEOUT` | `3s` | From a registration's ClientHello to its certificate, and again for the rest of its handshake. |
-| `QITS_PUBLIC_MAX_PENDING` | `4096` | Registrations waiting for their certificate; past it the oldest is closed. |
-| `QITS_PUBLIC_HANDSHAKE_TIMEOUT` | `10s` | A public (browser) TLS handshake. |
+| `QITS_PUBLIC_MAX_REGISTERING` | `64`, at most `256` | Registration certificate checks at once; more wait. |
+| `QITS_PUBLIC_SLOT_WAIT` | `5s`, at most `30s` | How long an arrived certificate waits for a check slot. |
+| `QITS_PUBLIC_CERT_TIMEOUT` | `3s`, at most `30s` | From a registration's ClientHello to its certificate, and again for the rest of its handshake. |
+| `QITS_PUBLIC_MAX_PENDING` | `512`, at most `4096` | Registrations waiting for their certificate; past it the oldest is closed. |
+| `QITS_PUBLIC_MAX_HANDSHAKES` | `256`, at most `4096` | TLS handshakes at once; past it the oldest is closed. |
+| `QITS_PUBLIC_MAX_CONNECTIONS` | `256`, at most `4096` | Public connections after their handshake; past it a new one is closed. |
+| `QITS_PUBLIC_MAX_REQUESTS` | `64`, at most `1024` | Public requests forwarded at once; past it 503. |
+| `QITS_PUBLIC_MAX_REQUESTS_PER_SESSION` | `16`, at most `1024` | Forwarded requests on one claiming session; past it 503. |
+| `QITS_PUBLIC_BODY_TIMEOUT` | `30s`, at most `5m` | How long one read of a request body or one write of a response may make no progress. |
+| `QITS_PUBLIC_HANDSHAKE_TIMEOUT` | `10s`, at most `1m` | A public (browser) TLS handshake. |
 | `QITS_PUBLIC_SUMMARY_INTERVAL` | `5m` | How often the `summary` line is written. |
 | `QITS_PUBLIC_FIRST_CLAIM_TIMEOUT` | `10s`, at most `1m` | A session with no granted claim by then ends. |
 | `QITS_PUBLIC_MAX_SESSIONS` | `128`, at most `1024` | Claiming sessions in all. |
 | `QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL` | `8`, at most `64` | Claiming sessions of one application. |
 
+A limit cannot be turned off: zero, a negative value or one above its maximum stops the start.
 `QITS_DOMAIN` is required unless `QITS_PUBLIC_HOST` is set. No `QITS_RESOURCE_IDP_*`: the service
 has no idp client.
 

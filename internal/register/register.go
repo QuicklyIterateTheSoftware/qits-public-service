@@ -240,8 +240,7 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 	}
 	defer s.unreserve(principal)
 
-	ycfg := yamux.DefaultConfig()
-	ycfg.LogOutput = io.Discard
+	ycfg := yamuxConfig()
 	ys, err := yamux.Server(tc, ycfg)
 	if err != nil {
 		_ = tc.Close()
@@ -475,4 +474,21 @@ func unique(in []string) []string {
 		}
 	}
 	return out
+}
+
+// yamuxConfig is the server side of a claiming session. The receive window
+// of a stream stays at yamux's smallest, 256 KiB (it refuses less): that is
+// the most one forwarded response can hold here, and the proxy caps the
+// forwarded requests (proxy.Handler.MaxStreams). The accept backlog stays
+// at its default: yamux also uses it to bound the streams qits-public opens
+// that the service has not yet acknowledged, which must not be fewer than
+// the requests a session may carry. Streams open in seconds, and a stream
+// qits-public closed whose service keeps sending is reset after 30 s, not 5
+// minutes.
+func yamuxConfig() *yamux.Config {
+	c := yamux.DefaultConfig()
+	c.LogOutput = io.Discard
+	c.StreamOpenTimeout = 10 * time.Second
+	c.StreamCloseTimeout = 30 * time.Second
+	return c
 }

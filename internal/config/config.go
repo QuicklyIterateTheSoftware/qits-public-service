@@ -76,11 +76,26 @@ type Config struct {
 	// certificate after its ClientHello (QITS_PUBLIC_CERT_TIMEOUT, default 3s).
 	CertTimeout time.Duration
 	// MaxPending caps the registrations waiting for their certificate; past
-	// it the oldest is closed (QITS_PUBLIC_MAX_PENDING, default 4096).
+	// it the oldest is closed (QITS_PUBLIC_MAX_PENDING, default 512).
 	MaxPending int
 	// HandshakeTimeout bounds a public TLS handshake
 	// (QITS_PUBLIC_HANDSHAKE_TIMEOUT, default 10s).
 	HandshakeTimeout time.Duration
+	// MaxHandshakes caps the TLS handshakes at once; past it the oldest is
+	// closed (QITS_PUBLIC_MAX_HANDSHAKES, default 256). MaxConnections caps
+	// the public connections after their handshake; past it a new one is
+	// closed (QITS_PUBLIC_MAX_CONNECTIONS, default 256).
+	MaxHandshakes  int
+	MaxConnections int
+	// MaxRequests caps the public requests forwarded at once, and
+	// MaxRequestsPerSession those on one claiming session; past a cap a
+	// request answers 503 (QITS_PUBLIC_MAX_REQUESTS, default 64;
+	// QITS_PUBLIC_MAX_REQUESTS_PER_SESSION, default 16).
+	MaxRequests           int
+	MaxRequestsPerSession int
+	// BodyTimeout is how long one read of a request body or one write of a
+	// response may make no progress (QITS_PUBLIC_BODY_TIMEOUT, default 30s).
+	BodyTimeout time.Duration
 	// FirstClaimTimeout is how long a registered session may stay without a
 	// granted claim (QITS_PUBLIC_FIRST_CLAIM_TIMEOUT, default 10s, at most
 	// 1m).
@@ -155,22 +170,22 @@ func Load() (Config, error) {
 	if c.SummaryInterval, err = duration("QITS_PUBLIC_SUMMARY_INTERVAL", 5*time.Minute); err != nil {
 		return c, err
 	}
-	if c.HandshakeTimeout, err = duration("QITS_PUBLIC_HANDSHAKE_TIMEOUT", 10*time.Second); err != nil {
+	if c.HandshakeTimeout, err = durationAtMost("QITS_PUBLIC_HANDSHAKE_TIMEOUT", 10*time.Second, time.Minute); err != nil {
 		return c, err
 	}
 	if c.FailureBurst, err = positive("QITS_PUBLIC_HANDSHAKE_FAILURE_BURST", 20); err != nil {
 		return c, err
 	}
-	if c.MaxRegistering, err = positive("QITS_PUBLIC_MAX_REGISTERING", 64); err != nil {
+	if c.MaxRegistering, err = positiveAtMost("QITS_PUBLIC_MAX_REGISTERING", 64, 256); err != nil {
 		return c, err
 	}
-	if c.SlotWait, err = duration("QITS_PUBLIC_SLOT_WAIT", 5*time.Second); err != nil {
+	if c.SlotWait, err = durationAtMost("QITS_PUBLIC_SLOT_WAIT", 5*time.Second, 30*time.Second); err != nil {
 		return c, err
 	}
-	if c.CertTimeout, err = duration("QITS_PUBLIC_CERT_TIMEOUT", 3*time.Second); err != nil {
+	if c.CertTimeout, err = durationAtMost("QITS_PUBLIC_CERT_TIMEOUT", 3*time.Second, 30*time.Second); err != nil {
 		return c, err
 	}
-	if c.MaxPending, err = positive("QITS_PUBLIC_MAX_PENDING", 4096); err != nil {
+	if c.MaxPending, err = positiveAtMost("QITS_PUBLIC_MAX_PENDING", 512, 4096); err != nil {
 		return c, err
 	}
 	if c.FirstClaimTimeout, err = durationAtMost("QITS_PUBLIC_FIRST_CLAIM_TIMEOUT", 10*time.Second, time.Minute); err != nil {
@@ -180,6 +195,21 @@ func Load() (Config, error) {
 		return c, err
 	}
 	if c.MaxSessionsPerPrincipal, err = positiveAtMost("QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL", 8, 64); err != nil {
+		return c, err
+	}
+	if c.MaxHandshakes, err = positiveAtMost("QITS_PUBLIC_MAX_HANDSHAKES", 256, 4096); err != nil {
+		return c, err
+	}
+	if c.MaxConnections, err = positiveAtMost("QITS_PUBLIC_MAX_CONNECTIONS", 256, 4096); err != nil {
+		return c, err
+	}
+	if c.MaxRequests, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS", 64, 1024); err != nil {
+		return c, err
+	}
+	if c.MaxRequestsPerSession, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS_PER_SESSION", 16, 1024); err != nil {
+		return c, err
+	}
+	if c.BodyTimeout, err = durationAtMost("QITS_PUBLIC_BODY_TIMEOUT", 30*time.Second, 5*time.Minute); err != nil {
 		return c, err
 	}
 	c.TaskID = get("QITS_PUBLIC_TASK_ID", "")
@@ -277,4 +307,60 @@ func positiveAtMost(name string, def, max int) (int, error) {
 		return def, fmt.Errorf("%s: %d is more than the most allowed, %d", name, n, max)
 	}
 	return n, nil
+}
+
+// The worst case one unit of each limit can hold, in bytes. Measured with
+// the story harness (client and server in one process, so each figure
+// holds both sides and is high), then rounded up, plus the buffers a unit
+// can fill beyond its idle size:
+//   - a handshake: an accepted connection mid-handshake, 80 KiB;
+//   - a registration waiting for its certificate: the same, 80 KiB;
+//   - a certificate check: a handshake and a chain check, 100 KiB;
+//   - a public connection: 80 KiB idle plus 64 KiB of unread HTTP/2
+//     request body (server.Public), 150 KiB;
+//   - a claiming session: 100 KiB idle plus a 64 KiB control line, 170 KiB;
+//   - a forwarded request: the yamux receive window, 256 KiB (yamux's
+//     smallest), the stream's 32 KiB of HTTP/2 body, two 32 KiB copy
+//     buffers and its goroutines, 400 KiB;
+//   - the process itself: runtime, code, claim table, certificates, 24 MiB.
+const (
+	costHandshake    = 80 << 10
+	costPending      = 80 << 10
+	costCheck        = 100 << 10
+	costConnection   = 150 << 10
+	costSession      = 170 << 10
+	costRequest      = 400 << 10
+	costBase         = 24 << 20
+	MemoryLimitShare = 85 // percent of the container's memory for the Go heap's soft limit
+)
+
+// Budget is the worst case the limits allow, in bytes. With the defaults:
+//
+//	256 handshakes × 80 KiB    20 MiB
+//	512 pending    × 80 KiB    40 MiB
+//	 64 checks     × 100 KiB    6.3 MiB
+//	256 connections × 150 KiB  37.5 MiB
+//	128 sessions   × 170 KiB   21.3 MiB
+//	 64 requests   × 400 KiB   25 MiB
+//	base                       24 MiB
+//	total                     ~174 MiB
+//
+// The soft limit is 85 % of the container's memory: 217 MiB of the 256 MiB
+// the deployment declares, so the worst case leaves 43 MiB for the
+// collector inside the limit and 39 MiB outside it.
+func (c Config) Budget() int64 {
+	return int64(c.MaxHandshakes)*costHandshake + int64(c.MaxPending)*costPending +
+		int64(c.MaxRegistering)*costCheck + int64(c.MaxConnections)*costConnection +
+		int64(c.MaxSessions)*costSession + int64(c.MaxRequests)*costRequest + costBase
+}
+
+// Fits refuses limits whose worst case does not fit the soft memory limit
+// derived from the container's memory (memoryMax bytes).
+func (c Config) Fits(memoryMax int64) error {
+	soft := memoryMax / 100 * MemoryLimitShare
+	if b := c.Budget(); b > soft {
+		return fmt.Errorf("the limits allow %d MiB in the worst case, more than %d %% of the container's %d MiB; lower a QITS_PUBLIC_MAX_* setting or raise the memory",
+			b>>20, MemoryLimitShare, memoryMax>>20)
+	}
+	return nil
 }

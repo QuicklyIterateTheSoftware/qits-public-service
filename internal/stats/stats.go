@@ -24,6 +24,9 @@ type Stats struct {
 	suppressed  int64
 	stalled     int64
 	shed        int64
+	publicShed  int64
+	connRefused int64
+	streamFull  int64
 }
 
 func (s *Stats) add(f func()) {
@@ -69,6 +72,18 @@ func (s *Stats) HandshakeStalled() { s.add(func() { s.stalled++ }) }
 // certificate, to make room for a newer one.
 func (s *Stats) HandshakeShed() { s.add(func() { s.shed++ }) }
 
+// PublicHandshakeShed counts a connection closed during its TLS handshake
+// to make room for a newer one.
+func (s *Stats) PublicHandshakeShed() { s.add(func() { s.publicShed++ }) }
+
+// ConnectionRefused counts a public connection closed after its handshake
+// because the most public connections were open.
+func (s *Stats) ConnectionRefused() { s.add(func() { s.connRefused++ }) }
+
+// StreamRefused counts a public request answered 503 because the most
+// forwarded requests were running.
+func (s *Stats) StreamRefused() { s.add(func() { s.streamFull++ }) }
+
 // HandshakeLogSuppressed counts a failed registration handshake whose log
 // line the limiter held back.
 func (s *Stats) HandshakeLogSuppressed() { s.add(func() { s.suppressed++ }) }
@@ -81,6 +96,9 @@ type Summary struct {
 	HandshakesFailed, HandshakesBusy  int64
 	HandshakeLogsSuppressed           int64
 	HandshakesStalled, HandshakesShed int64
+	// The memory limits: handshakes shed, connections refused, requests
+	// refused for want of a forwarding place.
+	PublicHandshakesShed, ConnectionsRefused, StreamsRefused int64
 }
 
 // Take returns the counts and starts the next interval at zero.
@@ -89,11 +107,13 @@ func (s *Stats) Take() Summary {
 	defer s.mu.Unlock()
 	out := Summary{Served: s.served, NotFound: s.notFound, Unavailable: s.unavailable, BadRequest: s.badRequest,
 		HandshakesFailed: s.failed, HandshakesBusy: s.busy, HandshakeLogsSuppressed: s.suppressed,
-		HandshakesStalled: s.stalled, HandshakesShed: s.shed}
+		HandshakesStalled: s.stalled, HandshakesShed: s.shed,
+		PublicHandshakesShed: s.publicShed, ConnectionsRefused: s.connRefused, StreamsRefused: s.streamFull}
 	if out.Served == nil {
 		out.Served = map[string]int64{}
 	}
 	s.served, s.notFound, s.unavailable, s.badRequest, s.failed, s.busy, s.suppressed, s.stalled, s.shed = nil, 0, 0, 0, 0, 0, 0, 0, 0
+	s.publicShed, s.connRefused, s.streamFull = 0, 0, 0
 	return out
 }
 
@@ -114,7 +134,9 @@ func (s *Stats) Log(log *slog.Logger, interval time.Duration) {
 		"badRequest", sum.BadRequest, "registrationHandshakesFailed", sum.HandshakesFailed,
 		"registrationHandshakesBusy", sum.HandshakesBusy,
 		"registrationHandshakeLogsSuppressed", sum.HandshakeLogsSuppressed,
-		"registrationHandshakesStalled", sum.HandshakesStalled, "registrationHandshakesShed", sum.HandshakesShed)
+		"registrationHandshakesStalled", sum.HandshakesStalled, "registrationHandshakesShed", sum.HandshakesShed,
+		"handshakesShed", sum.PublicHandshakesShed, "connectionsRefused", sum.ConnectionsRefused,
+		"requestsRefusedFull", sum.StreamsRefused)
 }
 
 // Run writes a summary every interval until ctx ends.

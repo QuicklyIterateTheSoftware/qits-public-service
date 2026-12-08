@@ -68,6 +68,9 @@ type options struct {
 	// limits; zero keeps the defaults.
 	firstClaim                   time.Duration
 	maxSessions, maxPerPrincipal int
+	// maxRequests, maxPerSession and bodyTimeout tune the proxy's limits.
+	maxRequests, maxPerSession int
+	bodyTimeout                time.Duration
 }
 
 func start(t *testing.T, o options) *env {
@@ -98,6 +101,7 @@ func start(t *testing.T, o options) *env {
 	handler := &proxy.Handler{
 		Registry: registry, Table: func() *claims.Table { return table }, PublicHost: publicHost,
 		Started: time.Now(), HoldWindow: o.holdWindow, HoldMax: o.holdMax,
+		MaxStreams: o.maxRequests, MaxStreamsPerSession: o.maxPerSession, BodyTimeout: o.bodyTimeout,
 	}
 	if o.addr == "" {
 		o.addr = "127.0.0.1:0"
@@ -1050,5 +1054,248 @@ func TestSessionsAreCapped(t *testing.T) {
 			t.Fatal("an ended session freed no place")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// blocker is a service handler that holds every request until release.
+type blocker struct {
+	running atomic.Int32
+	most    atomic.Int32
+	release chan struct{}
+}
+
+func (b *blocker) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	n := b.running.Add(1)
+	for {
+		m := b.most.Load()
+		if n <= m || b.most.CompareAndSwap(m, n) {
+			break
+		}
+	}
+	<-b.release
+	b.running.Add(-1)
+	_, _ = io.WriteString(w, "done")
+}
+
+func (b *blocker) until(t *testing.T, n int32) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for b.running.Load() < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d requests running, want %d", b.running.Load(), n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Past the cap of forwarded requests, of one session or of all, a request
+// answers 503 at once; when one finishes the next is served.
+func TestForwardedRequestsAreCapped(t *testing.T) {
+	e := start(t, options{maxRequests: 3, maxPerSession: 2})
+	a := &blocker{release: make(chan struct{})}
+	b := &blocker{release: make(chan struct{})}
+	ca, cb := e.dial(t, "qits-onboarding-service"), e.dial(t, "qits-githost-goservice")
+	ca.Serve(a)
+	cb.Serve(b)
+	mustClaim(t, ca, "/onboarding/api/redeem")
+	mustClaim(t, cb, "/githost/public")
+	results := make(chan int, 8)
+	send := func(path string) {
+		go func() {
+			res, err := e.public.Get(e.publicURL + path)
+			if err != nil {
+				results <- 0
+				return
+			}
+			res.Body.Close()
+			results <- res.StatusCode
+		}()
+	}
+	send("/onboarding/api/redeem")
+	send("/onboarding/api/redeem")
+	a.until(t, 2)
+	// The session's cap: 2.
+	if res, _ := e.get(t, "/onboarding/api/redeem", nil); res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("a third request on one session answered %d", res.StatusCode)
+	}
+	send("/githost/public")
+	b.until(t, 1)
+	// The total cap: 3.
+	if res, _ := e.get(t, "/githost/public", nil); res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("a fourth request in all answered %d", res.StatusCode)
+	}
+	close(a.release)
+	close(b.release)
+	for range 3 {
+		if got := <-results; got != http.StatusOK {
+			t.Fatalf("a held request answered %d", got)
+		}
+	}
+	if res, body := e.get(t, "/githost/public", nil); res.StatusCode != http.StatusOK || body != "done" {
+		t.Fatalf("after the release: %d %q", res.StatusCode, body)
+	}
+}
+
+// One HTTP/2 connection carries at most 16 requests at once: the server
+// says so in its SETTINGS, and refuses a 17th stream. Frames are written by
+// hand, so no client library keeps to the limit on its own.
+func TestAnHTTP2ConnectionCarriesAtMost16Streams(t *testing.T) {
+	e := start(t, options{maxRequests: 64, maxPerSession: 64})
+	b := &blocker{release: make(chan struct{})}
+	defer close(b.release)
+	c := e.dial(t, "qits-onboarding-service")
+	c.Serve(b)
+	mustClaim(t, c, "/onboarding/api/redeem")
+	conn, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.publicCA.Pool(), ServerName: publicHost, NextProtos: []string{"h2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	frame := func(typ, flags byte, stream uint32, payload []byte) []byte {
+		n := len(payload)
+		h := []byte{byte(n >> 16), byte(n >> 8), byte(n), typ, flags,
+			byte(stream >> 24 & 0x7f), byte(stream >> 16), byte(stream >> 8), byte(stream)}
+		return append(h, payload...)
+	}
+	read := func() (typ byte, stream uint32, payload []byte) {
+		h := make([]byte, 9)
+		if _, err := io.ReadFull(conn, h); err != nil {
+			t.Fatal(err)
+		}
+		payload = make([]byte, int(h[0])<<16|int(h[1])<<8|int(h[2]))
+		if _, err := io.ReadFull(conn, payload); err != nil {
+			t.Fatal(err)
+		}
+		return h[3], uint32(h[5]&0x7f)<<24 | uint32(h[6])<<16 | uint32(h[7])<<8 | uint32(h[8]), payload
+	}
+	out := []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+	out = append(out, frame(0x4, 0, 0, nil)...)
+	if _, err := conn.Write(out); err != nil {
+		t.Fatal(err)
+	}
+	// The server's SETTINGS, then the ack of ours.
+	var max uint32
+	for acked, settled := false, false; !acked || !settled; {
+		typ, _, p := read()
+		if typ != 0x4 {
+			continue
+		}
+		if len(p) == 0 {
+			acked = true
+			continue
+		}
+		for i := 0; i+6 <= len(p); i += 6 {
+			if p[i] == 0 && p[i+1] == 0x3 {
+				max = uint32(p[i+2])<<24 | uint32(p[i+3])<<16 | uint32(p[i+4])<<8 | uint32(p[i+5])
+			}
+		}
+		settled = true
+		if _, err := conn.Write(frame(0x4, 0x1, 0, nil)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if max != 16 {
+		t.Fatalf("SETTINGS_MAX_CONCURRENT_STREAMS %d, want 16", max)
+	}
+	// 17 GET requests, HPACK without indexing (literal names), each END_STREAM.
+	lit := func(name, value string) []byte {
+		return append(append([]byte{0x00, byte(len(name))}, name...), append([]byte{byte(len(value))}, value...)...)
+	}
+	var block []byte
+	for _, f := range [][2]string{{":method", "GET"}, {":scheme", "https"}, {":authority", publicHost}, {":path", "/onboarding/api/redeem"}} {
+		block = append(block, lit(f[0], f[1])...)
+	}
+	for i := range uint32(17) {
+		if _, err := conn.Write(frame(0x1, 0x4|0x1, 1+2*i, block)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The 17th stream (id 33) is reset; the 16 others run in the service.
+	for {
+		typ, stream, p := read()
+		if typ == 0x3 && stream == 33 {
+			if code := uint32(p[0])<<24 | uint32(p[1])<<16 | uint32(p[2])<<8 | uint32(p[3]); code != 0x7 && code != 0x1 {
+				t.Fatalf("stream 33 reset with code %d, want REFUSED_STREAM or PROTOCOL_ERROR", code)
+			}
+			break
+		}
+		if typ == 0x3 || typ == 0x7 {
+			t.Fatalf("frame %d on stream %d before the 17th was refused", typ, stream)
+		}
+	}
+	b.until(t, 16)
+	if most := b.most.Load(); most != 16 {
+		t.Fatalf("%d requests ran at once on one connection, want 16", most)
+	}
+}
+
+// A request body that stalls ends after the body timeout; the service sees
+// the body fail, and the place is freed.
+func TestAStalledRequestBodyEnds(t *testing.T) {
+	e := start(t, options{bodyTimeout: 300 * time.Millisecond})
+	c := e.dial(t, "qits-onboarding-service")
+	failed := make(chan error, 1)
+	c.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := io.ReadAll(r.Body)
+		failed <- err
+	}))
+	mustClaim(t, c, "/onboarding/api/redeem")
+	conn, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.publicCA.Pool(), ServerName: publicHost, NextProtos: []string{"http/1.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// 1000 bytes promised, 10 sent, then nothing.
+	_, _ = conn.Write([]byte("POST /onboarding/api/redeem HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n0123456789"))
+	select {
+	case err := <-failed:
+		if err == nil {
+			t.Fatal("the service read a whole body that was never sent")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a stalled body held the request past the body timeout")
+	}
+}
+
+// A client that stops reading a response is dropped after the body
+// timeout, and its forwarding place is freed for the next request.
+func TestAClientThatStopsReadingIsDropped(t *testing.T) {
+	e := start(t, options{bodyTimeout: 300 * time.Millisecond, maxRequests: 1})
+	c := e.dial(t, "qits-onboarding-service")
+	c.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/onboarding/api/redeem/big" {
+			_, _ = io.WriteString(w, "small")
+			return
+		}
+		chunk := make([]byte, 64<<10)
+		for range 4096 { // 256 MiB, far more than every buffer between
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	mustClaim(t, c, "/onboarding/api/redeem")
+	conn, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.publicCA.Pool(), ServerName: publicHost, NextProtos: []string{"http/1.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte("GET /onboarding/api/redeem/big HTTP/1.1\r\nHost: x\r\n\r\n"))
+	// Read nothing. The one place is taken until the write times out.
+	time.Sleep(100 * time.Millisecond)
+	if res, _ := e.get(t, "/onboarding/api/redeem/small", nil); res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("the place was free while the big response ran: %d", res.StatusCode)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		res, body := e.get(t, "/onboarding/api/redeem/small", nil)
+		if res.StatusCode == http.StatusOK && body == "small" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a client that reads nothing held its place past the body timeout")
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

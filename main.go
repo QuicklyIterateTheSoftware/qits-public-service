@@ -26,6 +26,7 @@ import (
 	"qits.wohlben.eu/qits-public-service/internal/certsource"
 	"qits.wohlben.eu/qits-public-service/internal/claims"
 	"qits.wohlben.eu/qits-public-service/internal/config"
+	"qits.wohlben.eu/qits-public-service/internal/memlimit"
 	"qits.wohlben.eu/qits-public-service/internal/proxy"
 	"qits.wohlben.eu/qits-public-service/internal/register"
 	"qits.wohlben.eu/qits-public-service/internal/routing"
@@ -49,6 +50,21 @@ func run(log *slog.Logger) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
+	}
+	// The Go heap's soft limit follows the container's memory, and the
+	// limits' worst case must fit under it.
+	switch limit, err := memlimit.Read(memlimit.Files); {
+	case errors.Is(err, memlimit.ErrNone):
+		log.Warn("no container memory limit found; the Go heap has no soft limit")
+	case err != nil:
+		return err
+	default:
+		if err := cfg.Fits(limit); err != nil {
+			return err
+		}
+		soft := memlimit.Apply(limit, config.MemoryLimitShare)
+		log.Info("the Go heap's soft limit follows the container", "containerBytes", limit, "softLimitBytes", soft,
+			"worstCaseBytes", cfg.Budget())
 	}
 
 	certs := certsource.NewFileSource(cfg.CertFile, cfg.KeyFile)
@@ -81,6 +97,10 @@ func run(log *slog.Logger) error {
 		HoldMax:    cfg.HoldMax,
 		Log:        log,
 		Stats:      counts,
+
+		MaxStreams:           cfg.MaxRequests,
+		MaxStreamsPerSession: cfg.MaxRequestsPerSession,
+		BodyTimeout:          cfg.BodyTimeout,
 	}
 	plain := &http.Server{Addr: cfg.Addr, Handler: server.Plain(&probes), ReadHeaderTimeout: 10 * time.Second}
 	public := server.Public(cfg.PublicAddr, handler, certs)
@@ -93,6 +113,8 @@ func run(log *slog.Logger) error {
 		CertTimeout:       cfg.CertTimeout,
 		MaxPending:        cfg.MaxPending,
 		HandshakeTimeout:  cfg.HandshakeTimeout,
+		MaxHandshakes:     cfg.MaxHandshakes,
+		MaxConns:          cfg.MaxConnections,
 		Stats:             counts, Log: log,
 	}
 	publicLn, err := net.Listen("tcp", cfg.PublicAddr)

@@ -17,7 +17,9 @@ func setAll(t *testing.T, anchors string) {
 		"QITS_PUBLIC_HOST", "QITS_PUBLIC_HOLD_WINDOW", "QITS_PUBLIC_HOLD_MAX", "QITS_PUBLIC_TASK_ID",
 		"QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY", "QITS_PUBLIC_HANDSHAKE_FAILURE_BURST", "QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL", "QITS_PUBLIC_SUMMARY_INTERVAL",
 		"QITS_PUBLIC_MAX_REGISTERING", "QITS_PUBLIC_HANDSHAKE_TIMEOUT", "QITS_PUBLIC_SLOT_WAIT", "QITS_PUBLIC_CERT_TIMEOUT", "QITS_PUBLIC_MAX_PENDING",
-		"QITS_PUBLIC_FIRST_CLAIM_TIMEOUT", "QITS_PUBLIC_MAX_SESSIONS", "QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL"} {
+		"QITS_PUBLIC_FIRST_CLAIM_TIMEOUT", "QITS_PUBLIC_MAX_SESSIONS", "QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL",
+		"QITS_PUBLIC_MAX_HANDSHAKES", "QITS_PUBLIC_MAX_CONNECTIONS", "QITS_PUBLIC_MAX_REQUESTS", "QITS_PUBLIC_MAX_REQUESTS_PER_SESSION",
+		"QITS_PUBLIC_BODY_TIMEOUT"} {
 		t.Setenv(name, "")
 	}
 	t.Setenv("QITS_DOMAIN", "example.test")
@@ -36,7 +38,9 @@ func TestDefaults(t *testing.T) {
 		c.HoldWindow != 30*time.Second || c.HoldMax != 10*time.Second || c.TaskID == "" ||
 		c.MaxClientValidity != 24*time.Hour+10*time.Minute || c.FailureBurst != 20 || c.FailureRefill != 3*time.Second ||
 		c.SummaryInterval != 5*time.Minute || c.MaxRegistering != 64 || c.HandshakeTimeout != 10*time.Second ||
-		c.SlotWait != 5*time.Second || c.CertTimeout != 3*time.Second || c.MaxPending != 4096 ||
+		c.SlotWait != 5*time.Second || c.CertTimeout != 3*time.Second || c.MaxPending != 512 ||
+		c.MaxHandshakes != 256 || c.MaxConnections != 256 || c.MaxRequests != 64 || c.MaxRequestsPerSession != 16 ||
+		c.BodyTimeout != 30*time.Second ||
 		c.FirstClaimTimeout != 10*time.Second || c.MaxSessions != 128 || c.MaxSessionsPerPrincipal != 8 {
 		t.Fatalf("defaults: %+v", c)
 	}
@@ -68,6 +72,17 @@ func TestMissingConfigurationStopsTheStart(t *testing.T) {
 		"a huge session cap":                    func() { t.Setenv("QITS_PUBLIC_MAX_SESSIONS", "1000000") },
 		"a negative cap per principal":          func() { t.Setenv("QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL", "-1") },
 		"a huge cap per principal":              func() { t.Setenv("QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL", "65") },
+		"no handshake cap":                      func() { t.Setenv("QITS_PUBLIC_MAX_HANDSHAKES", "0") },
+		"a huge handshake cap":                  func() { t.Setenv("QITS_PUBLIC_MAX_HANDSHAKES", "100000") },
+		"no connection cap":                     func() { t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS", "-5") },
+		"a huge connection cap":                 func() { t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS", "100000") },
+		"no request cap":                        func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS", "0") },
+		"a huge request cap":                    func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS", "5000") },
+		"no request cap per session":            func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_SESSION", "0") },
+		"no body timeout":                       func() { t.Setenv("QITS_PUBLIC_BODY_TIMEOUT", "0s") },
+		"an hour's body timeout":                func() { t.Setenv("QITS_PUBLIC_BODY_TIMEOUT", "1h") },
+		"a huge pending cap":                    func() { t.Setenv("QITS_PUBLIC_MAX_PENDING", "100000") },
+		"a minute's handshake":                  func() { t.Setenv("QITS_PUBLIC_HANDSHAKE_TIMEOUT", "2m") },
 	} {
 		setAll(t, string(ca.PEM))
 		set()
@@ -108,4 +123,36 @@ func b64(der []byte) string {
 	}
 	b.WriteString(s + "\n")
 	return b.String()
+}
+
+// The defaults' worst case fits the 256 MiB the deployment declares, under
+// the soft limit; it would not fit the 128 MiB of before. Limits whose worst
+// case is over the container's memory stop the start.
+func TestTheDefaultLimitsFitTheDeclaredMemory(t *testing.T) {
+	setAll(t, string(testpki.NewCA(t, "anchors").PEM))
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Fits(256 << 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Fits(128 << 20); err == nil {
+		t.Fatal("the defaults fit 128 MiB; the declared memory could be lower")
+	}
+	raw, err := os.ReadFile("../../.config/qits/deployments.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "\nmemory: 256m\n") {
+		t.Fatal("deployments.yml does not declare memory: 256m")
+	}
+	t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS", "1024")
+	t.Setenv("QITS_PUBLIC_MAX_HANDSHAKES", "1024")
+	if c, err = Load(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Fits(256 << 20); err == nil {
+		t.Fatalf("a worst case of %d MiB fits 256 MiB", c.Budget()>>20)
+	}
 }
