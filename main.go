@@ -121,6 +121,7 @@ func run(log *slog.Logger) error {
 		Started:    time.Now(),
 		HoldWindow: cfg.HoldWindow,
 		HoldMax:    cfg.HoldMax,
+		MaxHeld:    cfg.MaxRequests,
 		Log:        log,
 		Stats:      counts,
 

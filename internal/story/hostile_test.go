@@ -768,3 +768,26 @@ func TestAFloodDoesNotHideAChangedClaim(t *testing.T) {
 		t.Fatal("repeated claims did not end the session")
 	}
 }
+
+// The requests held after a start, waiting for a session, are capped at
+// MaxRequests: one more answers 503 at once.
+func TestHeldRequestsAreCapped(t *testing.T) {
+	e := start(t, options{maxRequests: 4, maxPerSession: 2, holdWindow: time.Minute, holdMax: 2 * time.Second})
+	var fast atomic.Int32
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			began := time.Now()
+			res, _ := e.get(t, "/githost/public/x", nil)
+			if res.StatusCode == http.StatusServiceUnavailable && time.Since(began) < time.Second {
+				fast.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if fast.Load() != 2 {
+		t.Fatalf("%d of 6 requests answered 503 at once, want the 2 beyond the cap of 4", fast.Load())
+	}
+}

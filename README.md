@@ -282,6 +282,8 @@ worst case fits it:
 - A service's response headers: at most 64 KiB, else 502; they must arrive within 60 s of the
   request, else 504. (Go's transport alone takes 10 MiB and waits for ever.)
 - Registrations waiting for their certificate: 512; claiming sessions: 128.
+- Requests held after a start, waiting for a session to claim their path: as many as forwarded
+  requests at once (64); one more answers 503 with `Retry-After` at once.
 
 **Client addresses.** A per-address cap counts an IPv4 address (also written IPv4-mapped) by
 itself and an IPv6 address by its /64. But the service publishes in swarm's ingress mode
@@ -292,7 +294,7 @@ everyone. So the image sets `QITS_PUBLIC_CLIENT_ADDRESSES=shared-ingress`, and i
 the total caps carry the protection. The setting is explicit: without it, or with `own`, the
 per-address caps apply; `deployment_test.go` keeps it in step with the publish mode.
 
-`internal/config` `Budget` adds up the worst case of every limit (~227 MiB with the defaults). At
+`internal/config` `Budget` adds up the worst case of every limit (~231 MiB with the defaults). At
 start the service reads the container's memory from its cgroup, sets the Go heap's soft limit to
 85 % of it, and refuses to start if the worst case does not fit under that. A limit past its cap
 logs one WARN line per 10 s with the counts, and the summary line counts every refusal.

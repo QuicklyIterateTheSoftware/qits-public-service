@@ -110,7 +110,7 @@ func start(t *testing.T, o options) *env {
 	}
 	handler := &proxy.Handler{
 		Registry: registry, Table: func() *claims.Table { return table }, PublicHost: publicHost,
-		Started: time.Now(), HoldWindow: o.holdWindow, HoldMax: o.holdMax, Log: o.log,
+		Started: time.Now(), HoldWindow: o.holdWindow, HoldMax: o.holdMax, MaxHeld: o.maxRequests, Log: o.log,
 		Limits: proxy.Limits{MaxStreams: o.maxRequests, MaxStreamsPerSession: o.maxPerSession, BodyTimeout: o.bodyTimeout,
 			MaxStreamsPerSource: o.maxPerSource, QueueWait: o.queueWait, MaxDuration: o.maxDuration, MinRate: o.minRate,
 			SharedSources: o.sharedSources, ResponseHeaderTimeout: o.responseHeaderTimeout,

@@ -17,6 +17,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -42,6 +43,10 @@ type Handler struct {
 	Started    time.Time
 	HoldWindow time.Duration
 	HoldMax    time.Duration
+	// MaxHeld caps the requests waiting in the hold at once (default 64);
+	// one more answers 503 at once.
+	MaxHeld int
+	held    atomic.Int64
 	// RetryAfter is the Retry-After of a 503, in seconds.
 	RetryAfter string
 	Log        *slog.Logger
@@ -80,7 +85,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	prefix, sess, ok := h.Registry.Pick(p)
 	if !ok && h.granted(p) {
 		if time.Since(h.Started) < h.HoldWindow {
-			prefix, sess, ok = h.wait(r.Context(), p)
+			if n := h.held.Add(1); n <= orDefaultInt64(int64(h.MaxHeld), 64) {
+				prefix, sess, ok = h.wait(r.Context(), p)
+			}
+			h.held.Add(-1)
 		}
 		if !ok {
 			h.Stats.Unavailable()

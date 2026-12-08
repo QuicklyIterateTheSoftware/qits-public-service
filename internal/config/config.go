@@ -394,6 +394,10 @@ func positiveAtMost(name string, def, max int) (int, error) {
 //   - a stream a service left open after its request (register caps them
 //     at twice the requests, so as many again as MaxRequests): its receive
 //     window, 256 KiB;
+//   - a request held after a start, waiting for a session (as many as
+//     MaxRequests): its headers (16 KiB at most) on both sides of the
+//     HTTP/2 framer and its goroutine; 27 KiB each measured with the
+//     client side included, 64 KiB;
 //   - the process itself: runtime, code, claim table, certificates, 24 MiB.
 const (
 	costHandshake    = 80 << 10
@@ -403,6 +407,7 @@ const (
 	costSession      = 430 << 10
 	costRequest      = 470 << 10
 	costLeftOpen     = 256 << 10
+	costHeld         = 64 << 10
 	costBase         = 24 << 20
 	MemoryLimitShare = 85 // percent of the container's memory for the Go heap's soft limit
 )
@@ -416,16 +421,17 @@ const (
 //	128 sessions    × 430 KiB   53.8 MiB
 //	 64 requests    × 470 KiB   29.4 MiB
 //	 64 left open   × 256 KiB   16 MiB
+//	 64 held        ×  64 KiB    4 MiB
 //	base                        24 MiB
-//	total                      ~227 MiB
+//	total                      ~231 MiB
 //
 // The soft limit is 85 % of the container's memory: 272 MiB of the 320 MiB
-// the deployment declares, so the worst case leaves 45 MiB for the
+// the deployment declares, so the worst case leaves 41 MiB for the
 // collector inside the limit and 48 MiB outside it.
 func (c Config) Budget() int64 {
 	return int64(c.MaxHandshakes)*costHandshake + int64(c.MaxPending)*costPending +
 		int64(c.MaxRegistering)*costCheck + int64(c.MaxConnections)*costConnection +
-		int64(c.MaxSessions)*costSession + int64(c.MaxRequests)*(costRequest+costLeftOpen) + costBase
+		int64(c.MaxSessions)*costSession + int64(c.MaxRequests)*(costRequest+costLeftOpen+costHeld) + costBase
 }
 
 // Fits refuses limits whose worst case does not fit the soft memory limit
