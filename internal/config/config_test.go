@@ -43,7 +43,7 @@ func TestDefaults(t *testing.T) {
 		c.MaxHandshakes != 256 || c.MaxConnections != 256 || c.MaxRequests != 64 || c.MaxRequestsPerSession != 16 || c.MaxRequestsPerPrincipal != 32 ||
 		c.BodyTimeout != 30*time.Second || c.MaxConnectionsPerSource != 32 || c.MaxRequestsPerSource != 16 ||
 		c.MaxRequestDuration != 5*time.Minute || c.MinTransferRate != 1024 || c.SharedSources ||
-		c.FirstClaimTimeout != 10*time.Second || c.MaxSessions != 128 || c.MaxSessionsPerPrincipal != 8 {
+		c.FirstClaimTimeout != 10*time.Second || c.MaxSessions != 128 || c.MaxSessionsPerPrincipal != 16 {
 		t.Fatalf("defaults: %+v", c)
 	}
 	if c.Claims.Holder("/onboarding/api/redeem") != "application:qits-onboarding-service" || c.Anchors == nil {
@@ -74,29 +74,33 @@ func TestMissingConfigurationStopsTheStart(t *testing.T) {
 		"a huge session cap":                    func() { t.Setenv("QITS_PUBLIC_MAX_SESSIONS", "1000000") },
 		"a negative cap per principal":          func() { t.Setenv("QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL", "-1") },
 		"a huge cap per principal":              func() { t.Setenv("QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL", "65") },
-		"no handshake cap":                      func() { t.Setenv("QITS_PUBLIC_MAX_HANDSHAKES", "0") },
-		"a huge handshake cap":                  func() { t.Setenv("QITS_PUBLIC_MAX_HANDSHAKES", "100000") },
-		"no connection cap":                     func() { t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS", "-5") },
-		"a huge connection cap":                 func() { t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS", "100000") },
-		"no request cap":                        func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS", "0") },
-		"a huge request cap":                    func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS", "5000") },
-		"no request cap per session":            func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_SESSION", "0") },
-		"no request cap per principal":          func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_PRINCIPAL", "0") },
-		"a principal cap as high as all":        func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_PRINCIPAL", "64") },
-		"a session cap above the principal's":   func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_SESSION", "40") },
-		"no body timeout":                       func() { t.Setenv("QITS_PUBLIC_BODY_TIMEOUT", "0s") },
-		"an hour's body timeout":                func() { t.Setenv("QITS_PUBLIC_BODY_TIMEOUT", "1h") },
-		"a huge pending cap":                    func() { t.Setenv("QITS_PUBLIC_MAX_PENDING", "100000") },
-		"no per-source connection cap":          func() { t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", "0") },
-		"a huge per-source connection cap":      func() { t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", "5000") },
-		"no per-source request cap":             func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE", "-1") },
-		"no request duration":                   func() { t.Setenv("QITS_PUBLIC_MAX_REQUEST_DURATION", "0s") },
-		"a day's request duration":              func() { t.Setenv("QITS_PUBLIC_MAX_REQUEST_DURATION", "24h") },
-		"no transfer rate":                      func() { t.Setenv("QITS_PUBLIC_MIN_TRANSFER_RATE", "0") },
-		"a transfer rate of one byte":           func() { t.Setenv("QITS_PUBLIC_MIN_TRANSFER_RATE", "1") },
-		"a huge transfer rate":                  func() { t.Setenv("QITS_PUBLIC_MIN_TRANSFER_RATE", "100000000") },
-		"an unknown kind of client address":     func() { t.Setenv("QITS_PUBLIC_CLIENT_ADDRESSES", "shared") },
-		"a minute's handshake":                  func() { t.Setenv("QITS_PUBLIC_HANDSHAKE_TIMEOUT", "2m") },
+		"a principal cap over half the sessions": func() {
+			t.Setenv("QITS_PUBLIC_MAX_SESSIONS", "20")
+			t.Setenv("QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL", "11")
+		},
+		"no handshake cap":                    func() { t.Setenv("QITS_PUBLIC_MAX_HANDSHAKES", "0") },
+		"a huge handshake cap":                func() { t.Setenv("QITS_PUBLIC_MAX_HANDSHAKES", "100000") },
+		"no connection cap":                   func() { t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS", "-5") },
+		"a huge connection cap":               func() { t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS", "100000") },
+		"no request cap":                      func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS", "0") },
+		"a huge request cap":                  func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS", "5000") },
+		"no request cap per session":          func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_SESSION", "0") },
+		"no request cap per principal":        func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_PRINCIPAL", "0") },
+		"a principal cap as high as all":      func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_PRINCIPAL", "64") },
+		"a session cap above the principal's": func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_SESSION", "40") },
+		"no body timeout":                     func() { t.Setenv("QITS_PUBLIC_BODY_TIMEOUT", "0s") },
+		"an hour's body timeout":              func() { t.Setenv("QITS_PUBLIC_BODY_TIMEOUT", "1h") },
+		"a huge pending cap":                  func() { t.Setenv("QITS_PUBLIC_MAX_PENDING", "100000") },
+		"no per-source connection cap":        func() { t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", "0") },
+		"a huge per-source connection cap":    func() { t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", "5000") },
+		"no per-source request cap":           func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE", "-1") },
+		"no request duration":                 func() { t.Setenv("QITS_PUBLIC_MAX_REQUEST_DURATION", "0s") },
+		"a day's request duration":            func() { t.Setenv("QITS_PUBLIC_MAX_REQUEST_DURATION", "24h") },
+		"no transfer rate":                    func() { t.Setenv("QITS_PUBLIC_MIN_TRANSFER_RATE", "0") },
+		"a transfer rate of one byte":         func() { t.Setenv("QITS_PUBLIC_MIN_TRANSFER_RATE", "1") },
+		"a huge transfer rate":                func() { t.Setenv("QITS_PUBLIC_MIN_TRANSFER_RATE", "100000000") },
+		"an unknown kind of client address":   func() { t.Setenv("QITS_PUBLIC_CLIENT_ADDRESSES", "shared") },
+		"a minute's handshake":                func() { t.Setenv("QITS_PUBLIC_HANDSHAKE_TIMEOUT", "2m") },
 	} {
 		setAll(t, string(ca.PEM))
 		set()

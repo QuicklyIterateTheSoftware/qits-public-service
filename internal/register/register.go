@@ -71,7 +71,7 @@ type Server struct {
 	// hold a session idle.
 	FirstClaimTimeout time.Duration
 	// MaxSessions caps the sessions of all principals together (default
-	// 128), MaxSessionsPerPrincipal those of one application (default 8).
+	// 128), MaxSessionsPerPrincipal those of one application (default 16).
 	// A session past a cap is closed before yamux starts. Zero means the
 	// default, never no limit.
 	MaxSessions             int
@@ -240,15 +240,19 @@ func (s *Server) firstClaimTimeout() time.Duration {
 	return 10 * time.Second
 }
 
+func (s *Server) maxPerPrincipal() int {
+	if s.MaxSessionsPerPrincipal > 0 {
+		return s.MaxSessionsPerPrincipal
+	}
+	return 16
+}
+
 // reserve takes a session place for principal, or names the cap that is
 // full.
 func (s *Server) reserve(principal string) string {
-	maxAll, maxOne := s.MaxSessions, s.MaxSessionsPerPrincipal
+	maxAll, maxOne := s.MaxSessions, s.maxPerPrincipal()
 	if maxAll <= 0 {
 		maxAll = 128
-	}
-	if maxOne <= 0 {
-		maxOne = 8
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -345,8 +349,15 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 			_ = tc.Close()
 			return
 		}
-		s.log().Warn("refused a registration: too many sessions", "event", "refused", "reason", reason,
-			"principal", principal, "serial", serial, "sessions", s.count())
+		if reason == TooManyForPrincipal {
+			n := s.maxPerPrincipal()
+			s.log().Warn(fmt.Sprintf("refused a registration: the application already holds %d sessions, the most one may hold; "+
+				"each task holds one, so a start-first deploy of more than %d tasks needs QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL raised", n, n/2),
+				"event", "refused", "reason", reason, "principal", principal, "serial", serial, "max", n)
+		} else {
+			s.log().Warn("refused a registration: too many sessions", "event", "refused", "reason", reason,
+				"principal", principal, "serial", serial, "sessions", s.count())
+		}
 		_ = tc.Close()
 		return
 	}

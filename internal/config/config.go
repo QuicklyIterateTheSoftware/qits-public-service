@@ -130,8 +130,10 @@ type Config struct {
 	FirstClaimTimeout time.Duration
 	// MaxSessions and MaxSessionsPerPrincipal cap the claiming sessions, of
 	// all principals and of one (QITS_PUBLIC_MAX_SESSIONS, default 128, at
-	// most 1024; QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL, default 8, at most
-	// 64).
+	// most 1024; QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL, default 16, at most
+	// 64 and half of MaxSessions). Each task of a service holds one session,
+	// and a start-first deploy runs the old and the new tasks at once, so
+	// 16 holds a service of up to 8 replicas during a deploy.
 	MaxSessions             int
 	MaxSessionsPerPrincipal int
 	// SummaryInterval is how often the traffic summary line is logged
@@ -222,8 +224,12 @@ func Load() (Config, error) {
 	if c.MaxSessions, err = positiveAtMost("QITS_PUBLIC_MAX_SESSIONS", 128, 1024); err != nil {
 		return c, err
 	}
-	if c.MaxSessionsPerPrincipal, err = positiveAtMost("QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL", 8, 64); err != nil {
+	if c.MaxSessionsPerPrincipal, err = positiveAtMost("QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL", 16, 64); err != nil {
 		return c, err
+	}
+	if c.MaxSessionsPerPrincipal > c.MaxSessions/2 {
+		return c, fmt.Errorf("QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL: %d is above half of QITS_PUBLIC_MAX_SESSIONS (%d): two applications could hold every session",
+			c.MaxSessionsPerPrincipal, c.MaxSessions)
 	}
 	if c.MaxHandshakes, err = positiveAtMost("QITS_PUBLIC_MAX_HANDSHAKES", 256, 4096); err != nil {
 		return c, err

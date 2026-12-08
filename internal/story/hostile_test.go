@@ -791,3 +791,27 @@ func TestHeldRequestsAreCapped(t *testing.T) {
 		t.Fatalf("%d of 6 requests answered 503 at once, want the 2 beyond the cap of 4", fast.Load())
 	}
 }
+
+// A service of 8 replicas in a start-first deploy holds 16 sessions: the
+// default cap takes them all; the 17th is refused with a line that says
+// what the cap is for.
+func TestAStartFirstDeployOfEightReplicasFits(t *testing.T) {
+	lines := &logLines{}
+	e := start(t, options{log: slog.New(slog.NewJSONHandler(lines, nil))})
+	for i := range 16 {
+		c := e.dialAs(t, "qits-githost-goservice", fmt.Sprintf("task-%d", i))
+		mustClaim(t, c, "/githost/public")
+	}
+	extra := e.dial(t, "qits-githost-goservice")
+	if m, err := extra.Claim("/githost/public"); err == nil && m.Op == "claimed" {
+		t.Fatal("a 17th session of one application was taken")
+	}
+	if !waitEvent(lines, "refused", register.TooManyForPrincipal, 2*time.Second) {
+		t.Fatal("no refused line for the 17th session")
+	}
+	for _, l := range lines.events("refused") {
+		if l["reason"] == register.TooManyForPrincipal && !strings.Contains(fmt.Sprint(l["msg"]), "start-first deploy of more than 8 tasks") {
+			t.Fatalf("the refusal does not say what the cap is for: %v", l["msg"])
+		}
+	}
+}

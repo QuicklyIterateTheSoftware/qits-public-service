@@ -128,8 +128,10 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   after the TLS handshake, before yamux starts (logged `refused`, `bad-identity`). An application
   the claim table does not name holds no session (refused `not-declared`, session ended). A session
   claims only prefixes the table gives that application.
-- Sessions are capped: at most 8 per application (`QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL`) and 128
-  in all (`QITS_PUBLIC_MAX_SESSIONS`). A registration past a cap is closed before yamux starts
+- Sessions are capped: at most 16 per application (`QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL`) and 128
+  in all (`QITS_PUBLIC_MAX_SESSIONS`). Each task of a service holds one session, and a start-first
+  deploy runs old and new tasks at once, so the default holds a service of up to 8 replicas during
+  a deploy; the WARN line of a refusal says so. A registration past a cap is closed before yamux starts
   (logged `refused`, `too-many-sessions-of-principal` or `too-many-sessions`). A session that has no
   granted claim 10 s after it opened (`QITS_PUBLIC_FIRST_CLAIM_TIMEOUT`) ends (`no-claim`).
 - Bad registrations cannot lock out valid ones. Nothing is refused for a source address or a count
@@ -342,7 +344,7 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_PUBLIC_SUMMARY_INTERVAL` | `5m` | How often the `summary` line is written. |
 | `QITS_PUBLIC_FIRST_CLAIM_TIMEOUT` | `10s`, at most `1m` | A session with no granted claim by then ends. |
 | `QITS_PUBLIC_MAX_SESSIONS` | `128`, at most `1024` | Claiming sessions in all. |
-| `QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL` | `8`, at most `64` | Claiming sessions of one application. |
+| `QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL` | `16`, at most `64` and half of `QITS_PUBLIC_MAX_SESSIONS` | Claiming sessions of one application: twice its replicas. |
 
 A limit cannot be turned off: zero, a negative value or one above its maximum stops the start.
 `QITS_DOMAIN` is required unless `QITS_PUBLIC_HOST` is set. No `QITS_RESOURCE_IDP_*`: the service
