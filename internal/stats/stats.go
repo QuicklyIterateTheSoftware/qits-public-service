@@ -26,6 +26,7 @@ type Stats struct {
 	shed        int64
 	publicShed  int64
 	connRefused int64
+	connEvicted int64
 	streamFull  int64
 }
 
@@ -80,6 +81,10 @@ func (s *Stats) PublicHandshakeShed() { s.add(func() { s.publicShed++ }) }
 // because the most public connections were open.
 func (s *Stats) ConnectionRefused() { s.add(func() { s.connRefused++ }) }
 
+// ConnectionEvicted counts an idle public connection closed to make room
+// for a new one.
+func (s *Stats) ConnectionEvicted() { s.add(func() { s.connEvicted++ }) }
+
 // StreamRefused counts a public request answered 503 because the most
 // forwarded requests were running.
 func (s *Stats) StreamRefused() { s.add(func() { s.streamFull++ }) }
@@ -99,6 +104,7 @@ type Summary struct {
 	// The memory limits: handshakes shed, connections refused, requests
 	// refused for want of a forwarding place.
 	PublicHandshakesShed, ConnectionsRefused, StreamsRefused int64
+	ConnectionsEvicted                                       int64
 }
 
 // Take returns the counts and starts the next interval at zero.
@@ -108,12 +114,12 @@ func (s *Stats) Take() Summary {
 	out := Summary{Served: s.served, NotFound: s.notFound, Unavailable: s.unavailable, BadRequest: s.badRequest,
 		HandshakesFailed: s.failed, HandshakesBusy: s.busy, HandshakeLogsSuppressed: s.suppressed,
 		HandshakesStalled: s.stalled, HandshakesShed: s.shed,
-		PublicHandshakesShed: s.publicShed, ConnectionsRefused: s.connRefused, StreamsRefused: s.streamFull}
+		PublicHandshakesShed: s.publicShed, ConnectionsRefused: s.connRefused, StreamsRefused: s.streamFull, ConnectionsEvicted: s.connEvicted}
 	if out.Served == nil {
 		out.Served = map[string]int64{}
 	}
 	s.served, s.notFound, s.unavailable, s.badRequest, s.failed, s.busy, s.suppressed, s.stalled, s.shed = nil, 0, 0, 0, 0, 0, 0, 0, 0
-	s.publicShed, s.connRefused, s.streamFull = 0, 0, 0
+	s.publicShed, s.connRefused, s.streamFull, s.connEvicted = 0, 0, 0, 0
 	return out
 }
 
@@ -135,7 +141,7 @@ func (s *Stats) Log(log *slog.Logger, interval time.Duration) {
 		"registrationHandshakesBusy", sum.HandshakesBusy,
 		"registrationHandshakeLogsSuppressed", sum.HandshakeLogsSuppressed,
 		"registrationHandshakesStalled", sum.HandshakesStalled, "registrationHandshakesShed", sum.HandshakesShed,
-		"handshakesShed", sum.PublicHandshakesShed, "connectionsRefused", sum.ConnectionsRefused,
+		"handshakesShed", sum.PublicHandshakesShed, "connectionsRefused", sum.ConnectionsRefused, "connectionsEvicted", sum.ConnectionsEvicted,
 		"requestsRefusedFull", sum.StreamsRefused)
 }
 

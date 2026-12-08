@@ -72,10 +72,16 @@ type Front struct {
 	// handshakes delays the others but locks none out.
 	MaxHandshakes int
 	// MaxConns caps the public connections after their handshake (default
-	// 256). Past it a new one is closed. Registrations are not counted
-	// here: their sessions have caps of their own (package register).
-	MaxConns int
-	Log      *slog.Logger
+	// 256), MaxConnsPerSource those from one source address (default 32).
+	// Past a cap the connection idle the longest is closed; when none is
+	// idle, the new one. Registrations are not counted here: their sessions
+	// have caps of their own (package register).
+	MaxConns          int
+	MaxConnsPerSource int
+	// SharedAddr tells whether a source address is shared by many clients
+	// and so takes no per-source cap; default OnAttachedNetwork.
+	SharedAddr func(addr string) bool
+	Log        *slog.Logger
 
 	mu          sync.Mutex
 	ln          net.Listener
@@ -84,7 +90,8 @@ type Front struct {
 	registering chan struct{}
 	pending     *list.List
 	handshaking *list.List
-	open        int // public connections after their handshake
+	conns       map[net.Conn]*conn // public connections after their handshake
+	perSource   map[string]int
 	warned      map[string]time.Time
 	hold        func() // tests: runs inside a verification slot
 }
@@ -145,29 +152,158 @@ func (f *Front) leave(r *registration) {
 	}
 }
 
-// admit counts a public connection after its handshake, or reports false
-// when MaxConns are open. The count drops when the connection closes.
-func (f *Front) admit(c *trackedConn) bool {
-	max := f.MaxConns
+// conn is one public connection after its handshake.
+type conn struct {
+	tc     net.Conn // the *tls.Conn the HTTP server holds
+	source string   // "" when the address is shared (see SharedAddr)
+	idle   bool     // no request running (new or idle)
+	since  time.Time
+}
+
+// admit counts a public connection after its handshake. When MaxConns are
+// open, or MaxConnsPerSource from the same source, the connection idle the
+// longest (of all, or of that source) is closed to make room; when none is
+// idle the new one is closed. So one client cannot hold every place: an idle
+// connection is the first to go, and a busy one ends by the request limits.
+// The count drops when the connection closes.
+func (f *Front) admit(raw *trackedConn, tc net.Conn, addr string) bool {
+	max, perSource := f.MaxConns, f.MaxConnsPerSource
 	if max <= 0 {
 		max = 256
 	}
-	f.mu.Lock()
-	if f.open >= max {
-		open := f.open
-		f.mu.Unlock()
-		f.Stats.ConnectionRefused()
-		f.warn("conns", "too many public connections; closed a new one", "event", "refused",
-			"reason", "too-many-connections", "connections", open, "max", max)
-		return false
+	if perSource <= 0 {
+		perSource = 32
 	}
-	f.open++
-	f.mu.Unlock()
-	return c.track(func() {
+	source := addr
+	if f.shared(addr) {
+		source = ""
+	}
+	for {
 		f.mu.Lock()
-		f.open--
+		if f.conns == nil {
+			f.conns = map[net.Conn]*conn{}
+		}
+		var victim *conn
+		reason := ""
+		switch {
+		case source != "" && f.perSource[source] >= perSource:
+			victim, reason = f.oldestIdle(source), "too-many-connections-from-source"
+		case len(f.conns) >= max:
+			victim, reason = f.oldestIdle(""), "too-many-connections"
+		}
+		if reason == "" {
+			f.conns[tc] = &conn{tc: tc, source: source, idle: true, since: time.Now()}
+			if source != "" {
+				f.perSource[source]++
+			}
+			f.mu.Unlock()
+			return raw.track(func() { f.forget(tc) })
+		}
+		open := len(f.conns)
+		if victim != nil {
+			// Out of the count now, so a racing admit does not pick it too.
+			f.forgetLocked(victim.tc)
+		}
 		f.mu.Unlock()
-	})
+		if victim == nil {
+			f.Stats.ConnectionRefused()
+			f.warn(reason, "too many public connections and none idle; closed a new one", "event", "refused",
+				"reason", reason, "connections", open, "max", max, "maxPerSource", perSource)
+			return false
+		}
+		f.Stats.ConnectionEvicted()
+		f.warn(reason+"-evicted", "too many public connections; closed the one idle the longest", "event", "shed",
+			"reason", reason, "connections", open, "max", max, "maxPerSource", perSource)
+		_ = victim.tc.Close()
+	}
+}
+
+// oldestIdle is the connection idle the longest, of source or of all when
+// source is "". The caller holds mu.
+func (f *Front) oldestIdle(source string) *conn {
+	var best *conn
+	for _, c := range f.conns {
+		if !c.idle || (source != "" && c.source != source) {
+			continue
+		}
+		if best == nil || c.since.Before(best.since) {
+			best = c
+		}
+	}
+	return best
+}
+
+func (f *Front) forget(tc net.Conn) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forgetLocked(tc)
+}
+
+// forgetLocked drops tc from the count. The caller holds mu.
+func (f *Front) forgetLocked(tc net.Conn) {
+	c, ok := f.conns[tc]
+	if !ok {
+		return
+	}
+	delete(f.conns, tc)
+	if c.source != "" {
+		if f.perSource[c.source]--; f.perSource[c.source] <= 0 {
+			delete(f.perSource, c.source)
+		}
+	}
+}
+
+// connState follows the HTTP server's view of each connection: idle (no
+// request running) or busy.
+func (f *Front) connState(tc net.Conn, state http.ConnState) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.conns[tc]
+	if !ok {
+		return
+	}
+	idle := state == http.StateNew || state == http.StateIdle
+	if idle != c.idle {
+		c.idle, c.since = idle, time.Now()
+	}
+}
+
+// shared tells whether addr is an address many clients share, so a cap per
+// source would be a cap on everyone. Behind swarm's ingress mode every
+// client shows the address of the routing mesh, which sits on a network
+// this container is attached to (qits-2797); such an address is no source.
+func (f *Front) shared(addr string) bool {
+	if f.SharedAddr != nil {
+		return f.SharedAddr(addr)
+	}
+	return OnAttachedNetwork(addr)
+}
+
+// OnAttachedNetwork tells whether addr lies in a network one of this
+// host's interfaces is on (loopback included).
+func OnAttachedNetwork(addr string) bool {
+	ip := net.ParseIP(addr)
+	if ip == nil {
+		return true
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return true
+	}
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *Front) perSourceInit() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.perSource == nil {
+		f.perSource = map[string]int{}
+	}
 }
 
 // trackedConn runs a function once when it closes.
@@ -356,6 +492,13 @@ func (f *Front) Serve(ln net.Listener, srv *http.Server) error {
 	public := f.public
 	f.mu.Unlock()
 	srv.TLSConfig = PublicTLS(f.Certs)
+	prior := srv.ConnState
+	srv.ConnState = func(c net.Conn, st http.ConnState) {
+		f.connState(c, st)
+		if prior != nil {
+			prior(c, st)
+		}
+	}
 	go func() { _ = srv.Serve(public) }()
 	for {
 		raw, err := ln.Accept()
@@ -451,7 +594,7 @@ func (f *Front) handle(accepted net.Conn, public *chanListener) {
 		_ = tc.Close()
 		return
 	}
-	if !f.admit(raw) {
+	if f.perSourceInit(); !f.admit(raw, tc, addr) {
 		_ = tc.Close()
 		return
 	}

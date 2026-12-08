@@ -8,7 +8,6 @@ package proxy
 
 import (
 	"context"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -46,80 +45,12 @@ type Handler struct {
 	Log        *slog.Logger
 	// Stats counts the answers for the summary line; nil counts nothing.
 	Stats *stats.Stats
-	// MaxStreams caps the requests forwarded at once, over all sessions
-	// (default 64); MaxStreamsPerSession those on one session (default 16).
-	// A request past a cap answers 503 at once. Each forwarded request can
-	// hold a yamux receive window (256 KiB), so these bound the memory.
-	MaxStreams           int
-	MaxStreamsPerSession int
-	// BodyTimeout is how long one read of a request body or one write of a
-	// response may take (default 30 s). It bounds a stalled transfer, not
-	// a long one: every read or write that makes progress starts it again.
-	BodyTimeout time.Duration
+	// Limits bound what the forwarded requests hold (limits.go).
+	Limits
 
 	warned sync.Map
 
-	mu        sync.Mutex
-	running   int
-	perStream map[*routing.Session]int
-	lastWarn  time.Time
-}
-
-// take reserves a forwarding place on sess, or reports false when a cap is
-// reached.
-func (h *Handler) take(sess *routing.Session) bool {
-	maxAll, maxOne := h.MaxStreams, h.MaxStreamsPerSession
-	if maxAll <= 0 {
-		maxAll = 64
-	}
-	if maxOne <= 0 {
-		maxOne = 16
-	}
-	h.mu.Lock()
-	if h.running >= maxAll || h.perStream[sess] >= maxOne {
-		running, onSession := h.running, h.perStream[sess]
-		warn := time.Since(h.lastWarn) >= 10*time.Second
-		if warn {
-			h.lastWarn = time.Now()
-		}
-		h.mu.Unlock()
-		h.Stats.StreamRefused()
-		if warn {
-			h.log().Warn("too many forwarded requests; answered 503", "event", "refused", "reason", "too-many-requests",
-				"running", running, "max", maxAll, "session", sess.ID, "onSession", onSession, "maxPerSession", maxOne)
-		}
-		return false
-	}
-	if h.perStream == nil {
-		h.perStream = map[*routing.Session]int{}
-	}
-	h.running++
-	h.perStream[sess]++
-	h.mu.Unlock()
-	return true
-}
-
-func (h *Handler) give(sess *routing.Session) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.running--
-	if h.perStream[sess]--; h.perStream[sess] <= 0 {
-		delete(h.perStream, sess)
-	}
-}
-
-func (h *Handler) bodyTimeout() time.Duration {
-	if h.BodyTimeout > 0 {
-		return h.BodyTimeout
-	}
-	return 30 * time.Second
-}
-
-func (h *Handler) log() *slog.Logger {
-	if h.Log != nil {
-		return h.Log
-	}
-	return slog.Default()
+	slots slots
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -151,8 +82,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// next one.
 	var stream net.Conn
 	full := false
+	source := h.source(r.RemoteAddr)
 	for range 3 {
-		if !h.take(sess) {
+		if !h.take(r.Context(), sess, source) {
 			full = true
 			break
 		}
@@ -160,7 +92,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if stream, err = sess.Open(); err == nil {
 			break
 		}
-		h.give(sess)
+		h.give(sess, source)
 		h.Registry.Remove(sess)
 		if prefix, sess, ok = h.Registry.Pick(p); !ok {
 			break
@@ -176,58 +108,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "503 the service of this path is not connected", http.StatusServiceUnavailable)
 		return
 	}
-	defer h.give(sess)
+	defer h.give(sess, source)
 	h.Stats.Served(prefix)
+	// The whole request, a WebSocket included, ends at MaxDuration.
+	end := time.Now().Add(h.maxDuration())
+	ctx, cancel := context.WithDeadline(r.Context(), end)
+	defer cancel()
+	r = r.WithContext(ctx)
 	rc := http.NewResponseController(w)
 	if r.Body != nil && r.Body != http.NoBody {
-		r.Body = &progressBody{ReadCloser: r.Body, rc: rc, timeout: h.bodyTimeout()}
+		r.Body = &meteredBody{ReadCloser: r.Body, rc: rc, m: h.meter(end)}
 	}
-	h.forward(&progressWriter{ResponseWriter: w, rc: rc, timeout: h.bodyTimeout()}, r, prefix, sess, stream)
+	h.forward(&meteredWriter{ResponseWriter: w, rc: rc, m: h.meter(end)}, r, prefix, sess, stream)
 }
-
-// progressBody gives each read of a request body BodyTimeout to make
-// progress, then clears the deadline, so a stalled upload ends and a long
-// one does not.
-type progressBody struct {
-	io.ReadCloser
-	rc      *http.ResponseController
-	timeout time.Duration
-}
-
-func (b *progressBody) Read(p []byte) (int, error) {
-	_ = b.rc.SetReadDeadline(time.Now().Add(b.timeout))
-	n, err := b.ReadCloser.Read(p)
-	_ = b.rc.SetReadDeadline(time.Time{})
-	return n, err
-}
-
-// progressWriter gives each write and flush of a response BodyTimeout, then
-// clears the deadline: a client that stops reading is dropped, server-sent
-// events that wait between events are not, and a hijacked (WebSocket)
-// connection carries no deadline.
-type progressWriter struct {
-	http.ResponseWriter
-	rc      *http.ResponseController
-	timeout time.Duration
-}
-
-func (w *progressWriter) Write(p []byte) (int, error) {
-	_ = w.rc.SetWriteDeadline(time.Now().Add(w.timeout))
-	n, err := w.ResponseWriter.Write(p)
-	_ = w.rc.SetWriteDeadline(time.Time{})
-	return n, err
-}
-
-// FlushError is what http.ResponseController.Flush calls, so the flush,
-// where an HTTP/1.1 write blocks, has the deadline too.
-func (w *progressWriter) FlushError() error {
-	_ = w.rc.SetWriteDeadline(time.Now().Add(w.timeout))
-	err := w.rc.Flush()
-	_ = w.rc.SetWriteDeadline(time.Time{})
-	return err
-}
-
-func (w *progressWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (h *Handler) retryAfter() string {
 	if h.RetryAfter != "" {

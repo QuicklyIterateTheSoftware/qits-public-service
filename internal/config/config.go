@@ -83,16 +83,33 @@ type Config struct {
 	HandshakeTimeout time.Duration
 	// MaxHandshakes caps the TLS handshakes at once; past it the oldest is
 	// closed (QITS_PUBLIC_MAX_HANDSHAKES, default 256). MaxConnections caps
-	// the public connections after their handshake; past it a new one is
-	// closed (QITS_PUBLIC_MAX_CONNECTIONS, default 256).
+	// the public connections after their handshake; past it the one idle the longest is
+	// closed, or the new one when none is idle (QITS_PUBLIC_MAX_CONNECTIONS,
+	// default 256).
 	MaxHandshakes  int
 	MaxConnections int
+	// MaxConnectionsPerSource caps the public connections of one client
+	// address (QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE, default 32).
+	// Behind swarm's ingress every client shows the mesh's address, which
+	// takes no per-source cap, so there it does not act.
+	MaxConnectionsPerSource int
 	// MaxRequests caps the public requests forwarded at once, and
 	// MaxRequestsPerSession those on one claiming session; past a cap a
 	// request answers 503 (QITS_PUBLIC_MAX_REQUESTS, default 64;
 	// QITS_PUBLIC_MAX_REQUESTS_PER_SESSION, default 16).
 	MaxRequests           int
 	MaxRequestsPerSession int
+	// MaxRequestsPerSource caps the forwarded requests of one client
+	// address (QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE, default 16), with the
+	// same caveat as MaxConnectionsPerSource.
+	MaxRequestsPerSource int
+	// MaxRequestDuration ends every forwarded request this long after it
+	// started (QITS_PUBLIC_MAX_REQUEST_DURATION, default 5m, at most 1h).
+	MaxRequestDuration time.Duration
+	// MinTransferRate is the slowest, in bytes per second, a client may send
+	// a body or read a response while the transfer waits for it
+	// (QITS_PUBLIC_MIN_TRANSFER_RATE, default 1024, from 64 to 1048576).
+	MinTransferRate int64
 	// BodyTimeout is how long one read of a request body or one write of a
 	// response may make no progress (QITS_PUBLIC_BODY_TIMEOUT, default 30s).
 	BodyTimeout time.Duration
@@ -209,6 +226,23 @@ func Load() (Config, error) {
 	if c.MaxRequestsPerSession, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS_PER_SESSION", 16, 1024); err != nil {
 		return c, err
 	}
+	if c.MaxConnectionsPerSource, err = positiveAtMost("QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", 32, 4096); err != nil {
+		return c, err
+	}
+	if c.MaxRequestsPerSource, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE", 16, 1024); err != nil {
+		return c, err
+	}
+	if c.MaxRequestDuration, err = durationAtMost("QITS_PUBLIC_MAX_REQUEST_DURATION", 5*time.Minute, time.Hour); err != nil {
+		return c, err
+	}
+	rate, err := positiveAtMost("QITS_PUBLIC_MIN_TRANSFER_RATE", 1024, 1<<20)
+	if err != nil {
+		return c, err
+	}
+	if rate < 64 {
+		return c, fmt.Errorf("QITS_PUBLIC_MIN_TRANSFER_RATE: %d is less than the least allowed, 64", rate)
+	}
+	c.MinTransferRate = int64(rate)
 	if c.BodyTimeout, err = durationAtMost("QITS_PUBLIC_BODY_TIMEOUT", 30*time.Second, 5*time.Minute); err != nil {
 		return c, err
 	}

@@ -98,9 +98,14 @@ func run(log *slog.Logger) error {
 		Log:        log,
 		Stats:      counts,
 
-		MaxStreams:           cfg.MaxRequests,
-		MaxStreamsPerSession: cfg.MaxRequestsPerSession,
-		BodyTimeout:          cfg.BodyTimeout,
+		Limits: proxy.Limits{
+			MaxStreams:           cfg.MaxRequests,
+			MaxStreamsPerSession: cfg.MaxRequestsPerSession,
+			MaxStreamsPerSource:  cfg.MaxRequestsPerSource,
+			MaxDuration:          cfg.MaxRequestDuration,
+			BodyTimeout:          cfg.BodyTimeout,
+			MinRate:              cfg.MinTransferRate,
+		},
 	}
 	plain := &http.Server{Addr: cfg.Addr, Handler: server.Plain(&probes), ReadHeaderTimeout: 10 * time.Second}
 	public := server.Public(cfg.PublicAddr, handler, certs)
@@ -115,6 +120,7 @@ func run(log *slog.Logger) error {
 		HandshakeTimeout:  cfg.HandshakeTimeout,
 		MaxHandshakes:     cfg.MaxHandshakes,
 		MaxConns:          cfg.MaxConnections,
+		MaxConnsPerSource: cfg.MaxConnectionsPerSource,
 		Stats:             counts, Log: log,
 	}
 	publicLn, err := net.Listen("tcp", cfg.PublicAddr)

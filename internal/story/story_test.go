@@ -71,6 +71,10 @@ type options struct {
 	// maxRequests, maxPerSession and bodyTimeout tune the proxy's limits.
 	maxRequests, maxPerSession int
 	bodyTimeout                time.Duration
+	maxPerSource               int
+	queueWait, maxDuration     time.Duration
+	minRate                    int64
+	sharedAddr                 func(string) bool
 }
 
 func start(t *testing.T, o options) *env {
@@ -101,7 +105,9 @@ func start(t *testing.T, o options) *env {
 	handler := &proxy.Handler{
 		Registry: registry, Table: func() *claims.Table { return table }, PublicHost: publicHost,
 		Started: time.Now(), HoldWindow: o.holdWindow, HoldMax: o.holdMax,
-		MaxStreams: o.maxRequests, MaxStreamsPerSession: o.maxPerSession, BodyTimeout: o.bodyTimeout,
+		Limits: proxy.Limits{MaxStreams: o.maxRequests, MaxStreamsPerSession: o.maxPerSession, BodyTimeout: o.bodyTimeout,
+			MaxStreamsPerSource: o.maxPerSource, QueueWait: o.queueWait, MaxDuration: o.maxDuration, MinRate: o.minRate,
+			SharedAddr: o.sharedAddr},
 	}
 	if o.addr == "" {
 		o.addr = "127.0.0.1:0"
@@ -1089,9 +1095,9 @@ func (b *blocker) until(t *testing.T, n int32) {
 }
 
 // Past the cap of forwarded requests, of one session or of all, a request
-// answers 503 at once; when one finishes the next is served.
+// answers 503 after a short wait; when one finishes the next is served.
 func TestForwardedRequestsAreCapped(t *testing.T) {
-	e := start(t, options{maxRequests: 3, maxPerSession: 2})
+	e := start(t, options{maxRequests: 3, maxPerSession: 2, queueWait: 200 * time.Millisecond})
 	a := &blocker{release: make(chan struct{})}
 	b := &blocker{release: make(chan struct{})}
 	ca, cb := e.dial(t, "qits-onboarding-service"), e.dial(t, "qits-githost-goservice")
@@ -1282,20 +1288,220 @@ func TestAClientThatStopsReadingIsDropped(t *testing.T) {
 	}
 	defer conn.Close()
 	_, _ = conn.Write([]byte("GET /onboarding/api/redeem/big HTTP/1.1\r\nHost: x\r\n\r\n"))
-	// Read nothing. The one place is taken until the write times out.
+	// Read nothing. The one place is taken until the write times out; a
+	// request that finds it taken waits for it and is served.
 	time.Sleep(100 * time.Millisecond)
-	if res, _ := e.get(t, "/onboarding/api/redeem/small", nil); res.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("the place was free while the big response ran: %d", res.StatusCode)
+	began := time.Now()
+	res, body := e.get(t, "/onboarding/api/redeem/small", nil)
+	if res.StatusCode != http.StatusOK || body != "small" {
+		t.Fatalf("the waiting request: %d %q", res.StatusCode, body)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	if took := time.Since(began); took < 100*time.Millisecond {
+		t.Fatalf("served in %s: the place was free while the big response ran", took)
+	}
+}
+
+// getFrom sends a GET from the local address from; 0 is an error.
+func (e *env) getFrom(from, path string) int {
+	client := &http.Client{Transport: &http.Transport{
+		DialContext:     (&net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}).DialContext,
+		TLSClientConfig: &tls.Config{RootCAs: e.publicCA.Pool(), ServerName: publicHost},
+	}}
+	res, err := client.Get(e.publicURL + path)
+	if err != nil {
+		return 0
+	}
+	res.Body.Close()
+	return res.StatusCode
+}
+
+// A request past a cap waits briefly for a place and is served when one
+// frees; past the wait it answers 503. No running request is cut for it.
+func TestARequestWaitsBrieflyForAPlace(t *testing.T) {
+	e := start(t, options{maxRequests: 1, queueWait: 2 * time.Second})
+	b := &blocker{release: make(chan struct{})}
+	c := e.dial(t, "qits-onboarding-service")
+	c.Serve(b)
+	mustClaim(t, c, "/onboarding/api/redeem")
+	first := make(chan int, 1)
+	go func() {
+		res, err := e.public.Get(e.publicURL + "/onboarding/api/redeem")
+		if err != nil {
+			first <- 0
+			return
+		}
+		res.Body.Close()
+		first <- res.StatusCode
+	}()
+	b.until(t, 1)
+	time.AfterFunc(300*time.Millisecond, func() { close(b.release) })
+	began := time.Now()
+	if res, _ := e.get(t, "/onboarding/api/redeem", nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("the waiting request answered %d", res.StatusCode)
+	}
+	if took := time.Since(began); took < 250*time.Millisecond {
+		t.Fatalf("served after %s, before the place freed", took)
+	}
+	if got := <-first; got != http.StatusOK {
+		t.Fatalf("the running request answered %d", got)
+	}
+}
+
+// One client address holds at most MaxStreamsPerSource forwarded requests;
+// another address is not held back. An address many clients share takes no
+// per-source cap.
+func TestForwardedRequestsPerSourceAreCapped(t *testing.T) {
+	e := start(t, options{maxRequests: 10, maxPerSession: 10, maxPerSource: 1, queueWait: 200 * time.Millisecond,
+		sharedAddr: func(string) bool { return false }})
+	b := &blocker{release: make(chan struct{})}
+	defer close(b.release)
+	c := e.dial(t, "qits-onboarding-service")
+	c.Serve(b)
+	mustClaim(t, c, "/onboarding/api/redeem")
+	go e.getFrom("127.0.0.1", "/onboarding/api/redeem")
+	b.until(t, 1)
+	if got := e.getFrom("127.0.0.1", "/onboarding/api/redeem"); got != http.StatusServiceUnavailable {
+		t.Fatalf("a second request of one source answered %d", got)
+	}
+	go e.getFrom("127.0.0.2", "/onboarding/api/redeem")
+	b.until(t, 2)
+
+	shared := start(t, options{maxRequests: 10, maxPerSession: 10, maxPerSource: 1, queueWait: 200 * time.Millisecond})
+	sb := &blocker{release: make(chan struct{})}
+	defer close(sb.release)
+	sc := shared.dial(t, "qits-onboarding-service")
+	sc.Serve(sb)
+	mustClaim(t, sc, "/onboarding/api/redeem")
+	for range 3 {
+		go shared.getFrom("127.0.0.1", "/onboarding/api/redeem")
+	}
+	sb.until(t, 3)
+}
+
+// A request body that trickles in, each read making a little progress,
+// still ends once it falls behind the minimum rate.
+func TestATricklingRequestBodyEnds(t *testing.T) {
+	e := start(t, options{bodyTimeout: 500 * time.Millisecond, minRate: 1024})
+	c := e.dial(t, "qits-onboarding-service")
+	failed := make(chan error, 1)
+	c.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := io.ReadAll(r.Body)
+		failed <- err
+	}))
+	mustClaim(t, c, "/onboarding/api/redeem")
+	conn, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.publicCA.Pool(), ServerName: publicHost, NextProtos: []string{"http/1.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte("POST /onboarding/api/redeem HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n"))
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(100 * time.Millisecond):
+				if _, err := conn.Write([]byte("x")); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	select {
+	case err := <-failed:
+		if err == nil {
+			t.Fatal("the service read a whole body that was never sent")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a body at 10 bytes a second ran past the minimum rate")
+	}
+}
+
+// A client that reads a response slowly is dropped once it falls behind
+// the minimum rate, and its place frees.
+func TestASlowReaderIsDropped(t *testing.T) {
+	// The client reads 64 KiB every 10 ms (about 6 MiB/s), so every write
+	// moves on within the 2 s body timeout and a timeout per write alone
+	// would never end it; the minimum rate of this test, 64 MiB/s, does.
+	e := start(t, options{bodyTimeout: 2 * time.Second, minRate: 64 << 20, maxRequests: 1, queueWait: 100 * time.Millisecond})
+	c := e.dial(t, "qits-onboarding-service")
+	c.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/onboarding/api/redeem/big" {
+			_, _ = io.WriteString(w, "small")
+			return
+		}
+		chunk := make([]byte, 64<<10)
+		for range 4096 {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	mustClaim(t, c, "/onboarding/api/redeem")
+	conn, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.publicCA.Pool(), ServerName: publicHost, NextProtos: []string{"http/1.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte("GET /onboarding/api/redeem/big HTTP/1.1\r\nHost: x\r\n\r\n"))
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		buf := make([]byte, 64<<10)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(10 * time.Millisecond):
+				if _, err := conn.Read(buf); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	deadline := time.Now().Add(15 * time.Second)
 	for {
 		res, body := e.get(t, "/onboarding/api/redeem/small", nil)
 		if res.StatusCode == http.StatusOK && body == "small" {
-			break
+			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("a client that reads nothing held its place past the body timeout")
+			t.Fatal("a slow reader held its place past the minimum rate")
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// Every forwarded request ends at the longest duration, also a stream of
+// server-sent events that keeps sending.
+func TestARequestEndsAtTheLongestDuration(t *testing.T) {
+	e := start(t, options{maxDuration: 500 * time.Millisecond})
+	c := e.dial(t, "qits-onboarding-service")
+	c.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for {
+			if _, err := io.WriteString(w, "data: tick\n\n"); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}))
+	mustClaim(t, c, "/onboarding/api/redeem")
+	began := time.Now()
+	res, err := e.public.Get(e.publicURL + "/onboarding/api/redeem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, res.Body)
+	res.Body.Close()
+	if took := time.Since(began); took > 3*time.Second || took < 400*time.Millisecond {
+		t.Fatalf("the stream ran %s, want about 500ms", took)
 	}
 }

@@ -295,9 +295,20 @@ func startLimited(t *testing.T, maxRegistering int, tune ...func(*server.Front))
 	for _, f := range tune {
 		f(e.front)
 	}
-	srv := server.Public("", server.NotFound(), certs)
+	// /block holds its request until the test ends; every other path is 404.
+	release := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/block" {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}
+		server.NotFound().ServeHTTP(w, r)
+	})
+	srv := server.Public("", handler, certs)
 	go e.front.Serve(ln, srv)
-	t.Cleanup(func() { e.front.Close(); srv.Close() })
+	t.Cleanup(func() { close(release); e.front.Close(); srv.Close() })
 	return e
 }
 
@@ -474,7 +485,13 @@ func TestTheLimiterRefillsAndForgets(t *testing.T) {
 // request on it is served.
 func publicConn(t *testing.T, e *limitedEnv) (net.Conn, bool) {
 	t.Helper()
-	c, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test", NextProtos: []string{"http/1.1"}})
+	return publicConnFrom(t, e, "127.0.0.1")
+}
+
+func publicConnFrom(t *testing.T, e *limitedEnv, from string) (net.Conn, bool) {
+	t.Helper()
+	d := &net.Dialer{Timeout: 3 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}
+	c, err := tls.DialWithDialer(d, "tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test", NextProtos: []string{"http/1.1"}})
 	if err != nil {
 		return nil, false
 	}
@@ -492,23 +509,68 @@ func publicConn(t *testing.T, e *limitedEnv) (net.Conn, bool) {
 	return c, res.StatusCode == http.StatusNotFound
 }
 
-// Past MaxConns open public connections a new one is closed after its
-// handshake, counted and logged; a closed connection frees its place. The
-// registration does not count against the public connections.
-func TestPublicConnectionsAreCapped(t *testing.T) {
+// busyConn opens a public connection whose request runs until the test
+// ends. (Half a request is not busy: it is evictable, as a slow client.)
+func busyConn(t *testing.T, e *limitedEnv) net.Conn {
+	t.Helper()
+	c, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test", NextProtos: []string{"http/1.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	if _, err := c.Write([]byte("GET /block HTTP/1.1\r\nHost: a\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// closed tells whether the server closed c (a read ends at once).
+func closed(c net.Conn) bool {
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err := c.Read(make([]byte, 1))
+	return err != nil && !isTimeout(err)
+}
+
+// Past MaxConns the connection idle the longest is closed and the new one
+// is served: one client holding every place locks no one out.
+func TestTheLongestIdleConnectionMakesRoom(t *testing.T) {
 	e := startLimited(t, 0, func(f *server.Front) { f.MaxConns = 2 })
 	first, ok1 := publicConn(t, e)
-	_, ok2 := publicConn(t, e)
+	time.Sleep(20 * time.Millisecond)
+	second, ok2 := publicConn(t, e)
 	if !ok1 || !ok2 {
 		t.Fatal("the first two connections were not served")
 	}
-	if _, ok := publicConn(t, e); ok {
-		t.Fatal("a third public connection was served")
+	if _, ok := publicConn(t, e); !ok {
+		t.Fatal("a third connection was not served")
+	}
+	if !closed(first) {
+		t.Fatal("the connection idle the longest stayed open")
+	}
+	if closed(second) {
+		t.Fatal("a younger idle connection was closed")
 	}
 	if !registersFrom(t, "127.0.0.1", e.addr, e.public, e.good) {
 		t.Fatal("a registration was refused because the public connections are full")
 	}
-	first.Close()
+	if sum := e.counts.Take(); sum.ConnectionsEvicted != 1 || sum.ConnectionsRefused != 0 {
+		t.Fatalf("counted %+v", sum)
+	}
+}
+
+// When every connection is busy, the new one is closed, counted and
+// logged; a closed connection frees its place.
+func TestBusyConnectionsAreNotEvicted(t *testing.T) {
+	e := startLimited(t, 0, func(f *server.Front) { f.MaxConns = 2 })
+	a, b := busyConn(t, e), busyConn(t, e)
+	time.Sleep(50 * time.Millisecond)
+	if _, ok := publicConn(t, e); ok {
+		t.Fatal("a third connection was served while two were busy")
+	}
+	if closed(b) {
+		t.Fatal("a busy connection was closed")
+	}
+	a.Close()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		if _, ok := publicConn(t, e); ok {
@@ -524,6 +586,47 @@ func TestPublicConnectionsAreCapped(t *testing.T) {
 	}
 	if n := e.logged.count(`"reason":"too-many-connections"`); n != 1 {
 		t.Errorf("%d WARN lines, want 1 (once per 10 s)", n)
+	}
+}
+
+// One source address holds at most MaxConnsPerSource connections; its own
+// idle one makes room, others are untouched. An address many clients share
+// (the routing mesh's, on an attached network) takes no per-source cap.
+func TestConnectionsPerSourceAreCapped(t *testing.T) {
+	e := startLimited(t, 0, func(f *server.Front) {
+		f.MaxConns, f.MaxConnsPerSource = 10, 2
+		f.SharedAddr = func(string) bool { return false }
+	})
+	other, ok := publicConnFrom(t, e, "127.0.0.2")
+	if !ok {
+		t.Fatal("another source was not served")
+	}
+	first, _ := publicConnFrom(t, e, "127.0.0.1")
+	time.Sleep(20 * time.Millisecond)
+	publicConnFrom(t, e, "127.0.0.1")
+	if _, ok := publicConnFrom(t, e, "127.0.0.1"); !ok {
+		t.Fatal("a third connection of one source was not served")
+	}
+	if !closed(first) {
+		t.Fatal("the source's oldest idle connection stayed open")
+	}
+	if closed(other) {
+		t.Fatal("another source's connection was closed")
+	}
+
+	shared := startLimited(t, 0, func(f *server.Front) { f.MaxConns, f.MaxConnsPerSource = 10, 1 })
+	var conns []net.Conn
+	for range 3 {
+		c, ok := publicConnFrom(t, shared, "127.0.0.1")
+		if !ok {
+			t.Fatal("a connection from a shared address was refused")
+		}
+		conns = append(conns, c)
+	}
+	for _, c := range conns {
+		if closed(c) {
+			t.Fatal("a per-source cap acted on a shared (loopback) address")
+		}
 	}
 }
 
@@ -579,5 +682,33 @@ func TestThePublicServerHasLimits(t *testing.T) {
 	if h == nil || h.MaxConcurrentStreams != 16 || h.MaxReceiveBufferPerConnection != 64<<10 ||
 		h.MaxReceiveBufferPerStream != 32<<10 || h.WriteByteTimeout != 30*time.Second {
 		t.Fatalf("HTTP/2: %+v", h)
+	}
+}
+
+// An HTTP/2 connection with a request running is busy too, and is not
+// evicted; an idle one is.
+func TestABusyHTTP2ConnectionIsNotEvicted(t *testing.T) {
+	e := startLimited(t, 0, func(f *server.Front) { f.MaxConns = 1 })
+	tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test"}, ForceAttemptHTTP2: true}
+	defer tr.CloseIdleConnections()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+e.addr+"/block", nil)
+		res, err := (&http.Client{Transport: tr}).Do(req)
+		if err == nil {
+			res.Body.Close()
+		}
+		done <- err
+	}()
+	time.Sleep(200 * time.Millisecond)
+	if _, ok := publicConn(t, e); ok {
+		t.Fatal("a new connection took the place of a busy HTTP/2 connection")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("the running HTTP/2 request ended: %v", err)
+	default:
 	}
 }

@@ -1,0 +1,308 @@
+package proxy
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+
+	"qits.wohlben.eu/qits-public-service/internal/routing"
+	"qits.wohlben.eu/qits-public-service/internal/server"
+)
+
+// Limits bound the forwarded requests. Zero means the default, never no
+// limit.
+type Limits struct {
+	// MaxStreams caps the requests forwarded at once (default 64),
+	// MaxStreamsPerSession those on one claiming session (default 16) and
+	// MaxStreamsPerSource those from one client address (default 16). Each
+	// forwarded request can hold a yamux receive window (256 KiB).
+	//
+	// Past a cap a request waits for a place up to QueueWait (default 2 s),
+	// with at most MaxStreams requests waiting, then answers 503. No running
+	// request is evicted for a new one: a flood would then cancel every
+	// running request. Instead every request ends by MaxDuration and by
+	// MinRate, so a place always frees within a bounded time.
+	MaxStreams           int
+	MaxStreamsPerSession int
+	MaxStreamsPerSource  int
+	QueueWait            time.Duration
+	// MaxDuration ends every forwarded request, a WebSocket or server-sent
+	// events included, this long after it started (default 5 min).
+	MaxDuration time.Duration
+	// BodyTimeout is the longest one read of a request body or one write of
+	// a response may wait (default 30 s).
+	BodyTimeout time.Duration
+	// MinRate is the slowest a client may send a request body or read a
+	// response, in bytes per second, counted over the time a transfer waits
+	// for the client (default 1024). A client may fall behind it by at most
+	// BodyTimeout. Time between transfers (server-sent events waiting for
+	// the next event) does not count.
+	MinRate int64
+	// SharedAddr tells whether a client address is shared by many clients,
+	// so a cap per source would be a cap on everyone; default
+	// server.OnAttachedNetwork. Behind swarm's ingress mode every client
+	// shows the routing mesh's address, so there the per-source cap does
+	// not act at all.
+	SharedAddr func(addr string) bool
+}
+
+func (l *Limits) maxDuration() time.Duration { return orDefault(l.MaxDuration, 5*time.Minute) }
+
+func orDefault(d, def time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	return def
+}
+
+func orDefaultInt(n, def int) int {
+	if n > 0 {
+		return n
+	}
+	return def
+}
+
+// source is the per-source key of addr, or "" when the address is shared.
+func (h *Handler) source(remote string) string {
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		host = remote
+	}
+	shared := server.OnAttachedNetwork
+	if h.SharedAddr != nil {
+		shared = h.SharedAddr
+	}
+	if shared(host) {
+		return ""
+	}
+	return host
+}
+
+// slots counts the forwarded requests.
+type slots struct {
+	mu        sync.Mutex
+	running   int
+	waiting   int
+	perSess   map[*routing.Session]int
+	perSource map[string]int
+	freed     chan struct{} // closed and replaced when a place frees
+	lastWarn  time.Time
+}
+
+// take reserves a forwarding place on sess for source, waiting up to
+// QueueWait, or reports false.
+func (h *Handler) take(ctx context.Context, sess *routing.Session, source string) bool {
+	maxAll := orDefaultInt(h.MaxStreams, 64)
+	maxSess := orDefaultInt(h.MaxStreamsPerSession, 16)
+	maxSource := orDefaultInt(h.MaxStreamsPerSource, 16)
+	s := &h.slots
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	waited := false
+	for {
+		s.mu.Lock()
+		if s.perSess == nil {
+			s.perSess, s.perSource = map[*routing.Session]int{}, map[string]int{}
+		}
+		if s.running < maxAll && s.perSess[sess] < maxSess && (source == "" || s.perSource[source] < maxSource) {
+			s.running++
+			s.perSess[sess]++
+			if source != "" {
+				s.perSource[source]++
+			}
+			if waited {
+				s.waiting--
+			}
+			s.mu.Unlock()
+			return true
+		}
+		if !waited {
+			if s.waiting >= maxAll {
+				s.mu.Unlock()
+				h.refused(sess, maxAll, maxSess, maxSource)
+				return false
+			}
+			s.waiting++
+			waited = true
+			timer = time.NewTimer(orDefault(h.QueueWait, 2*time.Second))
+		}
+		if s.freed == nil {
+			s.freed = make(chan struct{})
+		}
+		freed := s.freed
+		s.mu.Unlock()
+		select {
+		case <-freed:
+		case <-timer.C:
+			s.mu.Lock()
+			s.waiting--
+			s.mu.Unlock()
+			h.refused(sess, maxAll, maxSess, maxSource)
+			return false
+		case <-ctx.Done():
+			s.mu.Lock()
+			s.waiting--
+			s.mu.Unlock()
+			return false
+		}
+	}
+}
+
+func (h *Handler) refused(sess *routing.Session, maxAll, maxSess, maxSource int) {
+	s := &h.slots
+	s.mu.Lock()
+	running, onSession := s.running, s.perSess[sess]
+	warn := time.Since(s.lastWarn) >= 10*time.Second
+	if warn {
+		s.lastWarn = time.Now()
+	}
+	s.mu.Unlock()
+	h.Stats.StreamRefused()
+	if warn {
+		h.log().Warn("too many forwarded requests; answered 503", "event", "refused", "reason", "too-many-requests",
+			"running", running, "max", maxAll, "session", sess.ID, "onSession", onSession,
+			"maxPerSession", maxSess, "maxPerSource", maxSource)
+	}
+}
+
+func (h *Handler) give(sess *routing.Session, source string) {
+	s := &h.slots
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.running--
+	if s.perSess[sess]--; s.perSess[sess] <= 0 {
+		delete(s.perSess, sess)
+	}
+	if source != "" {
+		if s.perSource[source]--; s.perSource[source] <= 0 {
+			delete(s.perSource, source)
+		}
+	}
+	if s.freed != nil {
+		close(s.freed)
+		s.freed = nil
+	}
+}
+
+// errTooSlow ends a transfer slower than MinRate or past MaxDuration.
+var errTooSlow = errors.New("the client transfers too slowly")
+
+// meter is one direction of one request: a budget of waiting time that
+// starts at BodyTimeout, grows by one second per MinRate bytes moved (up
+// to BodyTimeout) and shrinks by the time each read or write waits.
+type meter struct {
+	mu     sync.Mutex
+	budget time.Duration
+	most   time.Duration
+	rate   int64
+	end    time.Time
+}
+
+func (h *Handler) meter(end time.Time) *meter {
+	most := orDefault(h.BodyTimeout, 30*time.Second)
+	rate := h.MinRate
+	if rate <= 0 {
+		rate = 1024
+	}
+	return &meter{budget: most, most: most, rate: rate, end: end}
+}
+
+// deadline is when the next read or write must be done, or errTooSlow.
+func (m *meter) deadline(now time.Time) (time.Time, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.budget <= 0 || !now.Before(m.end) {
+		return time.Time{}, errTooSlow
+	}
+	d := now.Add(m.budget)
+	if d.After(m.end) {
+		d = m.end
+	}
+	return d, nil
+}
+
+// moved books a transfer of n bytes that waited took.
+func (m *meter) moved(n int, took time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.budget += time.Duration(int64(n) * int64(time.Second) / m.rate)
+	m.budget -= took
+	if m.budget > m.most {
+		m.budget = m.most
+	}
+}
+
+// meteredBody holds a request body's reads to the meter.
+type meteredBody struct {
+	io.ReadCloser
+	rc *http.ResponseController
+	m  *meter
+}
+
+func (b *meteredBody) Read(p []byte) (int, error) {
+	now := time.Now()
+	d, err := b.m.deadline(now)
+	if err != nil {
+		return 0, err
+	}
+	_ = b.rc.SetReadDeadline(d)
+	n, err := b.ReadCloser.Read(p)
+	_ = b.rc.SetReadDeadline(time.Time{})
+	b.m.moved(n, time.Since(now))
+	return n, err
+}
+
+// meteredWriter holds a response's writes and flushes to the meter. A
+// hijacked (WebSocket) connection carries no deadline afterwards; the
+// request's context ends it at MaxDuration.
+type meteredWriter struct {
+	http.ResponseWriter
+	rc *http.ResponseController
+	m  *meter
+}
+
+func (w *meteredWriter) Write(p []byte) (int, error) {
+	now := time.Now()
+	d, err := w.m.deadline(now)
+	if err != nil {
+		return 0, err
+	}
+	_ = w.rc.SetWriteDeadline(d)
+	n, err := w.ResponseWriter.Write(p)
+	_ = w.rc.SetWriteDeadline(time.Time{})
+	w.m.moved(n, time.Since(now))
+	return n, err
+}
+
+// FlushError is what http.ResponseController.Flush calls, so the flush,
+// where an HTTP/1.1 write blocks, is metered too.
+func (w *meteredWriter) FlushError() error {
+	now := time.Now()
+	d, err := w.m.deadline(now)
+	if err != nil {
+		return err
+	}
+	_ = w.rc.SetWriteDeadline(d)
+	err = w.rc.Flush()
+	_ = w.rc.SetWriteDeadline(time.Time{})
+	w.m.moved(0, time.Since(now))
+	return err
+}
+
+func (w *meteredWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (h *Handler) log() *slog.Logger {
+	if h.Log != nil {
+		return h.Log
+	}
+	return slog.Default()
+}

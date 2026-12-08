@@ -46,7 +46,7 @@ ruling of 2026-12-08). Every line has `event` where an operator needs to find it
 | `refused` | INFO, limited per address | a registration handshake fails | `reason: handshake`, `remote`, `error` |
 | `release` | INFO | a service releases its prefixes | `principal`, `instance`, `serial` |
 | `session-end` | INFO | a session ends | `principal`, `instance`, `serial`, `service` |
-| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one), `handshakesShed`, `connectionsRefused`, `requestsRefusedFull` (the memory limits below) |
+| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one), `handshakesShed`, `connectionsEvicted`, `connectionsRefused`, `requestsRefusedFull` (the memory limits below) |
 
 `instance` is what the client sent; `serial` is its workload certificate's serial (hex), which the
 client cannot choose. A line about a session carries both.
@@ -169,16 +169,34 @@ The deployment declares `memory: 256m`. Everything an anonymous client can fill 
 worst case fits it:
 
 - TLS handshakes at once: 256; past it the oldest is closed, never the new one.
-- Public connections after their handshake: 256; past it a new one is closed. Registrations do not
-  count here: their sessions have their own caps.
+- Public connections after their handshake: 256 in all, 32 per client address. Past a cap the
+  connection idle the longest (in all, or of that address) is closed to make room; a connection is
+  idle while no request runs on it, and half a request counts as idle. Only when none is idle is the
+  new one closed. So one client holding every place locks no one out. Registrations do not count
+  here: their sessions have their own caps.
 - HTTP/2: 16 streams per connection, 64 KiB of unread request body per connection and 32 KiB per
   stream, headers at most 16 KiB (also HTTP/1.1). Headers must arrive within 10 s; an idle
   connection closes after 60 s; an HTTP/2 connection that can write nothing for 30 s closes.
-- Bodies: each read of a request body and each write of a response must make progress within 30 s
-  (`QITS_PUBLIC_BODY_TIMEOUT`). A long download or server-sent events are not cut; a stalled one is.
-- Forwarded requests at once: 64 in all, 16 per claiming session; past it 503 with `Retry-After`.
-  Each can hold yamux's smallest receive window, 256 KiB.
+- Bodies, both ways: a transfer has a budget of 30 s of waiting (`QITS_PUBLIC_BODY_TIMEOUT`). Each
+  read of a request body and each write of a response spends the time it waits for the client, and
+  earns one second per 1024 bytes moved (`QITS_PUBLIC_MIN_TRANSFER_RATE`), up to 30 s. When the
+  budget is spent the request ends. So a client must keep up 1 KiB/s while a transfer waits for it;
+  time between transfers (server-sent events waiting for the next event) does not count.
+- Every forwarded request ends 5 minutes after it started (`QITS_PUBLIC_MAX_REQUEST_DURATION`),
+  WebSockets and server-sent events included; their clients connect again.
+- Forwarded requests at once: 64 in all, 16 per claiming session, 16 per client address. A request
+  past a cap waits up to 2 s for a place, with at most 64 waiting, then answers 503 with
+  `Retry-After`. No running request is cut for a new one: a flood could then cut every running
+  request. The duration and rate limits free a place within bounded time instead. Each forwarded
+  request can hold yamux's smallest receive window, 256 KiB.
 - Registrations waiting for their certificate: 512; claiming sessions: 128.
+
+**Client addresses.** The service publishes in swarm's ingress mode (`publish_mode: ingress`), so
+every client shows the address of the routing mesh, not its own (qits-2797). The real client address
+is not visible. A per-address cap applies only to an address outside every network the container is
+attached to; the mesh's address is on the ingress network, so behind ingress the per-address caps do
+not act at all, and never become one cap on everyone. There, idle eviction, the timeouts, the rate
+and duration limits and the total caps are what protect the service.
 
 `internal/config` `Budget` adds up the worst case of every limit (~174 MiB with the defaults). At
 start the service reads the container's memory from its cgroup, sets the Go heap's soft limit to
@@ -214,10 +232,14 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_PUBLIC_CERT_TIMEOUT` | `3s`, at most `30s` | From a registration's ClientHello to its certificate, and again for the rest of its handshake. |
 | `QITS_PUBLIC_MAX_PENDING` | `512`, at most `4096` | Registrations waiting for their certificate; past it the oldest is closed. |
 | `QITS_PUBLIC_MAX_HANDSHAKES` | `256`, at most `4096` | TLS handshakes at once; past it the oldest is closed. |
-| `QITS_PUBLIC_MAX_CONNECTIONS` | `256`, at most `4096` | Public connections after their handshake; past it a new one is closed. |
-| `QITS_PUBLIC_MAX_REQUESTS` | `64`, at most `1024` | Public requests forwarded at once; past it 503. |
+| `QITS_PUBLIC_MAX_CONNECTIONS` | `256`, at most `4096` | Public connections after their handshake; past it the one idle the longest is closed, or the new one when none is idle. |
+| `QITS_PUBLIC_MAX_REQUESTS` | `64`, at most `1024` | Public requests forwarded at once; past it a request waits up to 2 s, then 503. |
 | `QITS_PUBLIC_MAX_REQUESTS_PER_SESSION` | `16`, at most `1024` | Forwarded requests on one claiming session; past it 503. |
-| `QITS_PUBLIC_BODY_TIMEOUT` | `30s`, at most `5m` | How long one read of a request body or one write of a response may make no progress. |
+| `QITS_PUBLIC_BODY_TIMEOUT` | `30s`, at most `5m` | The waiting budget of a body transfer, each way. |
+| `QITS_PUBLIC_MIN_TRANSFER_RATE` | `1024` bytes/s, from `64` to `1048576` | The slowest a client may send or read a body while the transfer waits for it. |
+| `QITS_PUBLIC_MAX_REQUEST_DURATION` | `5m`, at most `1h` | Every forwarded request ends then. |
+| `QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE` | `32`, at most `4096` | Public connections of one client address (not acting behind ingress). |
+| `QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE` | `16`, at most `1024` | Forwarded requests of one client address (not acting behind ingress). |
 | `QITS_PUBLIC_HANDSHAKE_TIMEOUT` | `10s`, at most `1m` | A public (browser) TLS handshake. |
 | `QITS_PUBLIC_SUMMARY_INTERVAL` | `5m` | How often the `summary` line is written. |
 | `QITS_PUBLIC_FIRST_CLAIM_TIMEOUT` | `10s`, at most `1m` | A session with no granted claim by then ends. |

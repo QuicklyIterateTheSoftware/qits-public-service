@@ -19,7 +19,8 @@ func setAll(t *testing.T, anchors string) {
 		"QITS_PUBLIC_MAX_REGISTERING", "QITS_PUBLIC_HANDSHAKE_TIMEOUT", "QITS_PUBLIC_SLOT_WAIT", "QITS_PUBLIC_CERT_TIMEOUT", "QITS_PUBLIC_MAX_PENDING",
 		"QITS_PUBLIC_FIRST_CLAIM_TIMEOUT", "QITS_PUBLIC_MAX_SESSIONS", "QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL",
 		"QITS_PUBLIC_MAX_HANDSHAKES", "QITS_PUBLIC_MAX_CONNECTIONS", "QITS_PUBLIC_MAX_REQUESTS", "QITS_PUBLIC_MAX_REQUESTS_PER_SESSION",
-		"QITS_PUBLIC_BODY_TIMEOUT"} {
+		"QITS_PUBLIC_BODY_TIMEOUT", "QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", "QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE",
+		"QITS_PUBLIC_MAX_REQUEST_DURATION", "QITS_PUBLIC_MIN_TRANSFER_RATE"} {
 		t.Setenv(name, "")
 	}
 	t.Setenv("QITS_DOMAIN", "example.test")
@@ -40,7 +41,8 @@ func TestDefaults(t *testing.T) {
 		c.SummaryInterval != 5*time.Minute || c.MaxRegistering != 64 || c.HandshakeTimeout != 10*time.Second ||
 		c.SlotWait != 5*time.Second || c.CertTimeout != 3*time.Second || c.MaxPending != 512 ||
 		c.MaxHandshakes != 256 || c.MaxConnections != 256 || c.MaxRequests != 64 || c.MaxRequestsPerSession != 16 ||
-		c.BodyTimeout != 30*time.Second ||
+		c.BodyTimeout != 30*time.Second || c.MaxConnectionsPerSource != 32 || c.MaxRequestsPerSource != 16 ||
+		c.MaxRequestDuration != 5*time.Minute || c.MinTransferRate != 1024 ||
 		c.FirstClaimTimeout != 10*time.Second || c.MaxSessions != 128 || c.MaxSessionsPerPrincipal != 8 {
 		t.Fatalf("defaults: %+v", c)
 	}
@@ -82,6 +84,14 @@ func TestMissingConfigurationStopsTheStart(t *testing.T) {
 		"no body timeout":                       func() { t.Setenv("QITS_PUBLIC_BODY_TIMEOUT", "0s") },
 		"an hour's body timeout":                func() { t.Setenv("QITS_PUBLIC_BODY_TIMEOUT", "1h") },
 		"a huge pending cap":                    func() { t.Setenv("QITS_PUBLIC_MAX_PENDING", "100000") },
+		"no per-source connection cap":          func() { t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", "0") },
+		"a huge per-source connection cap":      func() { t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", "5000") },
+		"no per-source request cap":             func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE", "-1") },
+		"no request duration":                   func() { t.Setenv("QITS_PUBLIC_MAX_REQUEST_DURATION", "0s") },
+		"a day's request duration":              func() { t.Setenv("QITS_PUBLIC_MAX_REQUEST_DURATION", "24h") },
+		"no transfer rate":                      func() { t.Setenv("QITS_PUBLIC_MIN_TRANSFER_RATE", "0") },
+		"a transfer rate of one byte":           func() { t.Setenv("QITS_PUBLIC_MIN_TRANSFER_RATE", "1") },
+		"a huge transfer rate":                  func() { t.Setenv("QITS_PUBLIC_MIN_TRANSFER_RATE", "100000000") },
 		"a minute's handshake":                  func() { t.Setenv("QITS_PUBLIC_HANDSHAKE_TIMEOUT", "2m") },
 	} {
 		setAll(t, string(ca.PEM))
