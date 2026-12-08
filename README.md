@@ -31,7 +31,23 @@ collector. Everything comes from the deployer at deploy time, through the Docker
 | The trust anchors | `QITS_TRUST_ANCHORS`, PEM CA certificates, injected into every service | a redeploy when the bundle changes |
 | The claim table | `QITS_PUBLIC_CLAIM_TABLE`, the body of contract C2, built from every service's `.config/qits/public.yml` | a redeploy when the table's version changes |
 
-Logs go to standard output as JSON. There are no metrics or traces: their collector is private.
+## Logs instead of telemetry
+
+qits-public writes structured JSON logs to standard output and nothing else: no metrics or trace
+export, because their collector is on the private network (coordinator's decision under the owner's
+ruling of 2026-12-08). Every line has `event` where an operator needs to find it:
+
+| `event` | Level | When | Fields |
+|---|---|---|---|
+| `registered` | INFO | a claim is granted | `principal`, `instance`, `service`, `version`, `prefixes`, `session` |
+| `handover` | INFO | a task of an application joins a prefix another of its tasks holds | `principal`, `prefix`, `from`, `to` (instances) |
+| `refused` | WARN | a claim is refused | `reason` (`not-declared`, `held-by-other`, `bad-identity`, `reserved`, `draining`), `principal`, `prefix` |
+| `refused` | INFO, WARN once the address is limited | a registration handshake fails | `reason: handshake`, `remote`, `error`, `limited` |
+| `release` | INFO | a service releases its prefixes | `principal`, `instance` |
+| `session-end` | INFO | a session ends | `principal`, `instance`, `service` |
+| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesLimited` |
+
+Public 404s are only counted, never logged one by one: scanners would flood the log.
 
 ## Who may claim what
 
@@ -52,10 +68,27 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   a certificate.
 - The workload certificate proves the application by a TLS signature: no bearer reaches the public
   host, so a compromised host holds nothing it could replay.
+- Only a certificate shaped like a workload certificate registers. qits-certificates signs workload
+  certificates for one day, back-dated 5 minutes (`qits.certificates.workload.validity=P1D`,
+  `AnchorCrypto.BACKDATE`), so a window (NotAfter minus NotBefore) longer than 24 h 10 min
+  (`QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY`) is refused: a 7-day leaf under the same anchor, or a
+  hand-made certificate, does not pass. The certificate must be signed by an anchor itself: the
+  anchors sign every leaf directly and publish no separate issuing CA for workload certificates, so
+  the anchor cannot be narrowed further, but a chain through an intermediate is refused.
+- The principal must be an application the claim table names; any other holds no session (refused
+  `not-declared`, session ended). A session claims only prefixes the table gives that application.
+- Failed registration handshakes are limited per source address: 20 at once, then one more every
+  3 s (`QITS_PUBLIC_HANDSHAKE_FAILURE_BURST`, `QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL`), at most
+  10 000 addresses held. An address over its budget is refused at the ClientHello, before any
+  signature or certificate check. Behind swarm's ingress every client shows the mesh's address
+  (qits-2797), so in practice this is one budget for all failed registrations. Public handshakes are
+  never limited.
+- A claim may carry `"instance"`, the task's host name (the client libraries send it); without it
+  the certificate's serial stands for the task. It tells a hand-over from a second session.
 - yamux: the service is the yamux client. The first stream it opens is the control stream, JSON
   lines. Any later stream it opens is closed. Every stream qits-public opens is one HTTP/1.1
   request.
-- Control stream, service to qits-public: `{"op":"claim","prefixes":["/a"],"service":"<app>","version":"<calver>"}`,
+- Control stream, service to qits-public: `{"op":"claim","prefixes":["/a"],"service":"<app>","version":"<calver>","instance":"<host name>"}`,
   `{"op":"release"}`.
 - qits-public to service: `{"op":"claimed","prefixes":[...],"task":"<task id>"}`,
   `{"op":"refused","reason":"not-declared|held-by-other|bad-identity|reserved|draining","prefix":"/a"}`,
@@ -129,6 +162,9 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_PUBLIC_HOST` | `public.qits.<QITS_DOMAIN>` | Sent as `X-Forwarded-Host`. |
 | `QITS_PUBLIC_HOLD_WINDOW`, `QITS_PUBLIC_HOLD_MAX` | `30s`, `10s` | The hold of a new task. |
 | `QITS_PUBLIC_TASK_ID` | the host name | Names this task in `claimed`. |
+| `QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY` | `24h10m` | The longest window of a registering client certificate. |
+| `QITS_PUBLIC_HANDSHAKE_FAILURE_BURST`, `QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL` | `20`, `3s` | The limit on failed registration handshakes per source address. |
+| `QITS_PUBLIC_SUMMARY_INTERVAL` | `5m` | How often the `summary` line is written. |
 
 `QITS_DOMAIN` is required unless `QITS_PUBLIC_HOST` is set. No `QITS_RESOURCE_IDP_*`: the service
 has no idp client.
