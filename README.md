@@ -9,7 +9,7 @@ It deploys as the application `qits-public` (image `qits/qits-public`).
 
 | Port | What | Reachable from |
 |---|---|---|
-| 8443 | Public TLS, HTTP/2 and HTTP/1.1. Forwards claimed paths; every other path answers 404. | The internet, through swarm's routing mesh on the published port (`9444` until the cutover, qits-3262 T9, then `443`). |
+| 8443 | Public TLS, HTTP/2 and HTTP/1.1. Forwards claimed paths; every other path answers 404. | The internet, through swarm's routing mesh on the published port `443`. |
 | 9443 | Registration: TLS 1.3 with mTLS, ALPN `qits-public/1`, then yamux. | qits-private only (not published). It also closes every connection whose local address is outside `QITS_PUBLIC_REGISTER_NETWORKS`. |
 | 8080 | Plain HTTP: `/q/health`, `/q/health/live`, `/q/health/ready`, and the same under `/public/q`. | qits-private only (not published). |
 
