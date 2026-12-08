@@ -646,3 +646,64 @@ func TestARequestThatMovesNothingForLongIsEnded(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 }
+
+// logged is how many bytes lines holds.
+func (l *logLines) size() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Len()
+}
+
+// A registered service cannot flood the log through its control stream:
+// lines about one session are limited, and repeated refused or unknown
+// lines end the session.
+func TestControlLinesCannotFloodTheLog(t *testing.T) {
+	lines := &logLines{}
+	e := start(t, options{log: slog.New(slog.NewJSONHandler(lines, nil))})
+	c := e.rawSession(t, "qits-githost-goservice")
+	claim := []byte(`{"op":"claim","prefixes":["/githost/public"]}` + "\n")
+	_, _ = c.Write(append(frame(yamuxData, yamuxSYN, 1, uint32(len(claim))), claim...))
+	time.Sleep(200 * time.Millisecond)
+	base := lines.size()
+	var body bytes.Buffer
+	for body.Len() < 200<<10 {
+		body.WriteString(`{"op":"claim","prefixes":["/q"]}` + "\n")
+		body.WriteString(`{"op":"x"}` + "\n")
+		body.WriteString(`{"op":"release"}` + "\n")
+	}
+	_, _ = c.Write(append(frame(yamuxData, 0, 1, uint32(body.Len())), body.Bytes()...))
+	if !ended(c, 3*time.Second) {
+		t.Fatal("a flood of refused, unknown and release lines did not end the session")
+	}
+	if got := lines.size() - base; got > 16<<10 {
+		t.Fatalf("%d control bytes made %d bytes of log", body.Len(), got)
+	}
+}
+
+// The names a claim gives (instance, service, version) are short tokens; a
+// claim with others ends the session. A claim with no prefix is refused.
+func TestClaimNamesAreShortTokens(t *testing.T) {
+	lines := &logLines{}
+	e := start(t, options{log: slog.New(slog.NewJSONHandler(lines, nil))})
+	for _, claim := range []string{
+		`{"op":"claim","prefixes":["/githost/public"],"instance":"` + strings.Repeat("i", 60<<10) + `"}`,
+		`{"op":"claim","prefixes":["/githost/public"],"service":"a b"}`,
+		`{"op":"claim","prefixes":["/githost/public"],"version":"1\n2"}`,
+		`{"op":"claim","prefixes":["/githost/public"],"instance":"` + strings.Repeat("i", 129) + `"}`,
+	} {
+		c := e.rawSession(t, "qits-githost-goservice")
+		line := []byte(claim + "\n")
+		_, _ = c.Write(append(frame(yamuxData, yamuxSYN, 1, uint32(len(line))), line...))
+		if !ended(c, 3*time.Second) {
+			t.Fatalf("a claim with a bad name kept its session: %.80s", claim)
+		}
+	}
+	if lines.size() > 32<<10 {
+		t.Fatalf("bad names made %d bytes of log", lines.size())
+	}
+	ok := e.dialAs(t, "qits-githost-goservice", "task-1.example:v2")
+	mustClaim(t, ok, "/githost/public")
+	if m, err := ok.Claim(); err != nil || m.Op != "refused" {
+		t.Fatalf("a claim with no prefix: %+v, %v", m, err)
+	}
+}

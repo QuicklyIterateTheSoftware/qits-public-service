@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -91,6 +92,7 @@ type Server struct {
 	closed   bool
 	draining bool
 	ids      atomic.Int64
+	lastRare map[string]time.Time
 }
 
 type conn struct {
@@ -99,6 +101,30 @@ type conn struct {
 	writeMu sync.Mutex
 	control net.Conn
 	granted atomic.Bool // a claim was granted
+
+	// The control loop's own: no lock.
+	strikes    int
+	tokens     float64
+	lastLog    time.Time
+	suppressed int
+}
+
+// logs tells whether one more log line about this session may be written
+// (see logBurst); it counts the ones it holds back.
+func (c *conn) logs() bool {
+	now := time.Now()
+	if c.lastLog.IsZero() {
+		c.tokens = logBurst
+	} else {
+		c.tokens = min(logBurst, c.tokens+now.Sub(c.lastLog).Seconds()/logEvery.Seconds())
+	}
+	c.lastLog = now
+	if c.tokens < 1 {
+		c.suppressed++
+		return false
+	}
+	c.tokens--
+	return true
 }
 
 func (c *conn) send(m Message) error {
@@ -168,7 +194,35 @@ const (
 	// than a keepalive does, or opens a stream of its own.
 	PingFlood    = "ping-flood"
 	StreamOpened = "stream-opened"
+	// BadLabel ends a session whose claim names itself (instance, service,
+	// version) with anything but a short token; ControlFlood one that sent
+	// maxStrikes refused, unknown or release lines.
+	BadLabel     = "bad-label"
+	ControlFlood = "control-flood"
 )
+
+// A claim's instance, service and version: at most 128 bytes of
+// [A-Za-z0-9._:-], so a log line about a session stays short.
+var labelGrammar = regexp.MustCompile(`^[A-Za-z0-9._:-]{0,128}$`)
+
+// maxStrikes is how many refused claims, unknown ops and release lines a
+// session may send; the next ends it. A service sends a few in its life.
+const maxStrikes = 10
+
+// The log lines about one session: logBurst at once, then one per
+// logEvery; the rest are counted and the count logged at its end.
+const (
+	logBurst = 20
+	logEvery = 10 * time.Second
+)
+
+// short cuts a value a client sent to what a log line needs.
+func short(v string) string {
+	if len(v) > 128 {
+		return v[:128] + "..."
+	}
+	return v
+}
 
 func (s *Server) firstClaimTimeout() time.Duration {
 	if s.FirstClaimTimeout > 0 {
@@ -230,6 +284,22 @@ func (s *Server) guarded(g *guard, session, principal, serial string) {
 	}
 }
 
+// rare tells whether a line of kind key may be written: at most one per
+// 10 s, so a client that reconnects in a loop does not flood the log.
+func (s *Server) rare(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if now.Sub(s.lastRare[key]) < 10*time.Second {
+		return false
+	}
+	if s.lastRare == nil || len(s.lastRare) > 1024 {
+		s.lastRare = map[string]time.Time{}
+	}
+	s.lastRare[key] = now
+	return true
+}
+
 func (s *Server) timeout() time.Duration {
 	if s.HandshakeTimeout > 0 {
 		return s.HandshakeTimeout
@@ -252,12 +322,20 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 	if identityErr != nil {
 		// Only an application registers: anything else is closed before
 		// yamux starts, so it costs no session.
+		if !s.rare("bad-identity") {
+			_ = tc.Close()
+			return
+		}
 		s.log().Warn("refused a registration: the certificate names no application principal", "event", "refused",
 			"reason", routing.BadIdentity, "detail", identityErr.Error(), "serial", serial)
 		_ = tc.Close()
 		return
 	}
 	if reason := s.reserve(principal); reason != "" {
+		if !s.rare(reason + "\x00" + principal) {
+			_ = tc.Close()
+			return
+		}
 		s.log().Warn("refused a registration: too many sessions", "event", "refused", "reason", reason,
 			"principal", principal, "serial", serial, "sessions", s.count())
 		_ = tc.Close()
@@ -324,7 +402,8 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		s.guarded(g, sess.ID, sess.Principal, sess.Serial)
 		l := sess.Label()
 		s.log().Info("a claiming session ended", "event", "session-end", "session", sess.ID,
-			"principal", sess.Principal, "instance", l.Instance, "serial", sess.Serial, "service", l.Service)
+			"principal", sess.Principal, "instance", l.Instance, "serial", sess.Serial, "service", l.Service,
+			"logLinesSuppressed", c.suppressed)
 	}()
 
 	go func() {
@@ -346,7 +425,7 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 	for scanner.Scan() {
 		var m Message
 		if err := json.Unmarshal(scanner.Bytes(), &m); err != nil {
-			s.log().Info("a control line is not JSON; closing the session", "session", sess.ID)
+			s.log().Info("a control line is not JSON; closing the session", "session", sess.ID, "serial", sess.Serial)
 			return
 		}
 		switch m.Op {
@@ -355,11 +434,22 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 				return
 			}
 		case "release":
+			c.strikes++
 			s.Registry.Release(sess)
-			s.log().Info("a claiming session released its prefixes", "event", "release", "session", sess.ID,
-				"principal", sess.Principal, "instance", sess.Label().Instance, "serial", sess.Serial)
+			if c.logs() {
+				s.log().Info("a claiming session released its prefixes", "event", "release", "session", sess.ID,
+					"principal", sess.Principal, "instance", sess.Label().Instance, "serial", sess.Serial)
+			}
 		default:
-			s.log().Info("an unknown control op; ignored", "session", sess.ID, "op", m.Op)
+			c.strikes++
+			if c.logs() {
+				s.log().Info("an unknown control op; ignored", "session", sess.ID, "serial", sess.Serial, "op", short(m.Op))
+			}
+		}
+		if c.strikes >= maxStrikes {
+			s.log().Warn("ended a session that sent too many refused, unknown or release lines", "event", "refused",
+				"reason", ControlFlood, "session", sess.ID, "principal", sess.Principal, "serial", sess.Serial)
+			return
 		}
 	}
 }
@@ -367,6 +457,12 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 // claim answers one claim. It returns false when the session must end.
 func (s *Server) claim(c *conn, m Message) bool {
 	sess := c.session
+	if !labelGrammar.MatchString(m.Service) || !labelGrammar.MatchString(m.Version) || !labelGrammar.MatchString(m.Instance) {
+		s.log().Warn("ended a session whose claim names itself with more than a short token", "event", "refused",
+			"reason", BadLabel, "session", sess.ID, "principal", sess.Principal, "serial", sess.Serial,
+			"rule", "at most 128 bytes of A-Z a-z 0-9 . _ : -")
+		return false
+	}
 	label := routing.Label{Service: m.Service, Version: m.Version, Instance: "serial:" + sess.Serial}
 	if m.Instance != "" {
 		label.Instance = m.Instance
@@ -378,6 +474,9 @@ func (s *Server) claim(c *conn, m Message) bool {
 		return false
 	}
 	prefixes := unique(m.Prefixes)
+	if len(prefixes) == 0 {
+		return s.refuse(c, routing.NotDeclared, "")
+	}
 	for _, p := range prefixes {
 		if routing.IsReserved(p) {
 			return s.refuse(c, routing.Reserved, p)
@@ -409,11 +508,13 @@ func (s *Server) claim(c *conn, m Message) bool {
 		}
 		return s.refuse(c, reason, refused)
 	}
-	s.log().Info("a service claimed prefixes", "event", "registered", "session", sess.ID,
-		"principal", sess.Principal, "instance", label.Instance, "serial", sess.Serial, "service", label.Service,
-		"version", label.Version, "prefixes", strings.Join(prefixes, ","))
+	if c.logs() {
+		s.log().Info("a service claimed prefixes", "event", "registered", "session", sess.ID,
+			"principal", sess.Principal, "instance", label.Instance, "serial", sess.Serial, "service", label.Service,
+			"version", label.Version, "prefixes", strings.Join(prefixes, ","))
+		s.handOver(sess, prefixes)
+	}
 	c.granted.Store(true)
-	s.handOver(sess, prefixes)
 	if prefixes == nil {
 		prefixes = []string{}
 	}
@@ -450,9 +551,12 @@ func firstOr(prefixes []string) string {
 }
 
 func (s *Server) refuse(c *conn, reason, prefix string) bool {
-	l := c.session.Label()
-	s.log().Warn("refused a claim", "event", "refused", "session", c.session.ID, "principal", c.session.Principal,
-		"instance", l.Instance, "serial", c.session.Serial, "service", l.Service, "reason", reason, "prefix", prefix)
+	c.strikes++
+	if c.logs() {
+		l := c.session.Label()
+		s.log().Warn("refused a claim", "event", "refused", "session", c.session.ID, "principal", c.session.Principal,
+			"instance", l.Instance, "serial", c.session.Serial, "service", l.Service, "reason", reason, "prefix", short(prefix))
+	}
 	return c.send(Message{Op: "refused", Reason: reason, Prefix: prefix}) == nil
 }
 

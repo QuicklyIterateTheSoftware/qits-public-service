@@ -86,7 +86,7 @@ ruling of 2026-12-08). Every line has `event` where an operator needs to find it
 | `registered` | INFO | a claim is granted | `principal`, `instance`, `serial`, `service`, `version`, `prefixes`, `session` |
 | `handover` | INFO | a task of an application joins a prefix another of its tasks holds | `principal`, `prefix`, `from`, `to` (instances), `fromSerial`, `toSerial` |
 | `refused` | WARN | a claim is refused | `reason` (`not-declared`, `held-by-other`, `reserved`, `draining`), `principal`, `instance`, `serial`, `prefix` |
-| `refused` | WARN | a registration is closed before yamux, or a session ends with no claim or by the frame guard | `reason` (`bad-identity`, `too-many-sessions`, `too-many-sessions-of-principal`, `no-claim`, `ping-flood`, `stream-opened`), `principal`, `serial` |
+| `refused` | WARN | a registration is closed before yamux, or a session ends with no claim or by the frame guard | `reason` (`bad-identity`, `too-many-sessions`, `too-many-sessions-of-principal`, `no-claim`, `ping-flood`, `stream-opened`, `bad-label`, `control-flood`), `principal`, `serial` |
 | `refused` | INFO, limited per address | a registration handshake fails | `reason: handshake`, `remote`, `error` |
 | `release` | INFO | a service releases its prefixes | `principal`, `instance`, `serial` |
 | `evicted` | WARN, at most once per 10 s | a request stalled on its client is ended to make room (see Memory limits) | `reason: stalled`, `principal`, `session`, `age`, `for`, `running` |
@@ -151,6 +151,13 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   10 000 addresses held. Every failure is still counted in the summary.
 - A claim may carry `"instance"`, the task's host name (the client libraries send it); without it
   the certificate's serial stands for the task. It tells a hand-over from a second session.
+  `instance`, `service` and `version` are at most 128 bytes of `A-Z a-z 0-9 . _ : -`; a claim with
+  anything else ends the session (logged `refused`, `bad-label`). A claim with no prefix is refused.
+- A session cannot flood the log. Lines about one session: 20 at once, then one per 10 s; the rest
+  are counted in its `session-end` line (`logLinesSuppressed`). Ten refused claims, unknown ops or
+  `release` lines end the session (`control-flood`). A refused registration (`bad-identity`, a
+  session cap) is logged at most once per 10 s per reason and application. Values a client sent
+  are cut to 128 bytes in the log.
 - yamux: the service is the yamux client. The first stream it opens is the control stream, JSON
   lines. Every stream qits-public opens is one HTTP/1.1 request. A frame guard reads the service's
   yamux frames before yamux does and ends the whole session (logged `refused`) when the service
