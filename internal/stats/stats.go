@@ -20,7 +20,8 @@ type Stats struct {
 	unavailable int64
 	badRequest  int64
 	failed      int64
-	limited     int64
+	busy        int64
+	suppressed  int64
 }
 
 func (s *Stats) add(f func()) {
@@ -54,15 +55,21 @@ func (s *Stats) BadRequest() { s.add(func() { s.badRequest++ }) }
 // HandshakeFailed counts a failed registration handshake.
 func (s *Stats) HandshakeFailed() { s.add(func() { s.failed++ }) }
 
-// HandshakeLimited counts a registration handshake refused by the limiter.
-func (s *Stats) HandshakeLimited() { s.add(func() { s.limited++ }) }
+// HandshakeBusy counts a registration handshake that found no slot before
+// its handshake timed out.
+func (s *Stats) HandshakeBusy() { s.add(func() { s.busy++ }) }
+
+// HandshakeLogSuppressed counts a failed registration handshake whose log
+// line the limiter held back.
+func (s *Stats) HandshakeLogSuppressed() { s.add(func() { s.suppressed++ }) }
 
 // Summary is one interval's counts.
 type Summary struct {
-	Served                              map[string]int64
-	NotFound, Unavailable               int64
-	BadRequest                          int64
-	HandshakesFailed, HandshakesLimited int64
+	Served                           map[string]int64
+	NotFound, Unavailable            int64
+	BadRequest                       int64
+	HandshakesFailed, HandshakesBusy int64
+	HandshakeLogsSuppressed          int64
 }
 
 // Take returns the counts and starts the next interval at zero.
@@ -70,11 +77,11 @@ func (s *Stats) Take() Summary {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := Summary{Served: s.served, NotFound: s.notFound, Unavailable: s.unavailable, BadRequest: s.badRequest,
-		HandshakesFailed: s.failed, HandshakesLimited: s.limited}
+		HandshakesFailed: s.failed, HandshakesBusy: s.busy, HandshakeLogsSuppressed: s.suppressed}
 	if out.Served == nil {
 		out.Served = map[string]int64{}
 	}
-	s.served, s.notFound, s.unavailable, s.badRequest, s.failed, s.limited = nil, 0, 0, 0, 0, 0
+	s.served, s.notFound, s.unavailable, s.badRequest, s.failed, s.busy, s.suppressed = nil, 0, 0, 0, 0, 0, 0
 	return out
 }
 
@@ -93,7 +100,8 @@ func (s *Stats) Log(log *slog.Logger, interval time.Duration) {
 	log.Info("public traffic summary", "event", "summary", "interval", interval.String(),
 		slog.Group("served", served...), "notFound", sum.NotFound, "unavailable", sum.Unavailable,
 		"badRequest", sum.BadRequest, "registrationHandshakesFailed", sum.HandshakesFailed,
-		"registrationHandshakesLimited", sum.HandshakesLimited)
+		"registrationHandshakesBusy", sum.HandshakesBusy,
+		"registrationHandshakeLogsSuppressed", sum.HandshakeLogsSuppressed)
 }
 
 // Run writes a summary every interval until ctx ends.

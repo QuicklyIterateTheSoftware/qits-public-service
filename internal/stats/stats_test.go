@@ -20,7 +20,8 @@ func TestTheSummaryLineCarriesTheCountsAndResets(t *testing.T) {
 	s.Unavailable()
 	s.BadRequest()
 	s.HandshakeFailed()
-	s.HandshakeLimited()
+	s.HandshakeBusy()
+	s.HandshakeLogSuppressed()
 	var buf bytes.Buffer
 	s.Log(slog.New(slog.NewJSONHandler(&buf, nil)), 5*time.Minute)
 	var line map[string]any
@@ -30,7 +31,7 @@ func TestTheSummaryLineCarriesTheCountsAndResets(t *testing.T) {
 	served := line["served"].(map[string]any)
 	if line["event"] != "summary" || served["/a"] != 2.0 || served["/b"] != 1.0 || line["notFound"] != 1.0 ||
 		line["unavailable"] != 2.0 || line["badRequest"] != 1.0 || line["registrationHandshakesFailed"] != 1.0 ||
-		line["registrationHandshakesLimited"] != 1.0 || line["interval"] != "5m0s" {
+		line["registrationHandshakesBusy"] != 1.0 || line["registrationHandshakeLogsSuppressed"] != 1.0 || line["interval"] != "5m0s" {
 		t.Fatalf("%s", buf.String())
 	}
 	if next := s.Take(); len(next.Served) != 0 || next.NotFound != 0 || next.Unavailable != 0 {

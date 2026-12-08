@@ -39,9 +39,15 @@ type Front struct {
 	// certificate's lifetime plus a margin. A longer certificate under an
 	// anchor (a 7-day leaf, a hand-made one) is refused. Required.
 	MaxClientValidity time.Duration
-	// Limiter limits failed registration handshakes per source address; nil
-	// limits nothing.
-	Limiter *Limiter
+	// LogLimiter limits the log lines of failed registration handshakes per
+	// source address; nil logs every one. It never refuses a connection.
+	LogLimiter *Limiter
+	// MaxRegistering caps registration handshakes in flight at once (default
+	// 64). A registration over the cap waits for a slot, at most until its
+	// handshake times out: under a flood a valid registration is delayed,
+	// never refused by an address or a count of failures. This bounds the
+	// CPU a flood spends on signatures and certificate checks.
+	MaxRegistering int
 	// Stats counts failed and limited registration handshakes; nil counts
 	// nothing.
 	Stats *stats.Stats
@@ -49,20 +55,36 @@ type Front struct {
 	HandshakeTimeout time.Duration
 	Log              *slog.Logger
 
-	mu      sync.Mutex
-	ln      net.Listener
-	public  *chanListener
-	closing bool
+	mu          sync.Mutex
+	ln          net.Listener
+	public      *chanListener
+	closing     bool
+	registering chan struct{}
 }
 
-// errLimited refuses a registration from an address over its budget of
-// failed handshakes.
-var errLimited = errors.New("too many failed registration handshakes from this address")
+// errBusy ends a registration handshake that found no slot before its
+// handshake timed out. It is no failure of the client's: not counted as one,
+// not logged per connection.
+var errBusy = errors.New("no registration slot before the handshake timed out")
 
-// TLSConfig is the listener's TLS configuration for one connection from
-// addr, chosen by the protocols the client offers. registering is set when
-// the client asks for the registration protocol.
-func (f *Front) TLSConfig(addr string, registering *bool) *tls.Config {
+func (f *Front) slots() chan struct{} {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.registering == nil {
+		n := f.MaxRegistering
+		if n <= 0 {
+			n = 64
+		}
+		f.registering = make(chan struct{}, n)
+	}
+	return f.registering
+}
+
+// TLSConfig is the listener's TLS configuration for one connection, chosen by
+// the protocols the client offers. A registration takes a slot (MaxRegistering)
+// before the expensive work; *held is set then, and the caller frees it when
+// the handshake ends.
+func (f *Front) TLSConfig(held *bool) *tls.Config {
 	public := PublicTLS(f.Certs)
 	register := &tls.Config{
 		MinVersion:       tls.VersionTLS13,
@@ -78,12 +100,14 @@ func (f *Front) TLSConfig(addr string, registering *bool) *tls.Config {
 			if !slices.Contains(hello.SupportedProtos, f.RegisterALPN) {
 				return public, nil
 			}
-			*registering = true
-			if f.Limiter.Blocked(addr) {
-				f.Stats.HandshakeLimited()
-				return nil, errLimited
+			select {
+			case f.slots() <- struct{}{}:
+				*held = true
+				return register, nil
+			case <-hello.Context().Done():
+				f.Stats.HandshakeBusy()
+				return nil, errBusy
 			}
-			return register, nil
 		},
 	}
 }
@@ -169,30 +193,32 @@ func (f *Front) handle(raw net.Conn, public *chanListener) {
 	if host, _, err := net.SplitHostPort(addr); err == nil {
 		addr = host
 	}
-	var registering bool
-	tc := tls.Server(raw, f.TLSConfig(addr, &registering))
+	var held bool
+	tc := tls.Server(raw, f.TLSConfig(&held))
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	err := tc.HandshakeContext(ctx)
 	cancel()
+	if held {
+		<-f.slots()
+	}
 	if err != nil {
 		_ = raw.Close()
-		if !registering {
-			// Scanners and broken clients: not worth more than a debug line.
+		if !held {
+			// The public, or a registration that found no slot (counted in
+			// the summary): not worth more than a debug line.
 			f.log().Debug("a TLS handshake failed", "remote", addr, "error", err)
 			return
 		}
-		if errors.Is(err, errLimited) {
-			return
-		}
+		// A registration that failed after it could show its certificate.
+		// Counted always; logged at most Burst lines per address, then one
+		// per Refill. Nothing is refused for it.
 		f.Stats.HandshakeFailed()
-		// At most Burst lines, then one per Refill: a blocked address is
-		// refused at the ClientHello and only counted in the summary.
-		level := slog.LevelInfo
-		if f.Limiter.Fail(addr) {
-			level = slog.LevelWarn
+		if f.LogLimiter.Allow(addr) {
+			f.log().Info("a registration handshake failed", "event", "refused",
+				"reason", "handshake", "remote", addr, "error", err.Error())
+		} else {
+			f.Stats.HandshakeLogSuppressed()
 		}
-		f.log().Log(context.Background(), level, "a registration handshake failed", "event", "refused",
-			"reason", "handshake", "remote", addr, "error", err.Error(), "limited", level == slog.LevelWarn)
 		return
 	}
 	if tc.ConnectionState().NegotiatedProtocol == f.RegisterALPN {

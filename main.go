@@ -85,7 +85,9 @@ func run(log *slog.Logger) error {
 	front := &server.Front{
 		Certs: certs, Anchors: cfg.Anchors, RegisterALPN: register.ALPN, Register: reg.ServeConn,
 		MaxClientValidity: cfg.MaxClientValidity,
-		Limiter:           &server.Limiter{Burst: cfg.FailureBurst, Refill: cfg.FailureRefill},
+		LogLimiter:        &server.Limiter{Burst: cfg.FailureBurst, Refill: cfg.FailureRefill},
+		MaxRegistering:    cfg.MaxRegistering,
+		HandshakeTimeout:  cfg.HandshakeTimeout,
 		Stats:             counts, Log: log,
 	}
 	publicLn, err := net.Listen("tcp", cfg.PublicAddr)

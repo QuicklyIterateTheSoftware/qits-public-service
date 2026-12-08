@@ -6,9 +6,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -228,64 +231,157 @@ func TestOnlyAWorkloadShapedCertificateRegisters(t *testing.T) {
 	}
 }
 
-// Failed registration handshakes from one address use up its budget; then
-// even a good certificate from there is refused at the ClientHello, while the
-// public is never limited. The budget comes back with time.
-func TestFailedRegistrationHandshakesAreLimited(t *testing.T) {
+// registersFrom is registers from a chosen local address.
+func registersFrom(t *testing.T, from, addr string, public *testpki.CA, cert tls.Certificate) bool {
+	t.Helper()
+	d := &net.Dialer{Timeout: 5 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}
+	c, err := tls.DialWithDialer(d, "tcp", addr, &tls.Config{
+		RootCAs: public.Pool(), ServerName: "public.qits.example.test", NextProtos: []string{"qits-public/1"},
+		Certificates: []tls.Certificate{cert},
+	})
+	if err != nil {
+		return false
+	}
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	line, err := bufio.NewReader(c).ReadString('\n')
+	return err == nil && line == "registered\n"
+}
+
+type limitedEnv struct {
+	addr   string
+	public *testpki.CA
+	good   tls.Certificate
+	bad    tls.Certificate
+	counts *stats.Stats
+	logged *lockedLog
+	front  *server.Front
+}
+
+type lockedLog struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedLog) count(text string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Count(l.b.String(), text)
+}
+
+func startLimited(t *testing.T, maxRegistering int) *limitedEnv {
+	t.Helper()
 	public, anchors := testpki.NewCA(t, "public"), testpki.NewCA(t, "anchors")
 	certs := loaded(t, public)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	counts := &stats.Stats{}
-	f := &server.Front{Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "qits-public/1",
+	e := &limitedEnv{addr: ln.Addr().String(), public: public, counts: &stats.Stats{}, logged: &lockedLog{},
+		good: anchors.Application(t, "dev", "qits-onboarding-service"),
+		bad:  public.Application(t, "dev", "qits-onboarding-service")}
+	e.front = &server.Front{Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "qits-public/1",
 		Register:          func(c *tls.Conn) { _, _ = c.Write([]byte("registered\n")) },
 		MaxClientValidity: 24*time.Hour + 10*time.Minute,
-		Limiter:           &server.Limiter{Burst: 3, Refill: 300 * time.Millisecond}, Stats: counts}
+		LogLimiter:        &server.Limiter{Burst: 3, Refill: time.Hour},
+		MaxRegistering:    maxRegistering, HandshakeTimeout: 5 * time.Second,
+		Stats: e.counts, Log: slog.New(slog.NewJSONHandler(e.logged, nil))}
 	srv := server.Public("", server.NotFound(), certs)
-	go f.Serve(ln, srv)
-	t.Cleanup(func() { f.Close(); srv.Close() })
-	addr := ln.Addr().String()
-	good := anchors.Application(t, "dev", "qits-onboarding-service")
-	stranger := public.Application(t, "dev", "qits-onboarding-service")
-	for range 3 {
-		if registers(t, addr, public, stranger) {
+	go e.front.Serve(ln, srv)
+	t.Cleanup(func() { e.front.Close(); srv.Close() })
+	return e
+}
+
+// A flood of bad registrations from one address stops no valid registration,
+// neither from another address nor from the same one, which is what every
+// client looks like behind swarm's ingress mesh. The log lines of the
+// failures are limited per address; every failure is still counted.
+func TestBadRegistrationsCannotLockOutValidOnes(t *testing.T) {
+	e := startLimited(t, 0)
+	for range 30 {
+		if registersFrom(t, "127.0.0.1", e.addr, e.public, e.bad) {
 			t.Fatal("a stranger registered")
 		}
 	}
-	if registers(t, addr, public, good) {
-		t.Fatal("registered past the budget")
+	if !registersFrom(t, "127.0.0.2", e.addr, e.public, e.good) {
+		t.Fatal("a valid registration from another address was stopped by the flood")
 	}
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: public.Pool(), ServerName: "public.qits.example.test"}}}
-	res, err := client.Get("https://" + addr + "/x")
-	if err != nil || res.StatusCode != http.StatusNotFound {
-		t.Fatalf("the public was limited: %v %v", res, err)
+	if !registersFrom(t, "127.0.0.1", e.addr, e.public, e.good) {
+		t.Fatal("a valid registration from the flooding (mesh) address was stopped")
 	}
-	res.Body.Close()
-	sum := counts.Take()
-	if sum.HandshakesFailed != 3 || sum.HandshakesLimited != 1 {
+	if n := e.logged.count(`"event":"refused"`); n != 3 {
+		t.Errorf("%d failure lines, want the limiter's burst of 3", n)
+	}
+	// Another address has its own budget of log lines.
+	if registersFrom(t, "127.0.0.2", e.addr, e.public, e.bad) {
+		t.Fatal("a stranger registered")
+	}
+	if n := e.logged.count(`"remote":"127.0.0.2"`); n != 1 {
+		t.Errorf("another address logged %d lines, want 1", n)
+	}
+	sum := e.counts.Take()
+	if sum.HandshakesFailed != 31 || sum.HandshakeLogsSuppressed != 27 || sum.HandshakesBusy != 0 {
 		t.Fatalf("counted %+v", sum)
 	}
-	time.Sleep(400 * time.Millisecond)
-	if !registers(t, addr, public, good) {
-		t.Fatal("the budget did not come back")
+}
+
+// With every registration slot held by a client that stalls before showing
+// its certificate, a valid registration waits for the slot and then passes:
+// the cap delays, it does not lock out. The stalled client's timeout is no
+// failure counted against anyone.
+func TestTheRegistrationCapDelaysButDoesNotRefuse(t *testing.T) {
+	e := startLimited(t, 1)
+	stalled := make(chan struct{})
+	go func() {
+		defer close(stalled)
+		c, err := tls.Dial("tcp", e.addr, &tls.Config{
+			RootCAs: e.public.Pool(), ServerName: "public.qits.example.test", NextProtos: []string{"qits-public/1"},
+			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				time.Sleep(time.Second) // holds the one slot
+				return &e.good, nil
+			},
+		})
+		if err == nil {
+			c.Close()
+		}
+	}()
+	time.Sleep(200 * time.Millisecond)
+	began := time.Now()
+	if !registersFrom(t, "127.0.0.1", e.addr, e.public, e.good) {
+		t.Fatal("a valid registration was refused while the slot was held")
+	}
+	if time.Since(began) < 500*time.Millisecond {
+		t.Error("the registration did not wait for the slot")
+	}
+	<-stalled
+	if sum := e.counts.Take(); sum.HandshakesBusy != 0 {
+		t.Fatalf("counted %+v", sum)
 	}
 }
 
 func TestTheLimiterRefillsAndForgets(t *testing.T) {
-	l := &server.Limiter{Burst: 2, Refill: time.Second, MaxAddresses: 2}
-	if l.Blocked("a") || l.Fail("a") || !l.Fail("a") || !l.Blocked("a") {
-		t.Fatal("two failures should block a burst of two")
+	l := &server.Limiter{Burst: 2, Refill: 50 * time.Millisecond, MaxAddresses: 2}
+	if !l.Allow("a") || !l.Allow("a") || l.Allow("a") {
+		t.Fatal("a burst of two allows two")
 	}
-	if l.Blocked("b") {
-		t.Fatal("another address is blocked")
+	if !l.Allow("b") {
+		t.Fatal("another address has its own bucket")
+	}
+	time.Sleep(60 * time.Millisecond)
+	if !l.Allow("a") {
+		t.Fatal("no refill")
 	}
 	for i := range 5 { // past MaxAddresses: the map is pruned, not grown
-		l.Fail(string(rune('c' + i)))
+		l.Allow(string(rune('c' + i)))
 	}
 	var nilLimiter *server.Limiter
-	if nilLimiter.Blocked("a") || nilLimiter.Fail("a") {
-		t.Fatal("a nil limiter limits")
+	if !nilLimiter.Allow("a") {
+		t.Fatal("a nil limiter holds back")
 	}
 }

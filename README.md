@@ -42,10 +42,10 @@ ruling of 2026-12-08). Every line has `event` where an operator needs to find it
 | `registered` | INFO | a claim is granted | `principal`, `instance`, `service`, `version`, `prefixes`, `session` |
 | `handover` | INFO | a task of an application joins a prefix another of its tasks holds | `principal`, `prefix`, `from`, `to` (instances) |
 | `refused` | WARN | a claim is refused | `reason` (`not-declared`, `held-by-other`, `bad-identity`, `reserved`, `draining`), `principal`, `prefix` |
-| `refused` | INFO, WARN once the address is limited | a registration handshake fails | `reason: handshake`, `remote`, `error`, `limited` |
+| `refused` | INFO, limited per address | a registration handshake fails | `reason: handshake`, `remote`, `error` |
 | `release` | INFO | a service releases its prefixes | `principal`, `instance` |
 | `session-end` | INFO | a session ends | `principal`, `instance`, `service` |
-| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesLimited` |
+| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no slot before the timeout), `registrationHandshakeLogsSuppressed` |
 
 Public 404s are only counted, never logged one by one: scanners would flood the log.
 
@@ -77,12 +77,19 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   the anchor cannot be narrowed further, but a chain through an intermediate is refused.
 - The principal must be an application the claim table names; any other holds no session (refused
   `not-declared`, session ended). A session claims only prefixes the table gives that application.
-- Failed registration handshakes are limited per source address: 20 at once, then one more every
-  3 s (`QITS_PUBLIC_HANDSHAKE_FAILURE_BURST`, `QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL`), at most
-  10 000 addresses held. An address over its budget is refused at the ClientHello, before any
-  signature or certificate check. Behind swarm's ingress every client shows the mesh's address
-  (qits-2797), so in practice this is one budget for all failed registrations. Public handshakes are
-  never limited.
+- Bad registrations cannot lock out valid ones. Nothing is refused for a source address or a count
+  of failures: behind swarm's ingress every client shows the mesh's address (qits-2797), so such a
+  limit would let anyone on the internet stop every registration. Host-mode publishing would show
+  the real address, but two tasks cannot hold a host port at once, so it would make every
+  qits-public release stop-first and dark; ingress mode stays. What bounds the CPU instead: at most
+  64 registration handshakes run at once (`QITS_PUBLIC_MAX_REGISTERING`); one more waits for a
+  slot until its handshake times out (10 s, `QITS_PUBLIC_HANDSHAKE_TIMEOUT`), and the slot is taken
+  only once the client asks for `qits-public/1`. A flood delays a valid registration (its client
+  dials again with backoff); it never locks it out. A failure counts only after the client could
+  show its certificate; one that found no slot is no failure.
+- The log lines of failed registration handshakes are limited per source address: 20, then one more
+  every 3 s (`QITS_PUBLIC_HANDSHAKE_FAILURE_BURST`, `QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL`), at most
+  10 000 addresses held. Every failure is still counted in the summary.
 - A claim may carry `"instance"`, the task's host name (the client libraries send it); without it
   the certificate's serial stands for the task. It tells a hand-over from a second session.
 - yamux: the service is the yamux client. The first stream it opens is the control stream, JSON
@@ -163,7 +170,9 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_PUBLIC_HOLD_WINDOW`, `QITS_PUBLIC_HOLD_MAX` | `30s`, `10s` | The hold of a new task. |
 | `QITS_PUBLIC_TASK_ID` | the host name | Names this task in `claimed`. |
 | `QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY` | `24h10m` | The longest window of a registering client certificate. |
-| `QITS_PUBLIC_HANDSHAKE_FAILURE_BURST`, `QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL` | `20`, `3s` | The limit on failed registration handshakes per source address. |
+| `QITS_PUBLIC_HANDSHAKE_FAILURE_BURST`, `QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL` | `20`, `3s` | The limit on log lines of failed registration handshakes per source address. |
+| `QITS_PUBLIC_MAX_REGISTERING` | `64` | Registration handshakes in flight at once; more wait. |
+| `QITS_PUBLIC_HANDSHAKE_TIMEOUT` | `10s` | Every TLS handshake on the public port, and a registration's wait for a slot. |
 | `QITS_PUBLIC_SUMMARY_INTERVAL` | `5m` | How often the `summary` line is written. |
 
 `QITS_DOMAIN` is required unless `QITS_PUBLIC_HOST` is set. No `QITS_RESOURCE_IDP_*`: the service

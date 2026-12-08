@@ -5,15 +5,11 @@ import (
 	"time"
 )
 
-// Limiter limits failed registration handshakes per source address: a
-// bucket of Burst tokens per address, one token back every Refill. A failed
-// handshake takes a token; an address with no token left gets its next
-// registration refused at the ClientHello, before any signature or
-// certificate check is spent on it. Successful handshakes cost nothing.
-//
-// Behind swarm's ingress every client shows the mesh's address (qits-2797),
-// so in practice the limit is one budget for all failed registrations, not
-// one per client. Public (non-registration) handshakes are never limited.
+// Limiter is a token bucket per source address: Burst tokens, one back
+// every Refill. It never refuses a connection. qits-public uses it only to
+// limit the log lines of failed registration handshakes, because behind
+// swarm's ingress every client shows the mesh's address (qits-2797): a limit
+// on connections by address would let anyone lock out every registration.
 type Limiter struct {
 	Burst  int
 	Refill time.Duration
@@ -49,25 +45,11 @@ func (l *Limiter) refilled(b *bucket, now time.Time) {
 	b.at = now
 }
 
-// Blocked tells whether addr has no token left.
-func (l *Limiter) Blocked(addr string) bool {
+// Allow takes a token from addr and reports whether there was one. A nil
+// Limiter allows everything.
+func (l *Limiter) Allow(addr string) bool {
 	if l == nil {
-		return false
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	b := l.buckets[addr]
-	if b == nil {
-		return false
-	}
-	l.refilled(b, l.clock())
-	return b.tokens < 1
-}
-
-// Fail takes a token from addr. It reports whether addr is now blocked.
-func (l *Limiter) Fail(addr string) bool {
-	if l == nil {
-		return false
+		return true
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -82,11 +64,11 @@ func (l *Limiter) Fail(addr string) bool {
 		l.buckets[addr] = b
 	}
 	l.refilled(b, now)
-	b.tokens--
-	if b.tokens < 0 {
-		b.tokens = 0
+	if b.tokens < 1 {
+		return false
 	}
-	return b.tokens < 1
+	b.tokens--
+	return true
 }
 
 // prune keeps the map under MaxAddresses. The caller holds mu.

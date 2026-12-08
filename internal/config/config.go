@@ -60,11 +60,19 @@ type Config struct {
 	// 24h10m: a workload certificate lives P1D, back-dated 5 min, so its
 	// window is 24 h 5 min; 5 min more is the margin).
 	MaxClientValidity time.Duration
-	// FailureBurst and FailureRefill limit failed registration handshakes
-	// per source address (QITS_PUBLIC_HANDSHAKE_FAILURE_BURST, default 20;
+	// FailureBurst and FailureRefill limit the log lines of failed
+	// registration handshakes per source address, never the connections
+	// (QITS_PUBLIC_HANDSHAKE_FAILURE_BURST, default 20;
 	// QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL, default 3s: one more every 3 s).
 	FailureBurst  int
 	FailureRefill time.Duration
+	// MaxRegistering caps registration handshakes in flight
+	// (QITS_PUBLIC_MAX_REGISTERING, default 64); more wait for a slot.
+	MaxRegistering int
+	// HandshakeTimeout bounds every TLS handshake on the public port, and so
+	// how long a registration waits for a slot (QITS_PUBLIC_HANDSHAKE_TIMEOUT,
+	// default 10s).
+	HandshakeTimeout time.Duration
 	// SummaryInterval is how often the traffic summary line is logged
 	// (QITS_PUBLIC_SUMMARY_INTERVAL, default 5m).
 	SummaryInterval time.Duration
@@ -127,13 +135,14 @@ func Load() (Config, error) {
 	if c.SummaryInterval, err = duration("QITS_PUBLIC_SUMMARY_INTERVAL", 5*time.Minute); err != nil {
 		return c, err
 	}
-	c.FailureBurst = 20
-	if v := strings.TrimSpace(os.Getenv("QITS_PUBLIC_HANDSHAKE_FAILURE_BURST")); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 {
-			return c, fmt.Errorf("QITS_PUBLIC_HANDSHAKE_FAILURE_BURST: %q is not a positive number", v)
-		}
-		c.FailureBurst = n
+	if c.HandshakeTimeout, err = duration("QITS_PUBLIC_HANDSHAKE_TIMEOUT", 10*time.Second); err != nil {
+		return c, err
+	}
+	if c.FailureBurst, err = positive("QITS_PUBLIC_HANDSHAKE_FAILURE_BURST", 20); err != nil {
+		return c, err
+	}
+	if c.MaxRegistering, err = positive("QITS_PUBLIC_MAX_REGISTERING", 64); err != nil {
+		return c, err
 	}
 	c.TaskID = get("QITS_PUBLIC_TASK_ID", "")
 	if c.TaskID == "" {
@@ -172,6 +181,18 @@ func Anchors(bundle string) (*x509.CertPool, error) {
 		return nil, errors.New("QITS_TRUST_ANCHORS holds no certificate; the deployer injects the platform's anchors")
 	}
 	return pool, nil
+}
+
+func positive(name string, def int) (int, error) {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		return def, fmt.Errorf("%s: %q is not a positive number", name, v)
+	}
+	return n, nil
 }
 
 func get(name, def string) string {
