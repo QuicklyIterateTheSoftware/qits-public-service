@@ -165,9 +165,11 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   yamux frames before yamux does and ends the whole session (logged `refused`) when the service
   opens a second stream (`stream-opened`), or sends pings faster than 8 at once and then one per
   second (`ping-flood`; yamux starts a goroutine for every ping it answers). A stream the service
-  leaves open after its request ended is dropped 5 s later; it counts against the stream caps
-  until then: 32 per session and 128 in all, twice the forwarding caps. Past a stream cap a request
-  answers 503 and the session stays.
+  leaves open after its request ended is dropped 5 s later. Until then the request keeps its
+  forwarding place (what the service still sends is read and dropped), so the request caps of the
+  session and of the application also bound its open streams. The stream caps are a second
+  layer: 32 per session, 64 per application and 128 in all, twice the forwarding caps. Past a cap
+  a request answers 503 and the session stays.
 - Control stream, service to qits-public: `{"op":"claim","prefixes":["/a"],"service":"<app>","version":"<calver>","instance":"<host name>"}`,
   `{"op":"release"}`.
 - qits-public to service: `{"op":"claimed","prefixes":[...],"task":"<task id>"}`,

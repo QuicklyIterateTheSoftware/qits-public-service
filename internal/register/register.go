@@ -84,7 +84,10 @@ type Server struct {
 	// forwarding caps: room for the running requests and as many ending.
 	MaxStreams           int
 	MaxStreamsPerSession int
-	StreamCloseTimeout   time.Duration
+	// MaxStreamsPerPrincipal caps those of all sessions of one application
+	// (default 64), below MaxStreams: twice the application's request cap.
+	MaxStreamsPerPrincipal int
+	StreamCloseTimeout     time.Duration
 
 	mu       sync.Mutex
 	conns    map[*routing.Session]*conn
@@ -376,7 +379,7 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		Principal: principal,
 		Serial:    serial,
 		Open: func() (net.Conn, error) {
-			if !s.streamRoom(ys) {
+			if !s.streamRoom(ys, principal) {
 				return nil, routing.ErrStreamsFull
 			}
 			st, err := ys.OpenStream()
@@ -652,8 +655,12 @@ func (s *Server) yamuxConfig() *yamux.Config {
 // streamRoom tells whether ys may open one more stream: below the cap of
 // one session and of all sessions together. A stream counts from its open
 // until yamux drops it, so a stream the service leaves open still counts.
-func (s *Server) streamRoom(ys *yamux.Session) bool {
+func (s *Server) streamRoom(ys *yamux.Session, principal string) bool {
 	maxAll, maxOne := s.MaxStreams, s.MaxStreamsPerSession
+	maxPrincipal := s.MaxStreamsPerPrincipal
+	if maxPrincipal <= 0 {
+		maxPrincipal = 64
+	}
 	if maxAll <= 0 {
 		maxAll = 128
 	}
@@ -666,9 +673,13 @@ func (s *Server) streamRoom(ys *yamux.Session) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	total := 0
+	total, own := 0, 0
 	for _, c := range s.conns {
-		total += c.yamux.NumStreams() - 1
+		n := c.yamux.NumStreams() - 1
+		total += n
+		if c.session.Principal == principal {
+			own += n
+		}
 	}
-	return total < maxAll
+	return total < maxAll && own < maxPrincipal
 }

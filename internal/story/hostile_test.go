@@ -206,11 +206,11 @@ func (e *env) halfCloser(t *testing.T, name, prefix string) {
 }
 
 // A service that never closes its side of a stream leaves the stream open
-// in yamux, with its buffer, after the request ended. Such streams count
-// against the session's stream cap until StreamCloseTimeout ends them: past
-// the cap a request answers 503, the route stays, and later requests pass.
+// in yamux, with its buffer, after the request ended. The request keeps its
+// place until StreamCloseTimeout ends the stream: past the cap a request
+// answers 503, the route stays, and later requests pass.
 func TestStreamsAServiceLeavesOpenAreCapped(t *testing.T) {
-	e := start(t, options{maxRequests: 2, maxPerSession: 2, queueWait: 100 * time.Millisecond,
+	e := start(t, options{maxRequests: 4, maxPerSession: 2, maxRequestsPerPrincipal: 2, queueWait: 100 * time.Millisecond,
 		streamCloseTimeout: 500 * time.Millisecond})
 	e.halfCloser(t, "qits-githost-goservice", "/githost/public")
 	codes := []int{}
@@ -218,9 +218,10 @@ func TestStreamsAServiceLeavesOpenAreCapped(t *testing.T) {
 		res, _ := e.get(t, "/githost/public/x", nil)
 		codes = append(codes, res.StatusCode)
 	}
-	want := []int{200, 200, 200, 200, 503, 503}
+	// Each answered request keeps its place while its stream stays open.
+	want := []int{200, 200, 503, 503, 503, 503}
 	if fmt.Sprint(codes) != fmt.Sprint(want) {
-		t.Fatalf("codes %v, want %v: streams the service left open are not capped at twice the requests", codes, want)
+		t.Fatalf("codes %v, want %v: streams the service left open are not capped by the request places", codes, want)
 	}
 	time.Sleep(time.Second)
 	if res, _ := e.get(t, "/githost/public/x", nil); res.StatusCode != http.StatusOK {
@@ -708,6 +709,34 @@ func TestClaimNamesAreShortTokens(t *testing.T) {
 	mustClaim(t, ok, "/githost/public")
 	if m, err := ok.Claim(); err != nil || m.Op != "refused" {
 		t.Fatalf("a claim with no prefix: %+v, %v", m, err)
+	}
+}
+
+// An application whose service never closes its side of a stream cannot
+// hold the streams every application shares: a request keeps its place
+// until its stream is fully closed, so the application's own request cap
+// bounds its open streams, and the others keep theirs.
+func TestStreamsLeftOpenByOneApplicationDoNotLockOutOthers(t *testing.T) {
+	e := start(t, options{maxRequests: 64, maxPerSession: 16, maxRequestsPerPrincipal: 32, sharedSources: true,
+		queueWait: 50 * time.Millisecond, streamCloseTimeout: 30 * time.Second})
+	for range 4 {
+		e.halfCloser(t, "qits-githost-goservice", "/githost/public")
+	}
+	honest := e.dial(t, "qits-onboarding-service")
+	mustClaim(t, honest, "/onboarding/api/redeem")
+	honest.Serve(echo("onboarding"))
+	codes := map[int]int{}
+	for range 140 {
+		res, _ := e.get(t, "/githost/public/x", nil)
+		codes[res.StatusCode]++
+	}
+	if codes[200] > 32 {
+		t.Fatalf("the application held %d requests whose streams stay open: %v", codes[200], codes)
+	}
+	for i := range 20 {
+		if res, _ := e.get(t, "/onboarding/api/redeem", nil); res.StatusCode != http.StatusOK {
+			t.Fatalf("request %d of another application answered %d (%v to the first)", i, res.StatusCode, codes)
+		}
 	}
 }
 

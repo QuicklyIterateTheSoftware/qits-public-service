@@ -97,7 +97,8 @@ func start(t *testing.T, o options) *env {
 	registry.SetTable(1, table.Granted)
 	reg := &register.Server{Registry: registry, Table: table, TaskID: "task-1", Log: o.log,
 		FirstClaimTimeout: o.firstClaim, MaxSessions: o.maxSessions, MaxSessionsPerPrincipal: o.maxPerPrincipal,
-		MaxStreams: 2 * o.maxRequests, MaxStreamsPerSession: 2 * o.maxPerSession, StreamCloseTimeout: o.streamCloseTimeout}
+		MaxStreams: 2 * o.maxRequests, MaxStreamsPerSession: 2 * o.maxPerSession, StreamCloseTimeout: o.streamCloseTimeout,
+		MaxStreamsPerPrincipal: 2 * o.maxRequestsPerPrincipal}
 
 	certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), o.publicCA.Server(t, "*.qits.example.test"))
 	certs := certsource.NewFileSource(certFile, keyFile)
@@ -113,7 +114,7 @@ func start(t *testing.T, o options) *env {
 		Limits: proxy.Limits{MaxStreams: o.maxRequests, MaxStreamsPerSession: o.maxPerSession, BodyTimeout: o.bodyTimeout,
 			MaxStreamsPerSource: o.maxPerSource, QueueWait: o.queueWait, MaxDuration: o.maxDuration, MinRate: o.minRate,
 			SharedSources: o.sharedSources, ResponseHeaderTimeout: o.responseHeaderTimeout,
-			MaxStreamsPerPrincipal: o.maxRequestsPerPrincipal, EvictAfter: o.evictAfter},
+			MaxStreamsPerPrincipal: o.maxRequestsPerPrincipal, EvictAfter: o.evictAfter, StreamLinger: o.streamCloseTimeout},
 	}
 	if o.addr == "" {
 		o.addr = "127.0.0.1:0"

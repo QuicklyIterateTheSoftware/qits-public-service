@@ -58,6 +58,10 @@ type Limits struct {
 	// for a waiting one and the window its stall is measured over (default
 	// 10 s). See stalled.
 	EvictAfter time.Duration
+	// StreamLinger is how long a request keeps its place after it ended,
+	// waiting for the service to close its side of the stream (default
+	// 5 s, register's StreamCloseTimeout).
+	StreamLinger time.Duration
 }
 
 func (l *Limits) evictWindow() time.Duration { return orDefault(l.EvictAfter, 10*time.Second) }
@@ -122,6 +126,7 @@ type place struct {
 	prog     progress
 	cancel   context.CancelCauseFunc
 	evicting bool // guarded by slots.mu
+	done     bool // the request ended; the place waits for its stream (guarded by slots.mu)
 }
 
 // errEvicted ends a stalled request to make room for another (see take).
@@ -272,7 +277,7 @@ func (s *slots) victim(sess *routing.Session, maxAll, maxPrincipal, maxSess int,
 	var slowest float64
 	for p := range s.places {
 		switch {
-		case p.evicting, now.Sub(p.start) < window:
+		case p.evicting, p.done, now.Sub(p.start) < window:
 			continue
 		case sessFull && p.sess != sess:
 			continue
@@ -416,6 +421,20 @@ func (h *Handler) streamsFull(sess *routing.Session) {
 		h.log().Warn("too many open streams; answered 503", "event", "refused", "reason", "too-many-open-streams",
 			"session", sess.ID, "serial", sess.Serial)
 	}
+}
+
+// release frees the place of an ended request once its stream is fully
+// closed: the service closed its side, or StreamLinger passed (when yamux
+// drops the stream too). Until then the stream holds memory in yamux, so
+// it holds the place. What the service still sends is read and dropped.
+func (h *Handler) release(p *place, stream net.Conn) {
+	defer h.give(p)
+	h.slots.mu.Lock()
+	p.done = true
+	h.slots.mu.Unlock()
+	_ = stream.Close()
+	_ = stream.SetReadDeadline(time.Now().Add(orDefault(h.StreamLinger, 5*time.Second)))
+	_, _ = io.Copy(io.Discard, stream)
 }
 
 func (h *Handler) give(p *place) {

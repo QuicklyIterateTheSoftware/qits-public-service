@@ -103,7 +103,8 @@ func run(log *slog.Logger) error {
 	reg := &register.Server{Registry: registry, Table: cfg.Claims, TaskID: cfg.TaskID, Log: log,
 		FirstClaimTimeout: cfg.FirstClaimTimeout, MaxSessions: cfg.MaxSessions,
 		MaxSessionsPerPrincipal: cfg.MaxSessionsPerPrincipal,
-		MaxStreams:              2 * cfg.MaxRequests, MaxStreamsPerSession: 2 * cfg.MaxRequestsPerSession}
+		MaxStreams:              2 * cfg.MaxRequests, MaxStreamsPerSession: 2 * cfg.MaxRequestsPerSession,
+		MaxStreamsPerPrincipal: 2 * cfg.MaxRequestsPerPrincipal}
 	log.Info("the claim table handed over at deploy", "version", cfg.Claims.Version, "claims", len(cfg.Claims.Claims))
 
 	counts := &stats.Stats{}

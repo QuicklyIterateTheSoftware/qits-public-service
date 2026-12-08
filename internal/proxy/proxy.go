@@ -133,7 +133,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "503 the service of this path is not connected", http.StatusServiceUnavailable)
 		return
 	}
-	defer h.give(pl)
+	// The place stays taken until the stream is fully closed (see
+	// release), so the caps also bound the streams a service leaves open.
+	defer func() { go h.release(pl, stream) }()
 	forwarded = true
 	w.Header().Del("Connection")
 	// Busy for eviction only now, while it holds a forwarding place.
