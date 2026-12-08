@@ -421,9 +421,10 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		_ = ys.Close()
 		s.guarded(g, sess.ID, sess.Principal, sess.Serial)
 		l := sess.Label()
+		cookies, headers := sess.Dropped()
 		s.log().Info("a claiming session ended", "event", "session-end", "session", sess.ID,
 			"principal", sess.Principal, "instance", l.Instance, "serial", sess.Serial, "service", l.Service,
-			"logLinesSuppressed", c.suppressed)
+			"logLinesSuppressed", c.suppressed, "droppedCookies", cookies, "droppedHeaders", headers)
 	}()
 
 	go func() {

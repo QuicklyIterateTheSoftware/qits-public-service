@@ -55,8 +55,6 @@ type Handler struct {
 	// Limits bound what the forwarded requests hold (limits.go).
 	Limits
 
-	warned sync.Map
-
 	slots slots
 }
 
@@ -356,32 +354,34 @@ func strip(h http.Header) {
 // widen a service worker's scope beyond its prefix, or allow every origin
 // with credentials.
 func (h *Handler) originHeaders(header http.Header, prefix string, sess *routing.Session) {
-	drop := func(name, why string) {
+	drop := func(name string, kind uint32, why string) {
 		if header.Get(name) == "" {
 			return
 		}
 		header.Del(name)
-		if _, seen := h.warned.LoadOrStore(sess.ID+"\x00header\x00"+name, true); !seen {
-			h.log().Warn("dropped a response header that acts on the whole origin",
-				"session", sess.ID, "prefix", prefix, "header", name, "why", why)
+		sess.DroppedHeader()
+		if sess.FirstWarning(kind) {
+			h.log().Warn("dropped a response header that acts on the whole origin; later ones of this session are counted in its session-end line",
+				"session", sess.ID, "serial", sess.Serial, "prefix", prefix, "header", name, "why", why)
 		}
 	}
-	drop("Clear-Site-Data", "it would clear every claimant's storage")
+	drop("Clear-Site-Data", routing.WarnClearSiteData, "it would clear every claimant's storage")
 	// No warning: qits-public sets its own HSTS on every answer.
 	header.Del("Strict-Transport-Security")
 	if v := header.Get("Service-Worker-Allowed"); v != "" && !routing.Covers(prefix, strings.TrimSuffix(strings.TrimSpace(v), "/")) {
-		drop("Service-Worker-Allowed", "its scope reaches outside the claimed prefix")
+		drop("Service-Worker-Allowed", routing.WarnServiceWorker, "its scope reaches outside the claimed prefix")
 	}
 	if strings.TrimSpace(header.Get("Access-Control-Allow-Origin")) == "*" &&
 		strings.EqualFold(strings.TrimSpace(header.Get("Access-Control-Allow-Credentials")), "true") {
-		drop("Access-Control-Allow-Origin", "a wildcard origin with credentials")
+		drop("Access-Control-Allow-Origin", routing.WarnCORS, "a wildcard origin with credentials")
 		header.Del("Access-Control-Allow-Credentials")
 	}
 }
 
 // cookies keeps only the Set-Cookie headers that stay inside the prefix: a
-// Path inside it and no Domain. It drops the others and warns once per
-// session and cookie.
+// Path inside it and no Domain. It drops the others, counts them on the
+// session and warns once per session, naming the first cookie (cut to 64
+// bytes): nothing is kept per name the service chose.
 func (h *Handler) cookies(header http.Header, prefix string, sess *routing.Session) {
 	all := header.Values("Set-Cookie")
 	if len(all) == 0 {
@@ -394,13 +394,22 @@ func (h *Handler) cookies(header http.Header, prefix string, sess *routing.Sessi
 			header.Add("Set-Cookie", line)
 			continue
 		}
-		name := "?"
-		if c != nil {
-			name = c.Name
-		}
-		if _, seen := h.warned.LoadOrStore(sess.ID+"\x00"+name, true); !seen {
-			h.log().Warn("dropped a Set-Cookie outside the claimed prefix; a cookie needs a Path inside the prefix and no Domain",
-				"session", sess.ID, "prefix", prefix, "cookie", name)
+		sess.DroppedCookie()
+		if sess.FirstWarning(routing.WarnCookie) {
+			name := "?"
+			if c != nil {
+				name = cut(c.Name, 64)
+			}
+			h.log().Warn("dropped a Set-Cookie outside the claimed prefix; a cookie needs a Path inside the prefix and no Domain; later ones of this session are counted in its session-end line",
+				"session", sess.ID, "serial", sess.Serial, "prefix", prefix, "cookie", name)
 		}
 	}
+}
+
+// cut shortens v, a value a client or service chose, to n bytes for a log.
+func cut(v string, n int) string {
+	if len(v) > n {
+		return v[:n] + "..."
+	}
+	return v
 }

@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // The refusal reasons of the registration API (contract C3).
@@ -96,6 +97,35 @@ type Session struct {
 
 	labelMu sync.Mutex
 	label   Label
+
+	// What the proxy dropped from this session's answers: a fixed set of
+	// kinds, warned once each (warned), and counted. Nothing is kept per
+	// name the service chose, and it all goes with the session.
+	warned         atomic.Uint32
+	droppedCookies atomic.Int64
+	droppedHeaders atomic.Int64
+}
+
+// The kinds of a session's first warning.
+const (
+	WarnCookie uint32 = 1 << iota
+	WarnClearSiteData
+	WarnServiceWorker
+	WarnCORS
+)
+
+// FirstWarning tells whether the warning of kind is the session's first.
+func (s *Session) FirstWarning(kind uint32) bool {
+	return s.warned.Or(kind)&kind == 0
+}
+
+// DroppedCookie and DroppedHeader count what the proxy dropped.
+func (s *Session) DroppedCookie() { s.droppedCookies.Add(1) }
+func (s *Session) DroppedHeader() { s.droppedHeaders.Add(1) }
+
+// Dropped returns the counts, for the session's end.
+func (s *Session) Dropped() (cookies, headers int64) {
+	return s.droppedCookies.Load(), s.droppedHeaders.Load()
 }
 
 // Label is what the latest claim of a session said about itself, for logs.

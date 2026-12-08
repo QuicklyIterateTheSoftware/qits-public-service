@@ -1043,17 +1043,25 @@ func TestSessionsAreCapped(t *testing.T) {
 		m, err := c.Claim(prefix)
 		return err == nil && m.Op == "claimed"
 	}
-	a1, a2, a3 := e.dial(t, "qits-githost-goservice"), e.dial(t, "qits-githost-goservice"), e.dial(t, "qits-githost-goservice")
-	if !claimed(a1, "/githost/public") || !claimed(a2, "/githost/public") {
-		t.Fatal("the first two sessions of a principal were refused")
+	// One after the other: the server reserves a session place when it
+	// serves the connection, which may come after the next dial returns.
+	a1 := e.dial(t, "qits-githost-goservice")
+	if !claimed(a1, "/githost/public") {
+		t.Fatal("the first session of a principal was refused")
 	}
+	a2 := e.dial(t, "qits-githost-goservice")
+	if !claimed(a2, "/githost/public") {
+		t.Fatal("the second session of a principal was refused")
+	}
+	a3 := e.dial(t, "qits-githost-goservice")
 	if claimed(a3, "/githost/public") || !closes(a3, 3*time.Second) {
 		t.Fatal("a third session of one principal was taken")
 	}
-	b1, b2 := e.dial(t, "qits-onboarding-service"), e.dial(t, "qits-onboarding-service")
+	b1 := e.dial(t, "qits-onboarding-service")
 	if !claimed(b1, "/onboarding/api/redeem") {
 		t.Fatal("another principal's first session was refused")
 	}
+	b2 := e.dial(t, "qits-onboarding-service")
 	if claimed(b2, "/onboarding/api/redeem") || !closes(b2, 3*time.Second) {
 		t.Fatal("a session past the total cap was taken")
 	}

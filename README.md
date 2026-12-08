@@ -199,8 +199,10 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   Added: `X-Forwarded-Proto: https`, `X-Forwarded-Host: <QITS_PUBLIC_HOST>`,
   `X-Qits-Public-Prefix: <prefix>`, `Forwarded: for="_hidden";proto=https`: the client's
   address is not passed on.
-- `Set-Cookie` passes only with a `Path` inside the prefix and no `Domain`; others are dropped with a
-  WARN.
+- `Set-Cookie` passes only with a `Path` inside the prefix and no `Domain`; others are dropped.
+  The first dropped cookie of a session and the first of each dropped origin header are logged
+  (WARN, a cookie name cut to 64 bytes); the rest are counted in the session's `session-end` line
+  (`droppedCookies`, `droppedHeaders`). Nothing is kept per name a service chose.
 - Every public answer carries `Content-Security-Policy: frame-ancestors 'none'`, beside any policy
   the service sends, and qits-public's own `Strict-Transport-Security: max-age=31536000`.
 - Response headers that act on the whole origin are dropped, because every claimant shares it:
