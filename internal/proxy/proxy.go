@@ -150,9 +150,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// WebSocket is not cut by it.
 	_ = rc.SetReadDeadline(time.Time{})
 	if r.Body != nil && r.Body != http.NoBody {
-		r.Body = &meteredBody{ReadCloser: r.Body, rc: rc, m: h.meter(end), moved: &pl.moved}
+		r.Body = &meteredBody{ReadCloser: r.Body, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}
 	}
-	h.forward(&meteredWriter{ResponseWriter: w, rc: rc, m: h.meter(end), moved: &pl.moved}, r, prefix, sess, stream)
+	h.forward(&meteredWriter{ResponseWriter: w, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}, r, prefix, sess, stream)
 }
 
 func (h *Handler) retryAfter() string {

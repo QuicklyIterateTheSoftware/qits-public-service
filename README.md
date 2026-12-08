@@ -87,7 +87,7 @@ ruling of 2026-12-08). Every line has `event` where an operator needs to find it
 | `refused` | WARN | a registration is closed before yamux, or a session ends with no claim or by the frame guard | `reason` (`bad-identity`, `too-many-sessions`, `too-many-sessions-of-principal`, `no-claim`, `ping-flood`, `stream-opened`), `principal`, `serial` |
 | `refused` | INFO, limited per address | a registration handshake fails | `reason: handshake`, `remote`, `error` |
 | `release` | INFO | a service releases its prefixes | `principal`, `instance`, `serial` |
-| `evicted` | WARN, at most once per 10 s | a running request is ended to make room (see Memory limits) | `reason: slowest-request`, `principal`, `session`, `age`, `bytes`, `for`, `running` |
+| `evicted` | WARN, at most once per 10 s | a request stalled on its client is ended to make room (see Memory limits) | `reason: stalled`, `principal`, `session`, `age`, `for`, `running` |
 | `session-end` | INFO | a session ends | `principal`, `instance`, `serial`, `service` |
 | `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one), `handshakesShed`, `handshakesTooLarge`, `requestsEvicted`, `connectionsEvicted`, `connectionsRefused`, `requestsRefusedFull` (the memory limits below) |
 
@@ -249,14 +249,19 @@ worst case fits it:
 - Forwarded requests at once: 64 in all, 32 per application (always below the total), 16 per
   claiming session, 16 per client address. A request past a cap waits up to 2 s for a place, with
   at most 64 waiting, then answers 503 with `Retry-After`. While it waits it may end one running
-  request that is older than 10 s, the one that moved the fewest bytes per second: of its own
-  session or application when that is full, or, when all places are taken and its application
-  holds less than its share (64 over the applications holding places), of the application that
-  holds the most. The ended request answers 503 with `Retry-After` if its answer had not started
-  (logged `evicted`, `slowest-request`, at most once per 10 s; counted `requestsEvicted`). So slow
-  clients cannot hold a service's places, and no application holds more than its share while
-  another waits. A new request ends at most one older request, so a flood cannot cut fresh ones;
-  under load an idle long-poll or a server-sent events stream is the first to go, and its client
+  request, and only one **stalled on its client**: over the last 10 s it spent at least half the
+  time waiting inside a read of its request body or a write of its answer, and moved less than
+  8 KiB/s (8 times the minimum rate). A request whose client keeps up 8 KiB/s, an
+  idle server-sent events stream and a WebSocket are never ended. The stalled request must hold a
+  place the waiter can then take: in its session when the session is full, in its application when
+  that is full; when only the total is full, in the waiter's own application, or in an application
+  above its share (64 over the applications holding places) while the waiter's is below it. A
+  waiter blocked by its own client address's cap ends nothing. At most one request is ended per
+  100 ms, and per second for the waiters of one client address. The ended request answers 503 with
+  `Retry-After` if its answer had not started (logged `evicted`, `stalled`, at most once per 10 s;
+  counted `requestsEvicted`). So slow uploads cannot hold a service's places, no application holds
+  more than its share of stalled places while another waits, and a flood of new requests cannot
+  end a healthy one; its client
   connects again. Each forwarded request can hold yamux's smallest receive window, 256 KiB.
 - A service's response headers: at most 64 KiB, else 502; they must arrive within 60 s of the
   request, else 504. (Go's transport alone takes 10 MiB and waits for ever.)

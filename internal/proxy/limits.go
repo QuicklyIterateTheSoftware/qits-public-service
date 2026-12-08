@@ -5,10 +5,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"qits.wohlben.eu/qits-public-service/internal/routing"
@@ -53,16 +53,26 @@ type Limits struct {
 	// MaxStreamsPerPrincipal caps the requests of one application (default
 	// half of MaxStreams); it is below MaxStreams.
 	MaxStreamsPerPrincipal int
-	// EvictAfter is the age from which a running request may be ended for
-	// a new one (default 10 s).
+	// EvictAfter is both the age from which a stalled request may be ended
+	// for a waiting one and the window its stall is measured over (default
+	// 10 s). See stalled.
 	EvictAfter time.Duration
 }
+
+func (l *Limits) evictWindow() time.Duration { return orDefault(l.EvictAfter, 10*time.Second) }
 
 func (l *Limits) maxDuration() time.Duration { return orDefault(l.MaxDuration, 5*time.Minute) }
 
 func orDefault(d, def time.Duration) time.Duration {
 	if d > 0 {
 		return d
+	}
+	return def
+}
+
+func orDefaultInt64(n, def int64) int64 {
+	if n > 0 {
+		return n
 	}
 	return def
 }
@@ -98,7 +108,9 @@ type slots struct {
 	places       map[*place]bool
 	freed        chan struct{} // closed and replaced when a place frees
 	lastWarn     time.Time
-	lastEvict    time.Time
+	lastEvict    time.Time            // the last evicted line
+	lastEvicted  time.Time            // the last eviction
+	evictedFor   map[string]time.Time // the last eviction per waiter address
 }
 
 // place is one forwarded request's hold on a forwarding place.
@@ -106,34 +118,42 @@ type place struct {
 	sess     *routing.Session
 	source   string
 	start    time.Time
-	moved    atomic.Int64 // body bytes, both ways
+	prog     progress
 	cancel   context.CancelCauseFunc
 	evicting bool // guarded by slots.mu
 }
 
-// errEvicted ends a request to make room for another (see take).
-var errEvicted = errors.New("ended to make room: the slowest request of an application past its share")
+// errEvicted ends a stalled request to make room for another (see take).
+var errEvicted = errors.New("ended to make room: the request stalled on its client")
+
+// The eviction's rate limits: at most one request ended per evictEvery in
+// all, and per evictEveryPerSource for the waiters of one client address.
+const (
+	evictEvery          = 100 * time.Millisecond
+	evictEveryPerSource = time.Second
+)
 
 // take reserves a forwarding place on sess for source, waiting up to
 // QueueWait, or reports false. cancel ends the request if it is evicted.
 //
-// When a place is not free, the waiting request ends at most one running
-// request, older than EvictAfter, the one that moved the fewest bytes per
-// second:
-//   - of its own session, when the session is full;
-//   - of its own application, when the application is full;
-//   - of the application holding the most places, when all places are
-//     taken, the requesting application holds less than its share (all
-//     places over the applications holding any) and the other more.
-//
-// So slow clients cannot hold a service's places, and no application holds
-// more than its share while another waits. A new request cuts only one
-// older request, so a flood cannot cut fresh ones.
+// When no place is free, the waiting request may end ONE running request,
+// and only one that is stalled on its own client (see stalled): a request
+// that moves its bytes, an idle server-sent events stream or a WebSocket is
+// never ended. The stalled request must hold a place that the waiter can
+// then take, so it must be in every scope that blocks the waiter: the same
+// session when the session is full, the same application when that is full;
+// when only the total is full, it is in the waiter's own application, or in
+// an application above its share while the waiter's is below its share
+// (the share is all places over the applications holding any). A waiter
+// blocked by its own client address's cap ends nothing. Evictions are rate
+// limited in all and per waiter address.
 func (h *Handler) take(ctx context.Context, sess *routing.Session, source string, cancel context.CancelCauseFunc) (*place, bool) {
 	maxAll := orDefaultInt(h.MaxStreams, 64)
 	maxSess := orDefaultInt(h.MaxStreamsPerSession, 16)
 	maxSource := orDefaultInt(h.MaxStreamsPerSource, 16)
 	maxPrincipal := orDefaultInt(h.MaxStreamsPerPrincipal, max(1, maxAll/2))
+	window := h.evictWindow()
+	floor := 8 * orDefaultInt64(h.MinRate, 1024)
 	s := &h.slots
 	var timer *time.Timer
 	defer func() {
@@ -147,10 +167,12 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, source string
 		if s.perSess == nil {
 			s.perSess, s.perSource = map[*routing.Session]int{}, map[string]int{}
 			s.perPrincipal, s.places = map[string]int{}, map[*place]bool{}
+			s.evictedFor = map[string]time.Time{}
 		}
-		if s.running < maxAll && s.perSess[sess] < maxSess && s.perPrincipal[sess.Principal] < maxPrincipal &&
-			(source == "" || s.perSource[source] < maxSource) {
+		sourceFull := source != "" && s.perSource[source] >= maxSource
+		if s.running < maxAll && s.perSess[sess] < maxSess && s.perPrincipal[sess.Principal] < maxPrincipal && !sourceFull {
 			pl := &place{sess: sess, source: source, start: time.Now(), cancel: cancel}
+			pl.prog.last = pl.start
 			s.places[pl] = true
 			s.running++
 			s.perSess[sess]++
@@ -175,9 +197,14 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, source string
 			timer = time.NewTimer(orDefault(h.QueueWait, 2*time.Second))
 		}
 		var victim *place
-		if !evicted {
-			if victim = s.victim(sess, maxAll, maxPrincipal, maxSess, orDefault(h.EvictAfter, 10*time.Second)); victim != nil {
+		if !evicted && !sourceFull && s.mayEvict(source, time.Now()) {
+			if victim = s.victim(sess, maxAll, maxPrincipal, maxSess, window, floor); victim != nil {
 				victim.evicting, evicted = true, true
+				now := time.Now()
+				s.lastEvicted = now
+				if source != "" {
+					s.evictedFor[source] = now
+				}
 			}
 		}
 		if s.freed == nil {
@@ -205,46 +232,57 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, source string
 	}
 }
 
-// victim picks the request to end for a request of sess (see take), or
-// nil. The caller holds mu.
-func (s *slots) victim(sess *routing.Session, maxAll, maxPrincipal, maxSess int, evictAfter time.Duration) *place {
-	var in func(*place) bool
-	switch principal := sess.Principal; {
-	case s.perSess[sess] >= maxSess:
-		in = func(p *place) bool { return p.sess == sess }
-	case s.perPrincipal[principal] >= maxPrincipal:
-		in = func(p *place) bool { return p.sess.Principal == principal }
-	case s.running >= maxAll:
+// mayEvict tells whether the rate limits allow an eviction now for a
+// waiter from source. The caller holds mu.
+func (s *slots) mayEvict(source string, now time.Time) bool {
+	if now.Sub(s.lastEvicted) < evictEvery {
+		return false
+	}
+	if source != "" && now.Sub(s.evictedFor[source]) < evictEveryPerSource {
+		return false
+	}
+	if len(s.evictedFor) > 4096 {
+		for k, t := range s.evictedFor {
+			if now.Sub(t) >= evictEveryPerSource {
+				delete(s.evictedFor, k)
+			}
+		}
+	}
+	return true
+}
+
+// victim picks the stalled request whose place the waiter of sess can take
+// (see take), or nil. The caller holds mu.
+func (s *slots) victim(sess *routing.Session, maxAll, maxPrincipal, maxSess int, window time.Duration, floor int64) *place {
+	principal := sess.Principal
+	sessFull := s.perSess[sess] >= maxSess
+	principalFull := s.perPrincipal[principal] >= maxPrincipal
+	allFull := s.running >= maxAll
+	share := 0
+	if allFull {
 		holders := len(s.perPrincipal)
 		if s.perPrincipal[principal] == 0 {
 			holders++
 		}
-		share := max(1, maxAll/holders)
-		if s.perPrincipal[principal] >= share {
-			return nil
-		}
-		most, top := 0, ""
-		for q, n := range s.perPrincipal {
-			if n > most {
-				most, top = n, q
-			}
-		}
-		if most <= share {
-			return nil
-		}
-		in = func(p *place) bool { return p.sess.Principal == top }
-	default:
-		return nil // a per-source cap: no request of another client is ended for it
+		share = max(1, maxAll/holders)
 	}
 	now := time.Now()
 	var pick *place
 	var slowest float64
 	for p := range s.places {
-		age := now.Sub(p.start)
-		if p.evicting || age < evictAfter || !in(p) {
+		switch {
+		case p.evicting, now.Sub(p.start) < window:
+			continue
+		case sessFull && p.sess != sess:
+			continue
+		case principalFull && p.sess.Principal != principal:
+			continue
+		case allFull && p.sess.Principal != principal &&
+			(s.perPrincipal[principal] >= share || s.perPrincipal[p.sess.Principal] <= share):
 			continue
 		}
-		if rate := float64(p.moved.Load()) / age.Seconds(); pick == nil || rate < slowest {
+		rate, stalled := p.prog.stalled(now, window, floor)
+		if stalled && (pick == nil || rate < slowest) {
 			pick, slowest = p, rate
 		}
 	}
@@ -264,10 +302,68 @@ func (h *Handler) evict(victim *place, waiting *routing.Session) {
 	running := s.running
 	s.mu.Unlock()
 	if warn {
-		h.log().Warn("ended the slowest request to make room", "event", "evicted", "reason", "slowest-request",
+		h.log().Warn("ended a request stalled on its client to make room", "event", "evicted", "reason", "stalled",
 			"principal", victim.sess.Principal, "session", victim.sess.ID, "age", time.Since(victim.start).Round(time.Millisecond).String(),
-			"bytes", victim.moved.Load(), "for", waiting.Principal, "running", running)
+			"for", waiting.Principal, "running", running)
 	}
+}
+
+// progress follows how a request's transfers with its client go, over a
+// sliding window (exponential decay with the window as time constant): the
+// time spent waiting for the client inside a read of the request body or a
+// write of the response, and the bytes moved. Time between transfers (a
+// service that has nothing to send yet, an idle event stream) is no
+// waiting. A WebSocket after its upgrade is not followed and never stalls.
+type progress struct {
+	mu      sync.Mutex
+	last    time.Time
+	wait    float64 // seconds, decayed
+	bytes   float64 // decayed
+	blocked time.Time
+}
+
+func (p *progress) decay(now time.Time, window time.Duration) {
+	if dt := now.Sub(p.last); dt > 0 {
+		f := math.Exp(-dt.Seconds() / window.Seconds())
+		p.wait *= f
+		p.bytes *= f
+		p.last = now
+	}
+}
+
+// begin marks a transfer that waits for the client.
+func (p *progress) begin(now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.blocked = now
+}
+
+// end books the transfer begun last: its wait and its bytes.
+func (p *progress) end(now time.Time, n int, window time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.decay(now, window)
+	if !p.blocked.IsZero() {
+		p.wait += now.Sub(p.blocked).Seconds()
+		p.blocked = time.Time{}
+	}
+	p.bytes += float64(n)
+}
+
+// stalled tells whether the request spent at least half the window waiting
+// for its client and moved less than floor bytes per second meanwhile, and
+// its rate. A request that moves its bytes, however slowly its client
+// reads, and one that is idle, are not stalled.
+func (p *progress) stalled(now time.Time, window time.Duration, floor int64) (float64, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.decay(now, window)
+	wait := p.wait
+	if !p.blocked.IsZero() {
+		wait += now.Sub(p.blocked).Seconds()
+	}
+	rate := p.bytes / window.Seconds()
+	return rate, wait >= window.Seconds()/2 && rate < float64(floor)
 }
 
 func (h *Handler) refused(sess *routing.Session, maxAll, maxSess, maxSource int) {
@@ -379,9 +475,10 @@ func (m *meter) moved(n int, took time.Duration) {
 // meteredBody holds a request body's reads to the meter.
 type meteredBody struct {
 	io.ReadCloser
-	rc    *http.ResponseController
-	m     *meter
-	moved *atomic.Int64
+	rc     *http.ResponseController
+	m      *meter
+	prog   *progress
+	window time.Duration
 }
 
 func (b *meteredBody) Read(p []byte) (int, error) {
@@ -391,10 +488,11 @@ func (b *meteredBody) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	_ = b.rc.SetReadDeadline(d)
+	b.prog.begin(now)
 	n, err := b.ReadCloser.Read(p)
+	b.prog.end(time.Now(), n, b.window)
 	_ = b.rc.SetReadDeadline(time.Time{})
 	b.m.moved(n, time.Since(now))
-	b.moved.Add(int64(n))
 	return n, err
 }
 
@@ -403,9 +501,10 @@ func (b *meteredBody) Read(p []byte) (int, error) {
 // request's context ends it at MaxDuration.
 type meteredWriter struct {
 	http.ResponseWriter
-	rc    *http.ResponseController
-	m     *meter
-	moved *atomic.Int64
+	rc     *http.ResponseController
+	m      *meter
+	prog   *progress
+	window time.Duration
 }
 
 func (w *meteredWriter) Write(p []byte) (int, error) {
@@ -415,10 +514,11 @@ func (w *meteredWriter) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	_ = w.rc.SetWriteDeadline(d)
+	w.prog.begin(now)
 	n, err := w.ResponseWriter.Write(p)
+	w.prog.end(time.Now(), n, w.window)
 	_ = w.rc.SetWriteDeadline(time.Time{})
 	w.m.moved(n, time.Since(now))
-	w.moved.Add(int64(n))
 	return n, err
 }
 
@@ -431,7 +531,9 @@ func (w *meteredWriter) FlushError() error {
 		return err
 	}
 	_ = w.rc.SetWriteDeadline(d)
+	w.prog.begin(now)
 	err = w.rc.Flush()
+	w.prog.end(time.Now(), 0, w.window)
 	_ = w.rc.SetWriteDeadline(time.Time{})
 	w.m.moved(0, time.Since(now))
 	return err

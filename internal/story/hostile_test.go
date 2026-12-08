@@ -332,7 +332,8 @@ func (e *env) trickle(t *testing.T, path string) {
 
 // Slow uploads that keep just above the minimum rate held every place of a
 // service for up to 5 minutes. When the service's places are full, a new
-// request ends the slowest running one that is older than evictAfter.
+// request ends one that is stalled on its client: waiting for it most of
+// the window and moving less than 8 times the minimum rate.
 func TestSlowUploadsDoNotHoldEveryPlaceOfAService(t *testing.T) {
 	lines := &logLines{}
 	e := start(t, options{maxRequests: 4, maxPerSession: 2, maxRequestsPerPrincipal: 2, queueWait: time.Second,
@@ -357,27 +358,38 @@ func TestSlowUploadsDoNotHoldEveryPlaceOfAService(t *testing.T) {
 	if res, _ := e.get(t, "/githost/public/x", nil); res.StatusCode != http.StatusNoContent {
 		t.Fatalf("a normal request answered %d while slow uploads held the places", res.StatusCode)
 	}
-	if !waitEvent(lines, "evicted", "slowest-request", time.Second) {
+	if !waitEvent(lines, "evicted", "stalled", time.Second) {
 		t.Fatalf("no evicted line: %v", lines.events("evicted"))
 	}
 }
 
 // One application holds at most its share of the forwarding places. When
-// all are taken, a request of an application below its share ends the
-// slowest request of the application above its share.
+// all are taken, a request of an application below its share ends a
+// stalled request of the application above its share.
 func TestAnApplicationHoldsAtMostItsShare(t *testing.T) {
-	e := start(t, options{maxRequests: 4, maxPerSession: 3, maxRequestsPerPrincipal: 3, queueWait: time.Second,
+	e := start(t, options{maxRequests: 4, maxPerSession: 3, maxRequestsPerPrincipal: 3, queueWait: 2 * time.Second,
 		evictAfter: 300 * time.Millisecond})
-	ba := &blocker{release: make(chan struct{})}
-	bb := &blocker{release: make(chan struct{})}
-	defer close(ba.release)
-	defer close(bb.release)
+	var upA atomic.Int32
 	a := e.dial(t, "qits-githost-goservice")
-	a.Serve(ba)
+	a.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upA.Add(1)
+		defer upA.Add(-1)
+		_, _ = io.Copy(io.Discard, r.Body)
+	}))
 	mustClaim(t, a, "/githost/public")
+	bb := &blocker{release: make(chan struct{})}
+	defer close(bb.release)
 	b := e.dial(t, "qits-onboarding-service")
 	b.Serve(bb)
 	mustClaim(t, b, "/onboarding/api/redeem")
+	for range 3 {
+		e.trickle(t, "/githost/public/up")
+	}
+	for end := time.Now().Add(3 * time.Second); upA.Load() < 3; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the uploads did not start")
+		}
+	}
 	client := &http.Client{Transport: e.public.Transport, Timeout: 10 * time.Second}
 	get := func(path string) {
 		go func() {
@@ -386,19 +398,136 @@ func TestAnApplicationHoldsAtMostItsShare(t *testing.T) {
 			}
 		}()
 	}
-	for range 3 {
-		get("/githost/public/x")
-	}
-	ba.until(t, 3)
 	get("/onboarding/api/redeem")
 	bb.until(t, 1)
-	time.Sleep(400 * time.Millisecond)
+	time.Sleep(600 * time.Millisecond)
 	get("/onboarding/api/redeem")
 	end := time.Now().Add(3 * time.Second)
 	for bb.running.Load() < 2 {
 		if time.Now().After(end) {
-			t.Fatal("an application below its share got no place while another held three of four")
+			t.Fatal("an application below its share got no place while another held three of four, stalled")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if n := upA.Load(); n != 2 {
+		t.Fatalf("%d uploads of the application above its share run, want 2", n)
+	}
+}
+
+// A flood of requests cannot end a request that moves its bytes: a download
+// its client reads slowly but steadily, and a server-sent events stream that
+// waits for its next event. Both hold every place of the service while the
+// flood answers 503.
+func TestAFloodCannotEndHealthyRequests(t *testing.T) {
+	lines := &logLines{}
+	// The window is 2 s here (10 s live): long against one 32 KiB write of
+	// the download, as 10 s is against a write to a client at the floor.
+	e := start(t, options{maxRequests: 4, maxPerSession: 2, maxRequestsPerPrincipal: 2, queueWait: 100 * time.Millisecond,
+		evictAfter: 2 * time.Second, log: slog.New(slog.NewJSONHandler(lines, nil))})
+	svc := e.dial(t, "qits-githost-goservice")
+	mustClaim(t, svc, "/githost/public")
+	late := make(chan struct{})
+	const size = 8 << 20
+	svc.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/githost/public/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: first\n\n")
+			w.(http.Flusher).Flush()
+			<-late
+			_, _ = io.WriteString(w, "data: late\n\n")
+		case "/githost/public/download":
+			w.Header().Set("Content-Length", fmt.Sprint(size))
+			chunk := make([]byte, 32<<10)
+			for sent := 0; sent < size; sent += len(chunk) {
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+			}
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: e.public.Transport.(*http.Transport).TLSClientConfig,
+		DisableKeepAlives: true}}
+	events, err := client.Get(e.publicURL + "/githost/public/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer events.Body.Close()
+	download, err := client.Get(e.publicURL + "/githost/public/download")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer download.Body.Close()
+	// The download's client reads 64 KiB/s, well above the floor but far
+	// below what the service sends, so the writes wait for it.
+	read := 0
+	slowRead := func(d time.Duration) {
+		buf := make([]byte, 6<<10)
+		for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+			n, err := download.Body.Read(buf)
+			read += n
+			if err != nil {
+				t.Fatalf("the download ended after %d bytes: %v", read, err)
+			}
+		}
+	}
+	slowRead(2500 * time.Millisecond)
+	floodDone := make(chan []int)
+	go func() {
+		var codes []int
+		for range 20 {
+			codes = append(codes, e.getFrom("127.0.0.1", "/githost/public/x"))
+			time.Sleep(50 * time.Millisecond)
+		}
+		floodDone <- codes
+	}()
+	slowRead(2 * time.Second)
+	for _, c := range <-floodDone {
+		if c != http.StatusServiceUnavailable {
+			t.Fatalf("a flood request answered %d while both places were held", c)
+		}
+	}
+	close(late)
+	sse, _ := io.ReadAll(events.Body)
+	if !strings.Contains(string(sse), "data: late") {
+		t.Fatalf("the event stream was cut: %q", sse)
+	}
+	rest, err := io.Copy(io.Discard, download.Body)
+	if err != nil || read+int(rest) != size {
+		t.Fatalf("the download was cut: %d of %d bytes, %v", read+int(rest), size, err)
+	}
+	if ev := lines.events("evicted"); len(ev) != 0 {
+		t.Fatalf("healthy requests were evicted: %v", ev)
+	}
+}
+
+// A waiter blocked by its own client address's cap ends nothing, not even
+// a stalled request of that address.
+func TestAWaiterOverItsOwnCapEndsNothing(t *testing.T) {
+	lines := &logLines{}
+	e := start(t, options{maxRequests: 4, maxPerSession: 2, maxRequestsPerPrincipal: 2, maxPerSource: 1,
+		queueWait: time.Second, evictAfter: 300 * time.Millisecond, log: slog.New(slog.NewJSONHandler(lines, nil))})
+	svc := e.dial(t, "qits-githost-goservice")
+	mustClaim(t, svc, "/githost/public")
+	var running atomic.Int32
+	svc.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		running.Add(1)
+		defer running.Add(-1)
+		_, _ = io.Copy(io.Discard, r.Body)
+	}))
+	e.trickle(t, "/githost/public/up")
+	for end := time.Now().Add(3 * time.Second); running.Load() < 1; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the upload did not start")
+		}
+	}
+	time.Sleep(600 * time.Millisecond)
+	if c := e.getFrom("127.0.0.1", "/githost/public/x"); c != http.StatusServiceUnavailable {
+		t.Fatalf("a request over its address's cap answered %d", c)
+	}
+	if ev := lines.events("evicted"); len(ev) != 0 || running.Load() != 1 {
+		t.Fatalf("a waiter over its own cap ended a request: %v", ev)
 	}
 }
