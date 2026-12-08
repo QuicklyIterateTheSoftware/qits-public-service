@@ -63,10 +63,8 @@ EXPOSE 8080 8443
 RUN setcap cap_net_admin+ep /work/qits-public
 USER 1001:1001
 
-# CLIENT ADDRESSES: the deployment publishes in swarm's ingress mode (`publish_mode: ingress` in
-# .config/qits/deployments.yml), so every client shows the routing mesh's address, never its own
-# (qits-2797). A per-source cap would be one cap on everyone, so it is switched off here, where the
-# publish mode is decided; deployment_test.go keeps the two in step. Without this value the
-# per-source caps apply.
-ENV QITS_PUBLIC_CLIENT_ADDRESSES=shared-ingress
+# CLIENT ADDRESSES: the deployment publishes in host mode (`publish_mode: host` in
+# .config/qits/deployments.yml), so every client shows its own address and the per-source caps
+# apply (QITS_PUBLIC_CLIENT_ADDRESSES defaults to `own`). Only a deployment in swarm's ingress mode
+# would set `shared-ingress`; deployment_test.go keeps the two in step.
 ENTRYPOINT ["/work/qits-public"]

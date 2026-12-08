@@ -13,8 +13,8 @@ compromise of the public host reaches no private service.
 ## No connection out
 
 `exposure: isolated` puts qits-public on no overlay network, but that alone blocks nothing: a task
-that publishes a port is on swarm's `ingress` network and on `docker_gwbridge`, and both route out
-through the host. So the service locks itself (qits-3523):
+that publishes a port is on a bridge (`docker_gwbridge`; in ingress mode also swarm's `ingress`
+network), and it routes out through the host. So the service locks itself (qits-3523):
 
 1. The image runs as user and group 1001, never root. The binary carries one file capability,
    `cap_net_admin+ep`, and the deployment grants it with `cap_add: NET_ADMIN` (without the grant the
@@ -58,7 +58,7 @@ the same container reached all of them.
 
 | Port | What | Reachable from |
 |---|---|---|
-| 8443 | The public port: TLS, HTTP/2 and HTTP/1.1 for the public; with ALPN `qits-public/1`, the registration of a claiming service. | The internet, through swarm's routing mesh on the published port `443`. |
+| 8443 | The public port: TLS, HTTP/2 and HTTP/1.1 for the public; with ALPN `qits-public/1`, the registration of a claiming service. | The internet, on the node's port `443` (host mode). |
 | 8080 | Plain HTTP: `/q/health`, `/q/health/live`, `/q/health/ready`. | The container itself (the swarm health check is a curl on localhost). Not published. |
 
 Readiness is UP when the public certificate is held. The claim table and the trust anchors are read
@@ -135,10 +135,8 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   (logged `refused`, `too-many-sessions-of-principal` or `too-many-sessions`). A session that has no
   granted claim 10 s after it opened (`QITS_PUBLIC_FIRST_CLAIM_TIMEOUT`) ends (`no-claim`).
 - Bad registrations cannot lock out valid ones. Nothing is refused for a source address or a count
-  of failures: behind swarm's ingress every client shows the mesh's address (qits-2797), so such a
-  limit would let anyone on the internet stop every registration. Host-mode publishing would show
-  the real address, but two tasks cannot hold a host port at once, so it would make every
-  qits-public release stop-first and dark; ingress mode stays. What bounds the CPU instead: at most
+  of failures: the claiming services of one node all dial from that node's address, so such a
+  limit would let anyone on the internet stop every registration. What bounds the CPU instead: at most
   64 certificate checks run at once (`QITS_PUBLIC_MAX_REGISTERING`). A check takes its slot only
   once the client's certificate has arrived and frees it when the check returns, so a client that
   stalls after its ClientHello holds no slot: it costs a goroutine and a socket. A registration must
@@ -182,9 +180,9 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
 - `release`: qits-public sends no new request to the session; running ones finish. The service then
   drains and closes the session. Note: closing a yamux session resets its streams, so a service
   must not let `http.Server.Shutdown` close the session before the drain.
-- `goaway`: this task stops. The service dials the public name again at once, and the routing mesh
-  sends it to the task that replaces this one; a claim on the stopping task is refused as
-  `draining`. The old session keeps carrying the requests that run on it until the task ends it.
+- `goaway`: this task stops. The service dials the public name again; a claim on the stopping
+  task is refused as `draining`, and the client library dials again with backoff (0.5 s doubling to
+  30 s) until the task that replaces this one answers (the release is stop-first). The old session keeps carrying the requests that run on it until the task ends it.
 
 ## Forwarding (contract C4)
 
@@ -199,8 +197,8 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   every header whose name holds `_` (some servers read `X_Qits_User` as `X-Qits-User`), and every
   request trailer.
   Added: `X-Forwarded-Proto: https`, `X-Forwarded-Host: <QITS_PUBLIC_HOST>`,
-  `X-Qits-Public-Prefix: <prefix>`, `Forwarded: for="_swarm-ingress";proto=https`. The client
-  address is swarm's ingress address (qits-2797).
+  `X-Qits-Public-Prefix: <prefix>`, `Forwarded: for="_hidden";proto=https`: the client's
+  address is not passed on.
 - `Set-Cookie` passes only with a `Path` inside the prefix and no `Domain`; others are dropped with a
   WARN.
 - Every public answer carries `Content-Security-Policy: frame-ancestors 'none'`, beside any policy
@@ -215,7 +213,10 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   30 s a new task holds such a request for up to 10 s first, so a qits-public redeploy loses nothing
   while the services connect to the new task.
 - On SIGTERM qits-public says `goaway` to every session, stops taking connections, and lets the
-  running public requests finish for up to 110 s, then ends the sessions.
+  running public requests finish for up to 10 s, then ends the sessions.
+- A release is stop-first and dark (host port, one binder): the drain (0 to 10 s) plus about 2 to
+  5 s for the new task to start and lock its egress. Then the hold above covers the services that
+  dial again.
 
 ## The public certificate
 
@@ -272,7 +273,8 @@ worst case fits it:
   after the whole request body, or inside a read of the answer's body). A request whose client
   keeps up 8 KiB/s, a long poll, an idle server-sent events stream and a WebSocket are never
   ended. Of the requests that may be ended, one stalled on its client goes before one of the
-  fallback; then one of an application above its share; then the oldest. The stalled request must hold a
+  fallback; then one of an application, and of a client address, above its share; then the
+  oldest. A full waiting queue answers 503 at once only when no stalled request can be ended. The stalled request must hold a
   place the waiter can then take: in its session when the session is full, in its application when
   that is full; when only the total is full, in the waiter's own application, or in an application
   above its share (64 over the applications holding places) while the waiter's is below it. A
@@ -290,13 +292,11 @@ worst case fits it:
   requests at once (64); one more answers 503 with `Retry-After` at once.
 
 **Client addresses.** A per-address cap counts an IPv4 address (also written IPv4-mapped) by
-itself and an IPv6 address by its /64. But the service publishes in swarm's ingress mode
-(`publish_mode: ingress`), so every client shows the address of the routing mesh, not its own
-(qits-2797): the real client address is not visible, and a per-address cap would be one cap on
-everyone. So the image sets `QITS_PUBLIC_CLIENT_ADDRESSES=shared-ingress`, and in this deployment
-**the per-address caps are inactive**. Idle eviction, the timeouts, the rate and duration limits and
-the total caps carry the protection. The setting is explicit: without it, or with `own`, the
-per-address caps apply; `deployment_test.go` keeps it in step with the publish mode.
+itself and an IPv6 address by its /64. The service publishes in host mode (`publish_mode: host`),
+so every client shows its own address and the per-address caps act (`QITS_PUBLIC_CLIENT_ADDRESSES`
+is `own` by default). Swarm's ingress mode would show every client as the routing mesh's address
+(qits-2797); only such a deployment may set `shared-ingress`, which turns the per-address caps off.
+`deployment_test.go` keeps the setting in step with the publish mode.
 
 `internal/config` `Budget` adds up the worst case of every limit (~231 MiB with the defaults). At
 start the service reads the container's memory from its cgroup, sets the Go heap's soft limit to
@@ -321,7 +321,7 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_TLS_RELOAD_INTERVAL` | `1m` | How often the certificate files are checked. |
 | `QITS_PUBLIC_CLAIM_TABLE` | required, set by the deployer | The claim table, JSON of contract C2. |
 | `QITS_TRUST_ANCHORS` | required, set by the deployer | The platform's anchors, PEM CA certificates. |
-| `QITS_PUBLIC_DRAIN_TIMEOUT` | `110s` | How long SIGTERM lets running public requests finish (inside the 2 m `stop_grace_period`). |
+| `QITS_PUBLIC_DRAIN_TIMEOUT` | `10s` | How long SIGTERM lets running public requests finish (inside the 15 s `stop_grace_period`; the release is dark meanwhile). |
 | `QITS_PUBLIC_HOST` | `public.qits.<QITS_DOMAIN>` | Sent as `Host` and `X-Forwarded-Host`. |
 | `QITS_PUBLIC_HOLD_WINDOW`, `QITS_PUBLIC_HOLD_MAX` | `30s`, `10s` | The hold of a new task. |
 | `QITS_PUBLIC_TASK_ID` | the host name | Names this task in `claimed`. |
@@ -339,7 +339,7 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_PUBLIC_BODY_TIMEOUT` | `30s`, at most `5m` | The waiting budget of a body transfer, each way. |
 | `QITS_PUBLIC_MIN_TRANSFER_RATE` | `1024` bytes/s, from `64` to `1048576` | The slowest a client may send or read a body while the transfer waits for it. |
 | `QITS_PUBLIC_MAX_REQUEST_DURATION` | `5m`, at most `1h` | Every forwarded request ends then. |
-| `QITS_PUBLIC_CLIENT_ADDRESSES` | `own`; the image sets `shared-ingress` | `own`: each client shows its own address and the per-address caps apply. `shared-ingress`: every client shows the mesh's address; the per-address caps do not act. |
+| `QITS_PUBLIC_CLIENT_ADDRESSES` | `own` | `own`: each client shows its own address and the per-address caps apply. `shared-ingress`, only for a deployment in swarm's ingress mode: every client shows the mesh's address; the per-address caps do not act. |
 | `QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE` | `32`, at most `4096` | Public connections of one client address (IPv6: one /64). |
 | `QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE` | `16`, at most `1024` | Forwarded requests of one client address (IPv6: one /64). |
 | `QITS_PUBLIC_HANDSHAKE_TIMEOUT` | `10s`, at most `1m` | A public (browser) TLS handshake. |

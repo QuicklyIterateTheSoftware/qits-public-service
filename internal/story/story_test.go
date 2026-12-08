@@ -124,7 +124,7 @@ func start(t *testing.T, o options) *env {
 		t.Fatal(err)
 	}
 	front := &server.Front{Certs: certs, Anchors: o.anchors.Pool(), RegisterALPN: register.ALPN, Register: reg.ServeConn,
-		MaxClientValidity: config.DefaultMaxClientValidity}
+		MaxClientValidity: config.DefaultMaxClientValidity, SharedSources: o.sharedSources}
 	srv := server.Public("", handler, certs)
 	go front.Serve(ln, srv)
 	e := &env{
@@ -248,7 +248,7 @@ func TestAClaimedPathAnswers(t *testing.T) {
 		"X-Forwarded-Proto":    "https",
 		"X-Forwarded-Host":     publicHost,
 		"X-Qits-Public-Prefix": "/onboarding/api/redeem",
-		"Forwarded":            `for="_swarm-ingress";proto=https`,
+		"Forwarded":            `for="_hidden";proto=https`,
 		"Authorization":        "Bearer public-token",
 	}
 	for k, v := range want {

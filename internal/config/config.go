@@ -37,8 +37,8 @@ type Config struct {
 	// (QITS_TLS_RELOAD_INTERVAL, default 1m).
 	CertInterval time.Duration
 	// DrainTimeout is how long a SIGTERM lets running public requests finish
-	// (QITS_PUBLIC_DRAIN_TIMEOUT, default 110s: inside the 2m
-	// stop_grace_period).
+	// (QITS_PUBLIC_DRAIN_TIMEOUT, default 10s: inside the 15s
+	// stop_grace_period; the release is stop-first, so the drain is dark).
 	DrainTimeout time.Duration
 	// PublicHost is the public name, sent as X-Forwarded-Host
 	// (QITS_PUBLIC_HOST, default public.qits.<QITS_DOMAIN>).
@@ -90,8 +90,8 @@ type Config struct {
 	MaxConnections int
 	// MaxConnectionsPerSource caps the public connections of one client
 	// address (QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE, default 32).
-	// Behind swarm's ingress every client shows the mesh's address, which
-	// takes no per-source cap, so there it does not act.
+	// With QITS_PUBLIC_CLIENT_ADDRESSES=shared-ingress (swarm's ingress
+	// mode) it does not act.
 	MaxConnectionsPerSource int
 	// SharedSources is QITS_PUBLIC_CLIENT_ADDRESSES=shared-ingress: every
 	// client shows one shared address (swarm's ingress mode publishes so),
@@ -167,7 +167,7 @@ func Load() (Config, error) {
 	if c.CertInterval, err = duration("QITS_TLS_RELOAD_INTERVAL", time.Minute); err != nil {
 		return c, err
 	}
-	if c.DrainTimeout, err = duration("QITS_PUBLIC_DRAIN_TIMEOUT", 110*time.Second); err != nil {
+	if c.DrainTimeout, err = duration("QITS_PUBLIC_DRAIN_TIMEOUT", 10*time.Second); err != nil {
 		return c, err
 	}
 	c.PublicHost = get("QITS_PUBLIC_HOST", "")

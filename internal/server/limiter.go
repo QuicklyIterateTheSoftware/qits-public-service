@@ -7,9 +7,10 @@ import (
 
 // Limiter is a token bucket per source address: Burst tokens, one back
 // every Refill. It never refuses a connection. qits-public uses it only to
-// limit the log lines of failed registration handshakes, because behind
-// swarm's ingress every client shows the mesh's address (qits-2797): a limit
-// on connections by address would let anyone lock out every registration.
+// limit the log lines of failed registration handshakes, because the
+// claiming services of one node share its address (and behind swarm's
+// ingress every client shows the mesh's, qits-2797): a limit on connections
+// by address would let anyone lock out every registration.
 type Limiter struct {
 	Burst  int
 	Refill time.Duration

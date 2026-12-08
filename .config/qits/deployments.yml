@@ -14,15 +14,14 @@ health_path: /q/health/ready
 
 # ISOLATED (qits-3523, owner ruling 2026-12-08): attached to no overlay network. A compromise of
 # the public host must not reach any private service, so it shares no network with one. The public
-# traffic and the registration of claiming services both come through swarm's routing mesh on the
-# published port; no edge routes to it, so it has no `routes:`. The health check is the container's
+# traffic and the registration of claiming services both come in on the published host port; no edge routes to it, so it has no `routes:`. The health check is the container's
 # own curl on localhost:8080. It needs the qits-deployments release that knows `exposure: isolated`
 # and a host without routes: an older deployer refuses this file.
 exposure: isolated
 
 # NO CONNECTION OUT (qits-3523, finding 1). Isolated is not enough: a task that publishes a port is
-# on swarm's `ingress` network and `docker_gwbridge`, which route out through the host, so code in
-# the container could reach the host's ports and the internet. The image runs as 1001 and only its
+# on a bridge (`docker_gwbridge`; in ingress mode also swarm's `ingress`) that routes out through the
+# host, so code in the container could reach the host's ports and the internet. The image runs as 1001 and only its
 # binary gains NET_ADMIN, from a file capability, at start: it installs nftables rules in its own
 # network namespace that block every new outbound connection, then drops every capability and sets
 # no_new_privs before it serves. Without this grant the binary does not start. The capability acts
@@ -30,22 +29,28 @@ exposure: isolated
 cap_add: NET_ADMIN
 
 # THE PUBLIC PORT, 443, the only one: public requests and, with ALPN qits-public/1, the claiming
-# services' registration. :8080 (health) is not published. Ingress mode: no other service publishes
-# in ingress mode, so the routing mesh's network holds no private service either.
+# services' registration. :8080 (health) is not published. HOST MODE, as qits-gateway's tunnel port
+# (qits-3523, third review): the task sees every client's own address, so the per-address caps act
+# (one client cannot hold every forwarding place). Swarm's ingress mode would show every client as
+# the routing mesh's address (qits-2797). Host mode also keeps the task off swarm's `ingress`
+# network.
 publishes: 443:8443
-publish_mode: ingress
+publish_mode: host
 
-# START-FIRST: on SIGTERM the old task says goaway to every claiming session, so each service dials
-# the public name again and the mesh sends it to the new task; the old task lets the running
-# requests finish for up to 110 s, inside the grace period. A new task holds requests for a granted
-# prefix up to 10 s in its first 30 s while the services arrive.
-update_order: start-first
-stop_grace_period: 2m
+# STOP-FIRST: a host port has one binder, so a new task cannot start beside the old one. The
+# release is dark: on SIGTERM the old task says goaway to every claiming session, stops taking
+# connections, and lets running requests finish for up to 10 s (QITS_PUBLIC_DRAIN_TIMEOUT); then
+# swarm starts the new task (the deployer pulled its image first), which locks its egress (under
+# 2.5 s) and listens. Dark time: the drain (0 to 10 s, it ends when no request runs) plus about 2 to
+# 5 s to start. A new task holds requests for a granted prefix up to 10 s in its first 30 s while
+# the services dial again. Downloads longer than the drain are cut.
+update_order: stop-first
+stop_grace_period: 15s
 
 # MEMORY (qits-3523, finding 4): every limit that a client can fill is capped, and the worst case
-# of all of them together is ~227 MiB (internal/config Budget: handshakes, registrations waiting
+# of all of them together is ~231 MiB (internal/config Budget: handshakes, registrations waiting
 # for their certificate, public connections, sessions, forwarded requests, streams a service left
-# open, the process). 320m holds it, with the Go heap's soft limit at 85 % (272 MiB), derived at
+# open, requests held after a start, the process). 320m holds it, with the Go heap's soft limit at 85 % (272 MiB), derived at
 # start from the cgroup. The service refuses to start if its limits do not fit the container.
 memory: 320m
 
@@ -59,7 +64,6 @@ memory: 320m
 # The service refuses to start without the table or the anchors.
 #
 # certificate_reload: restart. A swarm secret never changes inside a running task: the deployer
-# redeploys the service with the new certificate. Start-first and goaway make that restart drop no
-# request.
+# redeploys the service with the new certificate: a stop-first release, dark for a few seconds.
 tls: wildcard
 certificate_reload: restart

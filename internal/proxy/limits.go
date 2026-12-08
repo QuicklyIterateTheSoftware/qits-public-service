@@ -168,6 +168,23 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, source string
 		}
 	}()
 	waited, evicted := false, false
+	// pick takes a victim for this waiter if one may be ended now. The
+	// caller holds mu.
+	pick := func(sourceFull bool) *place {
+		if evicted || sourceFull || !s.mayEvict(source, time.Now()) {
+			return nil
+		}
+		victim := s.victim(sess, maxAll, maxPrincipal, maxSess, window, floor)
+		if victim != nil {
+			victim.evicting, evicted = true, true
+			now := time.Now()
+			s.lastEvicted = now
+			if source != "" {
+				s.evictedFor[source] = now
+			}
+		}
+		return victim
+	}
 	for {
 		s.mu.Lock()
 		if s.perSess == nil {
@@ -192,26 +209,23 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, source string
 			s.mu.Unlock()
 			return pl, true
 		}
+		var victim *place
 		if !waited {
+			// A full queue answers 503 at once, unless this waiter can end
+			// a stalled request: then it waits for that place.
 			if s.waiting >= maxAll {
-				s.mu.Unlock()
-				h.refused(sess, maxAll, maxSess, maxSource)
-				return nil, false
+				if victim = pick(sourceFull); victim == nil {
+					s.mu.Unlock()
+					h.refused(sess, maxAll, maxSess, maxSource)
+					return nil, false
+				}
 			}
 			s.waiting++
 			waited = true
 			timer = time.NewTimer(orDefault(h.QueueWait, 2*time.Second))
 		}
-		var victim *place
-		if !evicted && !sourceFull && s.mayEvict(source, time.Now()) {
-			if victim = s.victim(sess, maxAll, maxPrincipal, maxSess, window, floor); victim != nil {
-				victim.evicting, evicted = true, true
-				now := time.Now()
-				s.lastEvicted = now
-				if source != "" {
-					s.evictedFor[source] = now
-				}
-			}
+		if victim == nil {
+			victim = pick(sourceFull)
 		}
 		if s.freed == nil {
 			s.freed = make(chan struct{})
@@ -274,7 +288,7 @@ func (s *slots) victim(sess *routing.Session, maxAll, maxPrincipal, maxSess int,
 	}
 	now := time.Now()
 	var pick *place
-	pickKind, pickOver := notStalled, false
+	pickKind, pickOver := notStalled, 0
 	for p := range s.places {
 		switch {
 		case p.evicting, p.done, now.Sub(p.start) < window:
@@ -292,11 +306,18 @@ func (s *slots) victim(sess *routing.Session, maxAll, maxPrincipal, maxSess int,
 			continue
 		}
 		// Preferred: stalled on its client over the fallback; then one of
-		// an application above its share; then the oldest.
-		over := s.perPrincipal[p.sess.Principal] > max(1, maxAll/max(1, len(s.perPrincipal)))
+		// an application, and of a client address, above its share; then
+		// the oldest.
+		over := 0
+		if s.perPrincipal[p.sess.Principal] > max(1, maxAll/max(1, len(s.perPrincipal))) {
+			over++
+		}
+		if p.source != "" && s.perSource[p.source] > max(1, maxAll/max(1, len(s.perSource))) {
+			over++
+		}
 		switch {
 		case pick == nil, kind < pickKind,
-			kind == pickKind && over && !pickOver,
+			kind == pickKind && over > pickOver,
 			kind == pickKind && over == pickOver && p.start.Before(pick.start):
 			pick, pickKind, pickOver = p, kind, over
 		}

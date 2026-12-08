@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -61,5 +62,30 @@ func TestAVictimOfAnApplicationOverItsShareGoesFirst(t *testing.T) {
 		if got := s.victim(c, 6, 6, 6, window, 8192); got != oldestOfA {
 			t.Fatalf("picked a place of %s started %v ago, want a's oldest", got.sess.Principal, time.Since(got.start).Round(window))
 		}
+	}
+}
+
+// A waiter that finds the queue full does not answer 503 at once when it
+// can end a stalled request: it ends it and takes the place.
+func TestAFullQueueStillEndsAStalledRequest(t *testing.T) {
+	const window = time.Second
+	h := &Handler{Limits: Limits{MaxStreams: 2, MaxStreamsPerSession: 2, MaxStreamsPerPrincipal: 1,
+		EvictAfter: window, QueueWait: 2 * time.Second, SharedSources: true}}
+	s := &h.slots
+	*s = *newSlots()
+	s.evictedFor = map[string]time.Time{}
+	a := &routing.Session{Principal: "application:a"}
+	b := &routing.Session{Principal: "application:b"}
+	stalled := fill(s, a, 2*window, true)
+	stalled.cancel = func(error) { go h.give(stalled) }
+	fill(s, b, 2*window, false)
+	s.waiting = 2 // the queue is full
+	began := time.Now()
+	pl, ok := h.take(context.Background(), &routing.Session{Principal: "application:a"}, "", func(error) {})
+	if !ok {
+		t.Fatalf("answered 503 after %v with a stalled request to end", time.Since(began))
+	}
+	if pl.sess.Principal != "application:a" {
+		t.Fatal("took a place of another application")
 	}
 }

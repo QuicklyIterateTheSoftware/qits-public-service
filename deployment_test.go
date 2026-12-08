@@ -35,9 +35,12 @@ func declaration(t *testing.T) map[string]string {
 func TestTheDeploymentSharesNoNetworkWithAPrivateService(t *testing.T) {
 	d := declaration(t)
 	want := map[string]string{
-		"exposure":     "isolated",
-		"publishes":    "443:8443",
-		"publish_mode": "ingress",
+		"exposure":  "isolated",
+		"publishes": "443:8443",
+		// Host mode: every client shows its own address (qits-3523).
+		"publish_mode": "host",
+		// A host port has one binder: the old task stops first.
+		"update_order": "stop-first",
 		"public_name":  "true",
 		"tls":          "wildcard",
 		// The egress lock (qits-3523): the process needs NET_ADMIN for its
@@ -114,8 +117,8 @@ func TestTheImageRunsAsAUserWithTheNetAdminFileCapability(t *testing.T) {
 }
 
 // Ingress-mode publishing hides every client's address behind the mesh's,
-// so the image must say the client addresses are shared; host mode would
-// show them, and then the image must not.
+// so the image must say the client addresses are shared; host mode shows
+// them, and then the image must not.
 func TestTheClientAddressSettingFollowsThePublishMode(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("docker", "Dockerfile"))
 	if err != nil {

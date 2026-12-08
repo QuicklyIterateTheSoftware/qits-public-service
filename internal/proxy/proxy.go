@@ -298,7 +298,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 			pr.Out.Header.Set("X-Forwarded-Proto", "https")
 			pr.Out.Header.Set("X-Forwarded-Host", h.PublicHost)
 			pr.Out.Header.Set(PrefixHeader, prefix)
-			pr.Out.Header.Set("Forwarded", `for="_swarm-ingress";proto=https`)
+			pr.Out.Header.Set("Forwarded", `for="_hidden";proto=https`)
 		},
 		Transport:     transport,
 		FlushInterval: -1,
