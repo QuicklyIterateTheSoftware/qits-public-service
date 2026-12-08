@@ -39,13 +39,16 @@ ruling of 2026-12-08). Every line has `event` where an operator needs to find it
 
 | `event` | Level | When | Fields |
 |---|---|---|---|
-| `registered` | INFO | a claim is granted | `principal`, `instance`, `service`, `version`, `prefixes`, `session` |
-| `handover` | INFO | a task of an application joins a prefix another of its tasks holds | `principal`, `prefix`, `from`, `to` (instances) |
-| `refused` | WARN | a claim is refused | `reason` (`not-declared`, `held-by-other`, `bad-identity`, `reserved`, `draining`), `principal`, `prefix` |
+| `registered` | INFO | a claim is granted | `principal`, `instance`, `serial`, `service`, `version`, `prefixes`, `session` |
+| `handover` | INFO | a task of an application joins a prefix another of its tasks holds | `principal`, `prefix`, `from`, `to` (instances), `fromSerial`, `toSerial` |
+| `refused` | WARN | a claim is refused | `reason` (`not-declared`, `held-by-other`, `bad-identity`, `reserved`, `draining`), `principal`, `instance`, `serial`, `prefix` |
 | `refused` | INFO, limited per address | a registration handshake fails | `reason: handshake`, `remote`, `error` |
-| `release` | INFO | a service releases its prefixes | `principal`, `instance` |
-| `session-end` | INFO | a session ends | `principal`, `instance`, `service` |
+| `release` | INFO | a service releases its prefixes | `principal`, `instance`, `serial` |
+| `session-end` | INFO | a session ends | `principal`, `instance`, `serial`, `service` |
 | `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one) |
+
+`instance` is what the client sent; `serial` is its workload certificate's serial (hex), which the
+client cannot choose. A line about a session carries both.
 
 Public 404s are only counted, never logged one by one: scanners would flood the log.
 

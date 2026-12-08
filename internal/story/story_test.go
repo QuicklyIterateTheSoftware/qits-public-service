@@ -926,3 +926,48 @@ func TestHandOversAndRefusalsAreLogged(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// The instance a client sends is its own word; every line about a session
+// also carries the serial of its workload certificate, which the client
+// cannot choose.
+func TestEveryLogLineCarriesTheCertificateSerial(t *testing.T) {
+	lines := &logLines{}
+	e := start(t, options{log: slog.New(slog.NewJSONHandler(lines, nil))})
+	cert := e.anchors.Application(t, envName, "qits-githost-goservice")
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial := leaf.SerialNumber.Text(16)
+	c, err := testclient.Dial(t, testclient.Options{Addr: e.addr, Cert: cert, Roots: e.publicCA.Pool(),
+		ServerName: publicHost, Instance: "serial:00ff"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Serve(echo("g"))
+	mustClaim(t, c, "/githost/public")
+	if m, _ := c.Claim("/onboarding/api/redeem"); m.Reason != routing.HeldByOther {
+		t.Fatalf("%+v", m)
+	}
+	if err := c.Release(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for len(lines.events("session-end")) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("no session-end line")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, event := range []string{"registered", "refused", "release", "session-end"} {
+		got := lines.events(event)
+		if len(got) == 0 {
+			t.Errorf("no %s line", event)
+		}
+		for _, l := range got {
+			if l["serial"] != serial || l["instance"] != "serial:00ff" {
+				t.Errorf("%s: serial %v, instance %v; want serial %s beside the sent instance", event, l["serial"], l["instance"], serial)
+			}
+		}
+	}
+}

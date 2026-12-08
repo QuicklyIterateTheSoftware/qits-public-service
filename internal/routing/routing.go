@@ -86,6 +86,9 @@ type Session struct {
 	// name), else the workload certificate's serial. Sessions of one
 	// principal with different instances are a hand-over.
 	Instance string
+	// Serial is the workload certificate's serial, hex. Unlike Instance the
+	// client cannot choose it, so every log line carries it.
+	Serial string
 	// Open opens a stream to the service: one public request.
 	Open func() (net.Conn, error)
 
