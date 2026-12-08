@@ -69,7 +69,10 @@ func TestBlockedIsOnlyTheRulesAnswer(t *testing.T) {
 	}{
 		{syscall.EPERM, 0, true},
 		{syscall.EHOSTUNREACH, 10 * time.Millisecond, true},
-		{syscall.EHOSTUNREACH, 3 * time.Second, false}, // a real "no route", after the neighbour lookup
+		{syscall.EHOSTUNREACH, 3 * time.Second, false},  // a real "no route", after the neighbour lookup
+		{syscall.EACCES, 10 * time.Millisecond, true},   // IPv6: the reject is "administratively prohibited"
+		{syscall.EACCES, 1010 * time.Millisecond, true}, // ... and arrives at the first SYN retransmission
+		{syscall.EACCES, 3 * time.Second, false},
 		{syscall.ECONNREFUSED, 0, false},
 		{syscall.ENETUNREACH, 0, false},
 		{errors.New("i/o timeout"), 2 * time.Second, false},

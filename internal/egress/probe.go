@@ -64,12 +64,17 @@ func DialNet(ctx context.Context, network, addr string) error {
 }
 
 // Blocked tells whether err, after took, is the rules' answer: EPERM from
-// the output hook (UDP and others), or EHOSTUNREACH within a second (TCP,
-// rejected in this namespace). A refused connection, a timeout, a slow
-// "no route" (a real one, after the neighbour lookup gives up) or a
-// success all mean the rules did not stop it.
+// the output hook (UDP and others), EHOSTUNREACH within a second (TCP over
+// IPv4, rejected in this namespace), or EACCES within 2.5 s (TCP over IPv6:
+// the kernel reads the same reject, ICMPv6 "administratively prohibited",
+// as EACCES, and only at the first SYN retransmission, 1 s after the
+// connect; measured in a container on an IPv6 network). A refused
+// connection, a timeout, a slow "no route" (a real one, after the neighbour
+// lookup gives up) or a success all mean the rules did not stop it.
 func Blocked(err error, took time.Duration) bool {
-	return errors.Is(err, syscall.EPERM) || (errors.Is(err, syscall.EHOSTUNREACH) && took < time.Second)
+	return errors.Is(err, syscall.EPERM) ||
+		(errors.Is(err, syscall.EHOSTUNREACH) && took < time.Second) ||
+		(errors.Is(err, syscall.EACCES) && took < 2500*time.Millisecond)
 }
 
 // Check tries every target and returns an error naming each one the rules
@@ -96,7 +101,7 @@ func Check(ctx context.Context, dial Dial, targets []Target) error {
 			if r.err != nil {
 				got = r.err.Error()
 			}
-			open = append(open, fmt.Sprintf("%s %s (%s): %s", r.t.Network, r.t.Addr, r.t.Why, got))
+			open = append(open, fmt.Sprintf("%s %s (%s): %s after %s", r.t.Network, r.t.Addr, r.t.Why, got, r.took.Round(time.Millisecond)))
 		}
 	}
 	if len(open) > 0 {

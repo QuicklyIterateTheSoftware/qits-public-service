@@ -29,7 +29,9 @@ through the host. So the service locks itself (qits-3523):
    blocked too: no name lookups.
 3. It checks that forbidden connections fail: to the default gateway on the swarm port 2377 and on
    22, DNS at the gateway and at `127.0.0.11`, an address beyond the default route (`192.0.2.1`),
-   and over IPv6 when there is an IPv6 default route.
+   and over IPv6 when there is an IPv6 default route. A TCP connection counts as blocked when it
+   fails with "no route to host" within 1 s (IPv4) or "permission denied" within 2.5 s (IPv6: the
+   same reject arrives at the first SYN retransmission, 1 s after the connect).
 4. It clears its ambient, inheritable, permitted and effective capabilities, sets no_new_privs and
    executes itself again. With no_new_privs the binary's file capability grants nothing, and no
    set-uid binary does either. Code that runs later, even with full control of the process, cannot
