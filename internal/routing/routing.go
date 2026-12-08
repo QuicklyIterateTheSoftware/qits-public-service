@@ -80,12 +80,6 @@ type Session struct {
 	ID string
 	// Principal is "application:<name>", from the client certificate.
 	Principal string
-	// Service and Version are what the claim said, for logs.
-	Service, Version string
-	// Instance names the service's task: the claim's instance (its host
-	// name), else the workload certificate's serial. Sessions of one
-	// principal with different instances are a hand-over.
-	Instance string
 	// Serial is the workload certificate's serial, hex. Unlike Instance the
 	// client cannot choose it, so every log line carries it.
 	Serial string
@@ -94,6 +88,32 @@ type Session struct {
 
 	prefixes []string
 	draining bool
+
+	labelMu sync.Mutex
+	label   Label
+}
+
+// Label is what the latest claim of a session said about itself, for logs.
+// Instance names the service's task: the claim's instance (its host name),
+// else "serial:" and the workload certificate's serial. Sessions of one
+// principal with different instances are a hand-over.
+type Label struct {
+	Service, Version, Instance string
+}
+
+// Label returns the session's label. Other sessions' goroutines read it while
+// the session's own claim writes it, so it is guarded.
+func (s *Session) Label() Label {
+	s.labelMu.Lock()
+	defer s.labelMu.Unlock()
+	return s.label
+}
+
+// SetLabel sets the session's label.
+func (s *Session) SetLabel(l Label) {
+	s.labelMu.Lock()
+	defer s.labelMu.Unlock()
+	s.label = l
 }
 
 // Grants tells whether the claim table gives prefix to principal.
