@@ -116,8 +116,10 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
 
 ## Forwarding (contract C4)
 
-- The longest claimed prefix on a segment boundary wins. The path goes on unchanged. A path with dot
-  or empty segments answers 400.
+- The longest claimed prefix on a segment boundary wins. The path goes on unchanged. A path the
+  service could read as another path answers 400 and never reaches it: dot or empty segments, any
+  `;` (so `/a/..;/x`; the claim grammar holds none), a backslash, a control byte, and an encoded
+  slash or backslash (`%2F`, `%5C`).
 - Sessions of one principal on one prefix take turns.
 - Removed from the public request: `Forwarded`, every `X-Forwarded-*` and every `X-Qits-*` header.
   Added: `X-Forwarded-Proto: https`, `X-Forwarded-Host: <QITS_PUBLIC_HOST>`,

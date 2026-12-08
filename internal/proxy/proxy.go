@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"path"
 	"strings"
 	"sync"
@@ -57,7 +58,7 @@ func (h *Handler) log() *slog.Logger {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	server.SecurityHeaders(w.Header())
 	p := r.URL.Path
-	if !canonical(p) {
+	if !canonical(r.URL) {
 		h.Stats.BadRequest()
 		http.Error(w, "400 bad request", http.StatusBadRequest)
 		return
@@ -142,10 +143,24 @@ func (h *Handler) wait(ctx context.Context, p string) (string, *routing.Session,
 	}
 }
 
-// canonical refuses dot segments and empty segments, so the matched prefix is
-// the path the service sees.
-func canonical(p string) bool {
+// canonical refuses every path the service could read as another path than
+// the one matched: dot segments and empty segments, any `;` (a path
+// parameter, as in `/a/..;/x`, which some servers strip before they resolve
+// the dots; the claim grammar never holds one), a backslash, a control
+// byte, and an encoded slash or backslash (%2F, %5C), which the service
+// could decode into a segment boundary qits-public did not match on.
+func canonical(u *url.URL) bool {
+	p := u.Path
 	if p == "" || p[0] != '/' {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if c := p[i]; c == ';' || c == '\\' || c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	raw := strings.ToLower(u.EscapedPath())
+	if strings.Contains(raw, "%2f") || strings.Contains(raw, "%5c") {
 		return false
 	}
 	trimmed := strings.TrimSuffix(p, "/")

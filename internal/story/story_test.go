@@ -247,8 +247,73 @@ func TestAnUnclaimedPathAnswers404(t *testing.T) {
 			t.Errorf("%s answered %d", p, res.StatusCode)
 		}
 	}
-	if res, _ := e.get(t, "/onboarding/api/redeem/../../../q", nil); res.StatusCode != http.StatusBadRequest && res.StatusCode != http.StatusNotFound {
-		t.Errorf("a dot-segment path answered %d", res.StatusCode)
+}
+
+// raw sends one HTTP/1.1 request with the request line and headers exactly
+// as given, over TLS, so no client library cleans the path, and returns the
+// status.
+func (e *env) raw(t *testing.T, path string, header ...string) int {
+	t.Helper()
+	conn, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.publicCA.Pool(), ServerName: publicHost, NextProtos: []string{"http/1.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	req := "GET " + path + " HTTP/1.1\r\nHost: " + publicHost + "\r\nConnection: close\r\n"
+	for _, h := range header {
+		req += h + "\r\n"
+	}
+	if _, err := conn.Write([]byte(req + "\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	return res.StatusCode
+}
+
+// A path the service could read as another path than the one matched
+// answers 400 and never reaches the service: dot segments, `..;` and any
+// other `;`, encoded slashes and backslashes. The paths are sent raw, as
+// written here. A dot inside a segment is no dot segment and passes.
+func TestAmbiguousPathsAnswer400(t *testing.T) {
+	e := start(t, options{})
+	c := e.dial(t, "qits-onboarding-service")
+	var reached atomic.Int32
+	c.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached.Add(1)
+		_, _ = io.WriteString(w, "served")
+	}))
+	mustClaim(t, c, "/onboarding/api/redeem")
+	for _, p := range []string{
+		"/onboarding/api/redeem/../../../q",
+		"/onboarding/api/redeem/..;/..;/q",
+		"/onboarding/api/redeem/.;/x",
+		"/onboarding/api/redeem/x;y",
+		"/onboarding/api/redeem;x",
+		"/onboarding/api/redeem/%2e%2e/%2e%2e/q",
+		"/onboarding/api/redeem/%2E%2E%3B/x",
+		"/onboarding/api/redeem/a%2Fb",
+		"/onboarding%2fapi%2fredeem/x",
+		"/onboarding/api/redeem/a%5Cb",
+		"/onboarding/api/redeem/a\\b",
+		"/onboarding/api/redeem//x",
+		"/onboarding/api/redeem/./x",
+		"/onboarding/api/redeem/a%00b",
+	} {
+		if got := e.raw(t, p); got != http.StatusBadRequest {
+			t.Errorf("%s answered %d, want 400", p, got)
+		}
+	}
+	if n := reached.Load(); n != 0 {
+		t.Fatalf("%d ambiguous requests reached the service", n)
+	}
+	for _, p := range []string{"/onboarding/api/redeem/x.y", "/onboarding/api/redeem/.x", "/onboarding/api/redeem/..x"} {
+		if got := e.raw(t, p); got != http.StatusOK {
+			t.Errorf("%s answered %d, want 200", p, got)
+		}
 	}
 }
 
