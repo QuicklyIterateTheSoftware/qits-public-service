@@ -77,6 +77,8 @@ type options struct {
 	sharedSources              bool
 	streamCloseTimeout         time.Duration
 	responseHeaderTimeout      time.Duration
+	maxRequestsPerPrincipal    int
+	evictAfter                 time.Duration
 }
 
 func start(t *testing.T, o options) *env {
@@ -107,10 +109,11 @@ func start(t *testing.T, o options) *env {
 	}
 	handler := &proxy.Handler{
 		Registry: registry, Table: func() *claims.Table { return table }, PublicHost: publicHost,
-		Started: time.Now(), HoldWindow: o.holdWindow, HoldMax: o.holdMax,
+		Started: time.Now(), HoldWindow: o.holdWindow, HoldMax: o.holdMax, Log: o.log,
 		Limits: proxy.Limits{MaxStreams: o.maxRequests, MaxStreamsPerSession: o.maxPerSession, BodyTimeout: o.bodyTimeout,
 			MaxStreamsPerSource: o.maxPerSource, QueueWait: o.queueWait, MaxDuration: o.maxDuration, MinRate: o.minRate,
-			SharedSources: o.sharedSources, ResponseHeaderTimeout: o.responseHeaderTimeout},
+			SharedSources: o.sharedSources, ResponseHeaderTimeout: o.responseHeaderTimeout,
+			MaxStreamsPerPrincipal: o.maxRequestsPerPrincipal, EvictAfter: o.evictAfter},
 	}
 	if o.addr == "" {
 		o.addr = "127.0.0.1:0"
@@ -1106,7 +1109,7 @@ func (b *blocker) until(t *testing.T, n int32) {
 // Past the cap of forwarded requests, of one session or of all, a request
 // answers 503 after a short wait; when one finishes the next is served.
 func TestForwardedRequestsAreCapped(t *testing.T) {
-	e := start(t, options{maxRequests: 3, maxPerSession: 2, queueWait: 200 * time.Millisecond})
+	e := start(t, options{maxRequests: 3, maxPerSession: 2, maxRequestsPerPrincipal: 2, queueWait: 200 * time.Millisecond})
 	a := &blocker{release: make(chan struct{})}
 	b := &blocker{release: make(chan struct{})}
 	ca, cb := e.dial(t, "qits-onboarding-service"), e.dial(t, "qits-githost-goservice")

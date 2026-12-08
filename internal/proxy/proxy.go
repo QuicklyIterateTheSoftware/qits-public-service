@@ -97,10 +97,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// A session whose connection just ended fails to open a stream; try the
 	// next one.
 	var stream net.Conn
+	var pl *place
 	full := false
 	source := h.source(r.RemoteAddr)
+	// cancel ends the request if it is evicted for another (see take).
+	ctx, cancel := context.WithCancelCause(r.Context())
+	defer cancel(nil)
 	for range 3 {
-		if !h.take(r.Context(), sess, source) {
+		if pl, ok = h.take(r.Context(), sess, source, cancel); !ok {
 			full = true
 			break
 		}
@@ -108,7 +112,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if stream, err = sess.Open(); err == nil {
 			break
 		}
-		h.give(sess, source)
+		h.give(pl)
 		if errors.Is(err, routing.ErrStreamsFull) {
 			h.streamsFull(sess)
 			full = true
@@ -129,7 +133,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "503 the service of this path is not connected", http.StatusServiceUnavailable)
 		return
 	}
-	defer h.give(sess, source)
+	defer h.give(pl)
 	forwarded = true
 	w.Header().Del("Connection")
 	// Busy for eviction only now, while it holds a forwarding place.
@@ -137,8 +141,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Stats.Served(prefix)
 	// The whole request, a WebSocket included, ends at MaxDuration.
 	end := time.Now().Add(h.maxDuration())
-	ctx, cancel := context.WithDeadline(r.Context(), end)
-	defer cancel()
+	ctx, stop := context.WithDeadline(ctx, end)
+	defer stop()
 	r = r.WithContext(ctx)
 	rc := http.NewResponseController(w)
 	// The server's ReadTimeout is for requests that are not forwarded; a
@@ -146,9 +150,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// WebSocket is not cut by it.
 	_ = rc.SetReadDeadline(time.Time{})
 	if r.Body != nil && r.Body != http.NoBody {
-		r.Body = &meteredBody{ReadCloser: r.Body, rc: rc, m: h.meter(end)}
+		r.Body = &meteredBody{ReadCloser: r.Body, rc: rc, m: h.meter(end), moved: &pl.moved}
 	}
-	h.forward(&meteredWriter{ResponseWriter: w, rc: rc, m: h.meter(end)}, r, prefix, sess, stream)
+	h.forward(&meteredWriter{ResponseWriter: w, rc: rc, m: h.meter(end), moved: &pl.moved}, r, prefix, sess, stream)
 }
 
 func (h *Handler) retryAfter() string {
@@ -268,7 +272,12 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 			h.cookies(res.Header, prefix, sess)
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(context.Cause(r.Context()), errEvicted) {
+				w.Header().Set("Retry-After", h.retryAfter())
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			h.log().Info("a forwarded request failed", "session", sess.ID, "serial", sess.Serial, "prefix", prefix, "error", err)
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {

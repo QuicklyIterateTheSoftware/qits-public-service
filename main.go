@@ -122,13 +122,14 @@ func run(log *slog.Logger) error {
 		Stats:      counts,
 
 		Limits: proxy.Limits{
-			MaxStreams:           cfg.MaxRequests,
-			MaxStreamsPerSession: cfg.MaxRequestsPerSession,
-			MaxStreamsPerSource:  cfg.MaxRequestsPerSource,
-			MaxDuration:          cfg.MaxRequestDuration,
-			BodyTimeout:          cfg.BodyTimeout,
-			MinRate:              cfg.MinTransferRate,
-			SharedSources:        cfg.SharedSources,
+			MaxStreams:             cfg.MaxRequests,
+			MaxStreamsPerSession:   cfg.MaxRequestsPerSession,
+			MaxStreamsPerPrincipal: cfg.MaxRequestsPerPrincipal,
+			MaxStreamsPerSource:    cfg.MaxRequestsPerSource,
+			MaxDuration:            cfg.MaxRequestDuration,
+			BodyTimeout:            cfg.BodyTimeout,
+			MinRate:                cfg.MinTransferRate,
+			SharedSources:          cfg.SharedSources,
 		},
 	}
 	plain := &http.Server{Addr: cfg.Addr, Handler: server.Plain(&probes), ReadHeaderTimeout: 10 * time.Second}

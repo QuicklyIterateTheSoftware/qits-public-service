@@ -18,7 +18,7 @@ func setAll(t *testing.T, anchors string) {
 		"QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY", "QITS_PUBLIC_HANDSHAKE_FAILURE_BURST", "QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL", "QITS_PUBLIC_SUMMARY_INTERVAL",
 		"QITS_PUBLIC_MAX_REGISTERING", "QITS_PUBLIC_HANDSHAKE_TIMEOUT", "QITS_PUBLIC_SLOT_WAIT", "QITS_PUBLIC_CERT_TIMEOUT", "QITS_PUBLIC_MAX_PENDING",
 		"QITS_PUBLIC_FIRST_CLAIM_TIMEOUT", "QITS_PUBLIC_MAX_SESSIONS", "QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL",
-		"QITS_PUBLIC_MAX_HANDSHAKES", "QITS_PUBLIC_MAX_CONNECTIONS", "QITS_PUBLIC_MAX_REQUESTS", "QITS_PUBLIC_MAX_REQUESTS_PER_SESSION",
+		"QITS_PUBLIC_MAX_HANDSHAKES", "QITS_PUBLIC_MAX_CONNECTIONS", "QITS_PUBLIC_MAX_REQUESTS", "QITS_PUBLIC_MAX_REQUESTS_PER_SESSION", "QITS_PUBLIC_MAX_REQUESTS_PER_PRINCIPAL",
 		"QITS_PUBLIC_BODY_TIMEOUT", "QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", "QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE",
 		"QITS_PUBLIC_MAX_REQUEST_DURATION", "QITS_PUBLIC_MIN_TRANSFER_RATE", "QITS_PUBLIC_CLIENT_ADDRESSES"} {
 		t.Setenv(name, "")
@@ -40,7 +40,7 @@ func TestDefaults(t *testing.T) {
 		c.MaxClientValidity != 24*time.Hour+10*time.Minute || c.FailureBurst != 20 || c.FailureRefill != 3*time.Second ||
 		c.SummaryInterval != 5*time.Minute || c.MaxRegistering != 64 || c.HandshakeTimeout != 10*time.Second ||
 		c.SlotWait != 5*time.Second || c.CertTimeout != 3*time.Second || c.MaxPending != 512 ||
-		c.MaxHandshakes != 256 || c.MaxConnections != 256 || c.MaxRequests != 64 || c.MaxRequestsPerSession != 16 ||
+		c.MaxHandshakes != 256 || c.MaxConnections != 256 || c.MaxRequests != 64 || c.MaxRequestsPerSession != 16 || c.MaxRequestsPerPrincipal != 32 ||
 		c.BodyTimeout != 30*time.Second || c.MaxConnectionsPerSource != 32 || c.MaxRequestsPerSource != 16 ||
 		c.MaxRequestDuration != 5*time.Minute || c.MinTransferRate != 1024 || c.SharedSources ||
 		c.FirstClaimTimeout != 10*time.Second || c.MaxSessions != 128 || c.MaxSessionsPerPrincipal != 8 {
@@ -81,6 +81,9 @@ func TestMissingConfigurationStopsTheStart(t *testing.T) {
 		"no request cap":                        func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS", "0") },
 		"a huge request cap":                    func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS", "5000") },
 		"no request cap per session":            func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_SESSION", "0") },
+		"no request cap per principal":          func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_PRINCIPAL", "0") },
+		"a principal cap as high as all":        func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_PRINCIPAL", "64") },
+		"a session cap above the principal's":   func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_SESSION", "40") },
 		"no body timeout":                       func() { t.Setenv("QITS_PUBLIC_BODY_TIMEOUT", "0s") },
 		"an hour's body timeout":                func() { t.Setenv("QITS_PUBLIC_BODY_TIMEOUT", "1h") },
 		"a huge pending cap":                    func() { t.Setenv("QITS_PUBLIC_MAX_PENDING", "100000") },

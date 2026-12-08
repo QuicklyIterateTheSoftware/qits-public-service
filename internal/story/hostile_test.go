@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -305,5 +306,99 @@ func TestUnderscoreHeadersAndTrailersAreDropped(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the request did not reach the service")
+	}
+}
+
+// trickle sends a POST to path whose body arrives at about 2.4 KiB/s, above
+// the minimum rate, until the test ends or the server ends it.
+func (e *env) trickle(t *testing.T, path string) {
+	conn, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.publicCA.Pool(), ServerName: publicHost, NextProtos: []string{"http/1.1"}})
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	go func() {
+		fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: 100000000\r\n\r\n", path)
+		chunk := make([]byte, 1200)
+		for range 120 {
+			if _, err := conn.Write(chunk); err != nil {
+				return
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+	}()
+}
+
+// Slow uploads that keep just above the minimum rate held every place of a
+// service for up to 5 minutes. When the service's places are full, a new
+// request ends the slowest running one that is older than evictAfter.
+func TestSlowUploadsDoNotHoldEveryPlaceOfAService(t *testing.T) {
+	lines := &logLines{}
+	e := start(t, options{maxRequests: 4, maxPerSession: 2, maxRequestsPerPrincipal: 2, queueWait: time.Second,
+		evictAfter: 300 * time.Millisecond, log: slog.New(slog.NewJSONHandler(lines, nil))})
+	svc := e.dial(t, "qits-githost-goservice")
+	mustClaim(t, svc, "/githost/public")
+	var running atomic.Int32
+	svc.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		running.Add(1)
+		defer running.Add(-1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	e.trickle(t, "/githost/public/up")
+	e.trickle(t, "/githost/public/up")
+	for end := time.Now().Add(3 * time.Second); running.Load() < 2; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the slow uploads did not start")
+		}
+	}
+	time.Sleep(400 * time.Millisecond)
+	if res, _ := e.get(t, "/githost/public/x", nil); res.StatusCode != http.StatusNoContent {
+		t.Fatalf("a normal request answered %d while slow uploads held the places", res.StatusCode)
+	}
+	if !waitEvent(lines, "evicted", "slowest-request", time.Second) {
+		t.Fatalf("no evicted line: %v", lines.events("evicted"))
+	}
+}
+
+// One application holds at most its share of the forwarding places. When
+// all are taken, a request of an application below its share ends the
+// slowest request of the application above its share.
+func TestAnApplicationHoldsAtMostItsShare(t *testing.T) {
+	e := start(t, options{maxRequests: 4, maxPerSession: 3, maxRequestsPerPrincipal: 3, queueWait: time.Second,
+		evictAfter: 300 * time.Millisecond})
+	ba := &blocker{release: make(chan struct{})}
+	bb := &blocker{release: make(chan struct{})}
+	defer close(ba.release)
+	defer close(bb.release)
+	a := e.dial(t, "qits-githost-goservice")
+	a.Serve(ba)
+	mustClaim(t, a, "/githost/public")
+	b := e.dial(t, "qits-onboarding-service")
+	b.Serve(bb)
+	mustClaim(t, b, "/onboarding/api/redeem")
+	client := &http.Client{Transport: e.public.Transport, Timeout: 10 * time.Second}
+	get := func(path string) {
+		go func() {
+			if res, err := client.Get(e.publicURL + path); err == nil {
+				res.Body.Close()
+			}
+		}()
+	}
+	for range 3 {
+		get("/githost/public/x")
+	}
+	ba.until(t, 3)
+	get("/onboarding/api/redeem")
+	bb.until(t, 1)
+	time.Sleep(400 * time.Millisecond)
+	get("/onboarding/api/redeem")
+	end := time.Now().Add(3 * time.Second)
+	for bb.running.Load() < 2 {
+		if time.Now().After(end) {
+			t.Fatal("an application below its share got no place while another held three of four")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

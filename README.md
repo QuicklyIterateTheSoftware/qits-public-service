@@ -80,8 +80,9 @@ ruling of 2026-12-08). Every line has `event` where an operator needs to find it
 | `refused` | WARN | a registration is closed before yamux, or a session ends with no claim or by the frame guard | `reason` (`bad-identity`, `too-many-sessions`, `too-many-sessions-of-principal`, `no-claim`, `ping-flood`, `stream-opened`), `principal`, `serial` |
 | `refused` | INFO, limited per address | a registration handshake fails | `reason: handshake`, `remote`, `error` |
 | `release` | INFO | a service releases its prefixes | `principal`, `instance`, `serial` |
+| `evicted` | WARN, at most once per 10 s | a running request is ended to make room (see Memory limits) | `reason: slowest-request`, `principal`, `session`, `age`, `bytes`, `for`, `running` |
 | `session-end` | INFO | a session ends | `principal`, `instance`, `serial`, `service` |
-| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one), `handshakesShed`, `handshakesTooLarge`, `connectionsEvicted`, `connectionsRefused`, `requestsRefusedFull` (the memory limits below) |
+| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one), `handshakesShed`, `handshakesTooLarge`, `requestsEvicted`, `connectionsEvicted`, `connectionsRefused`, `requestsRefusedFull` (the memory limits below) |
 
 `instance` is what the client sent; `serial` is its workload certificate's serial (hex), which the
 client cannot choose. A line about a session carries both.
@@ -238,11 +239,18 @@ worst case fits it:
   time between transfers (server-sent events waiting for the next event) does not count.
 - Every forwarded request ends 5 minutes after it started (`QITS_PUBLIC_MAX_REQUEST_DURATION`),
   WebSockets and server-sent events included; their clients connect again.
-- Forwarded requests at once: 64 in all, 16 per claiming session, 16 per client address. A request
-  past a cap waits up to 2 s for a place, with at most 64 waiting, then answers 503 with
-  `Retry-After`. No running request is cut for a new one: a flood could then cut every running
-  request. The duration and rate limits free a place within bounded time instead. Each forwarded
-  request can hold yamux's smallest receive window, 256 KiB.
+- Forwarded requests at once: 64 in all, 32 per application (always below the total), 16 per
+  claiming session, 16 per client address. A request past a cap waits up to 2 s for a place, with
+  at most 64 waiting, then answers 503 with `Retry-After`. While it waits it may end one running
+  request that is older than 10 s, the one that moved the fewest bytes per second: of its own
+  session or application when that is full, or, when all places are taken and its application
+  holds less than its share (64 over the applications holding places), of the application that
+  holds the most. The ended request answers 503 with `Retry-After` if its answer had not started
+  (logged `evicted`, `slowest-request`, at most once per 10 s; counted `requestsEvicted`). So slow
+  clients cannot hold a service's places, and no application holds more than its share while
+  another waits. A new request ends at most one older request, so a flood cannot cut fresh ones;
+  under load an idle long-poll or a server-sent events stream is the first to go, and its client
+  connects again. Each forwarded request can hold yamux's smallest receive window, 256 KiB.
 - A service's response headers: at most 64 KiB, else 502; they must arrive within 60 s of the
   request, else 504. (Go's transport alone takes 10 MiB and waits for ever.)
 - Registrations waiting for their certificate: 512; claiming sessions: 128.
@@ -292,7 +300,8 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_PUBLIC_MAX_HANDSHAKES` | `256`, at most `4096` | TLS handshakes at once; past it the oldest is closed. |
 | `QITS_PUBLIC_MAX_CONNECTIONS` | `256`, at most `4096` | Public connections after their handshake; past it the one idle the longest is closed, or the new one when none is idle. |
 | `QITS_PUBLIC_MAX_REQUESTS` | `64`, at most `1024` | Public requests forwarded at once; past it a request waits up to 2 s, then 503. |
-| `QITS_PUBLIC_MAX_REQUESTS_PER_SESSION` | `16`, at most `1024` | Forwarded requests on one claiming session; past it 503. |
+| `QITS_PUBLIC_MAX_REQUESTS_PER_SESSION` | `16`, at most `1024` | Forwarded requests on one claiming session; past it 503. Not above the cap per application. |
+| `QITS_PUBLIC_MAX_REQUESTS_PER_PRINCIPAL` | `32`, below `QITS_PUBLIC_MAX_REQUESTS` | Forwarded requests of one application. |
 | `QITS_PUBLIC_BODY_TIMEOUT` | `30s`, at most `5m` | The waiting budget of a body transfer, each way. |
 | `QITS_PUBLIC_MIN_TRANSFER_RATE` | `1024` bytes/s, from `64` to `1048576` | The slowest a client may send or read a body while the transfer waits for it. |
 | `QITS_PUBLIC_MAX_REQUEST_DURATION` | `5m`, at most `1h` | Every forwarded request ends then. |

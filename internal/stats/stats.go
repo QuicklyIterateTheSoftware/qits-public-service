@@ -29,6 +29,7 @@ type Stats struct {
 	connEvicted int64
 	streamFull  int64
 	tooLarge    int64
+	evicted     int64
 }
 
 func (s *Stats) add(f func()) {
@@ -90,6 +91,9 @@ func (s *Stats) ConnectionEvicted() { s.add(func() { s.connEvicted++ }) }
 // forwarded requests were running.
 func (s *Stats) StreamRefused() { s.add(func() { s.streamFull++ }) }
 
+// RequestEvicted counts a forwarded request ended to make room for another.
+func (s *Stats) RequestEvicted() { s.add(func() { s.evicted++ }) }
+
 // HandshakeTooLarge counts a TLS handshake closed because the client sent
 // more than a handshake needs (a big ClientHello or client certificate).
 func (s *Stats) HandshakeTooLarge() { s.add(func() { s.tooLarge++ }) }
@@ -111,6 +115,7 @@ type Summary struct {
 	PublicHandshakesShed, ConnectionsRefused, StreamsRefused int64
 	ConnectionsEvicted                                       int64
 	HandshakesTooLarge                                       int64
+	RequestsEvicted                                          int64
 }
 
 // Take returns the counts and starts the next interval at zero.
@@ -121,12 +126,12 @@ func (s *Stats) Take() Summary {
 		HandshakesFailed: s.failed, HandshakesBusy: s.busy, HandshakeLogsSuppressed: s.suppressed,
 		HandshakesStalled: s.stalled, HandshakesShed: s.shed,
 		PublicHandshakesShed: s.publicShed, ConnectionsRefused: s.connRefused, StreamsRefused: s.streamFull, ConnectionsEvicted: s.connEvicted,
-		HandshakesTooLarge: s.tooLarge}
+		HandshakesTooLarge: s.tooLarge, RequestsEvicted: s.evicted}
 	if out.Served == nil {
 		out.Served = map[string]int64{}
 	}
 	s.served, s.notFound, s.unavailable, s.badRequest, s.failed, s.busy, s.suppressed, s.stalled, s.shed = nil, 0, 0, 0, 0, 0, 0, 0, 0
-	s.publicShed, s.connRefused, s.streamFull, s.connEvicted, s.tooLarge = 0, 0, 0, 0, 0
+	s.publicShed, s.connRefused, s.streamFull, s.connEvicted, s.tooLarge, s.evicted = 0, 0, 0, 0, 0, 0
 	return out
 }
 
@@ -149,7 +154,8 @@ func (s *Stats) Log(log *slog.Logger, interval time.Duration) {
 		"registrationHandshakeLogsSuppressed", sum.HandshakeLogsSuppressed,
 		"registrationHandshakesStalled", sum.HandshakesStalled, "registrationHandshakesShed", sum.HandshakesShed,
 		"handshakesShed", sum.PublicHandshakesShed, "connectionsRefused", sum.ConnectionsRefused, "connectionsEvicted", sum.ConnectionsEvicted,
-		"handshakesTooLarge", sum.HandshakesTooLarge, "requestsRefusedFull", sum.StreamsRefused)
+		"handshakesTooLarge", sum.HandshakesTooLarge, "requestsRefusedFull", sum.StreamsRefused,
+		"requestsEvicted", sum.RequestsEvicted)
 }
 
 // Run writes a summary every interval until ctx ends.

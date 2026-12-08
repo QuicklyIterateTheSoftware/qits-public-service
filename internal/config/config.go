@@ -105,6 +105,11 @@ type Config struct {
 	// QITS_PUBLIC_MAX_REQUESTS_PER_SESSION, default 16).
 	MaxRequests           int
 	MaxRequestsPerSession int
+	// MaxRequestsPerPrincipal caps the forwarded requests of one
+	// application (QITS_PUBLIC_MAX_REQUESTS_PER_PRINCIPAL, default 32). It
+	// must be below MaxRequests and at least MaxRequestsPerSession, so no
+	// application can hold every place.
+	MaxRequestsPerPrincipal int
 	// MaxRequestsPerSource caps the forwarded requests of one client
 	// address (QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE, default 16), with the
 	// same caveat as MaxConnectionsPerSource.
@@ -231,6 +236,17 @@ func Load() (Config, error) {
 	}
 	if c.MaxRequestsPerSession, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS_PER_SESSION", 16, 1024); err != nil {
 		return c, err
+	}
+	if c.MaxRequestsPerPrincipal, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS_PER_PRINCIPAL", 32, 1024); err != nil {
+		return c, err
+	}
+	if c.MaxRequestsPerPrincipal >= c.MaxRequests {
+		return c, fmt.Errorf("QITS_PUBLIC_MAX_REQUESTS_PER_PRINCIPAL: %d is not below QITS_PUBLIC_MAX_REQUESTS (%d): one application could hold every place",
+			c.MaxRequestsPerPrincipal, c.MaxRequests)
+	}
+	if c.MaxRequestsPerSession > c.MaxRequestsPerPrincipal {
+		return c, fmt.Errorf("QITS_PUBLIC_MAX_REQUESTS_PER_SESSION: %d is above QITS_PUBLIC_MAX_REQUESTS_PER_PRINCIPAL (%d)",
+			c.MaxRequestsPerSession, c.MaxRequestsPerPrincipal)
 	}
 	if c.MaxConnectionsPerSource, err = positiveAtMost("QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", 32, 4096); err != nil {
 		return c, err

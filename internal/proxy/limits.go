@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"qits.wohlben.eu/qits-public-service/internal/routing"
@@ -23,10 +24,9 @@ type Limits struct {
 	// forwarded request can hold a yamux receive window (256 KiB).
 	//
 	// Past a cap a request waits for a place up to QueueWait (default 2 s),
-	// with at most MaxStreams requests waiting, then answers 503. No running
-	// request is evicted for a new one: a flood would then cancel every
-	// running request. Instead every request ends by MaxDuration and by
-	// MinRate, so a place always frees within a bounded time.
+	// with at most MaxStreams requests waiting, then answers 503. While it
+	// waits it may end one older, slow request (see take). Every request
+	// also ends by MaxDuration and by MinRate.
 	MaxStreams           int
 	MaxStreamsPerSession int
 	MaxStreamsPerSource  int
@@ -50,6 +50,12 @@ type Limits struct {
 	// ResponseHeaderTimeout is how long a service may take to start its
 	// answer after the request was sent (default 60 s); then 504.
 	ResponseHeaderTimeout time.Duration
+	// MaxStreamsPerPrincipal caps the requests of one application (default
+	// half of MaxStreams); it is below MaxStreams.
+	MaxStreamsPerPrincipal int
+	// EvictAfter is the age from which a running request may be ended for
+	// a new one (default 10 s).
+	EvictAfter time.Duration
 }
 
 func (l *Limits) maxDuration() time.Duration { return orDefault(l.MaxDuration, 5*time.Minute) }
@@ -83,21 +89,51 @@ func (h *Handler) source(remote string) string {
 
 // slots counts the forwarded requests.
 type slots struct {
-	mu        sync.Mutex
-	running   int
-	waiting   int
-	perSess   map[*routing.Session]int
-	perSource map[string]int
-	freed     chan struct{} // closed and replaced when a place frees
-	lastWarn  time.Time
+	mu           sync.Mutex
+	running      int
+	waiting      int
+	perSess      map[*routing.Session]int
+	perPrincipal map[string]int
+	perSource    map[string]int
+	places       map[*place]bool
+	freed        chan struct{} // closed and replaced when a place frees
+	lastWarn     time.Time
+	lastEvict    time.Time
 }
 
+// place is one forwarded request's hold on a forwarding place.
+type place struct {
+	sess     *routing.Session
+	source   string
+	start    time.Time
+	moved    atomic.Int64 // body bytes, both ways
+	cancel   context.CancelCauseFunc
+	evicting bool // guarded by slots.mu
+}
+
+// errEvicted ends a request to make room for another (see take).
+var errEvicted = errors.New("ended to make room: the slowest request of an application past its share")
+
 // take reserves a forwarding place on sess for source, waiting up to
-// QueueWait, or reports false.
-func (h *Handler) take(ctx context.Context, sess *routing.Session, source string) bool {
+// QueueWait, or reports false. cancel ends the request if it is evicted.
+//
+// When a place is not free, the waiting request ends at most one running
+// request, older than EvictAfter, the one that moved the fewest bytes per
+// second:
+//   - of its own session, when the session is full;
+//   - of its own application, when the application is full;
+//   - of the application holding the most places, when all places are
+//     taken, the requesting application holds less than its share (all
+//     places over the applications holding any) and the other more.
+//
+// So slow clients cannot hold a service's places, and no application holds
+// more than its share while another waits. A new request cuts only one
+// older request, so a flood cannot cut fresh ones.
+func (h *Handler) take(ctx context.Context, sess *routing.Session, source string, cancel context.CancelCauseFunc) (*place, bool) {
 	maxAll := orDefaultInt(h.MaxStreams, 64)
 	maxSess := orDefaultInt(h.MaxStreamsPerSession, 16)
 	maxSource := orDefaultInt(h.MaxStreamsPerSource, 16)
+	maxPrincipal := orDefaultInt(h.MaxStreamsPerPrincipal, max(1, maxAll/2))
 	s := &h.slots
 	var timer *time.Timer
 	defer func() {
@@ -105,15 +141,20 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, source string
 			timer.Stop()
 		}
 	}()
-	waited := false
+	waited, evicted := false, false
 	for {
 		s.mu.Lock()
 		if s.perSess == nil {
 			s.perSess, s.perSource = map[*routing.Session]int{}, map[string]int{}
+			s.perPrincipal, s.places = map[string]int{}, map[*place]bool{}
 		}
-		if s.running < maxAll && s.perSess[sess] < maxSess && (source == "" || s.perSource[source] < maxSource) {
+		if s.running < maxAll && s.perSess[sess] < maxSess && s.perPrincipal[sess.Principal] < maxPrincipal &&
+			(source == "" || s.perSource[source] < maxSource) {
+			pl := &place{sess: sess, source: source, start: time.Now(), cancel: cancel}
+			s.places[pl] = true
 			s.running++
 			s.perSess[sess]++
+			s.perPrincipal[sess.Principal]++
 			if source != "" {
 				s.perSource[source]++
 			}
@@ -121,23 +162,32 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, source string
 				s.waiting--
 			}
 			s.mu.Unlock()
-			return true
+			return pl, true
 		}
 		if !waited {
 			if s.waiting >= maxAll {
 				s.mu.Unlock()
 				h.refused(sess, maxAll, maxSess, maxSource)
-				return false
+				return nil, false
 			}
 			s.waiting++
 			waited = true
 			timer = time.NewTimer(orDefault(h.QueueWait, 2*time.Second))
+		}
+		var victim *place
+		if !evicted {
+			if victim = s.victim(sess, maxAll, maxPrincipal, maxSess, orDefault(h.EvictAfter, 10*time.Second)); victim != nil {
+				victim.evicting, evicted = true, true
+			}
 		}
 		if s.freed == nil {
 			s.freed = make(chan struct{})
 		}
 		freed := s.freed
 		s.mu.Unlock()
+		if victim != nil {
+			h.evict(victim, sess)
+		}
 		select {
 		case <-freed:
 		case <-timer.C:
@@ -145,13 +195,78 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, source string
 			s.waiting--
 			s.mu.Unlock()
 			h.refused(sess, maxAll, maxSess, maxSource)
-			return false
+			return nil, false
 		case <-ctx.Done():
 			s.mu.Lock()
 			s.waiting--
 			s.mu.Unlock()
-			return false
+			return nil, false
 		}
+	}
+}
+
+// victim picks the request to end for a request of sess (see take), or
+// nil. The caller holds mu.
+func (s *slots) victim(sess *routing.Session, maxAll, maxPrincipal, maxSess int, evictAfter time.Duration) *place {
+	var in func(*place) bool
+	switch principal := sess.Principal; {
+	case s.perSess[sess] >= maxSess:
+		in = func(p *place) bool { return p.sess == sess }
+	case s.perPrincipal[principal] >= maxPrincipal:
+		in = func(p *place) bool { return p.sess.Principal == principal }
+	case s.running >= maxAll:
+		holders := len(s.perPrincipal)
+		if s.perPrincipal[principal] == 0 {
+			holders++
+		}
+		share := max(1, maxAll/holders)
+		if s.perPrincipal[principal] >= share {
+			return nil
+		}
+		most, top := 0, ""
+		for q, n := range s.perPrincipal {
+			if n > most {
+				most, top = n, q
+			}
+		}
+		if most <= share {
+			return nil
+		}
+		in = func(p *place) bool { return p.sess.Principal == top }
+	default:
+		return nil // a per-source cap: no request of another client is ended for it
+	}
+	now := time.Now()
+	var pick *place
+	var slowest float64
+	for p := range s.places {
+		age := now.Sub(p.start)
+		if p.evicting || age < evictAfter || !in(p) {
+			continue
+		}
+		if rate := float64(p.moved.Load()) / age.Seconds(); pick == nil || rate < slowest {
+			pick, slowest = p, rate
+		}
+	}
+	return pick
+}
+
+// evict ends victim and logs it, at most once per 10 s.
+func (h *Handler) evict(victim *place, waiting *routing.Session) {
+	victim.cancel(errEvicted)
+	h.Stats.RequestEvicted()
+	s := &h.slots
+	s.mu.Lock()
+	warn := time.Since(s.lastEvict) >= 10*time.Second
+	if warn {
+		s.lastEvict = time.Now()
+	}
+	running := s.running
+	s.mu.Unlock()
+	if warn {
+		h.log().Warn("ended the slowest request to make room", "event", "evicted", "reason", "slowest-request",
+			"principal", victim.sess.Principal, "session", victim.sess.ID, "age", time.Since(victim.start).Round(time.Millisecond).String(),
+			"bytes", victim.moved.Load(), "for", waiting.Principal, "running", running)
 	}
 }
 
@@ -190,17 +305,21 @@ func (h *Handler) streamsFull(sess *routing.Session) {
 	}
 }
 
-func (h *Handler) give(sess *routing.Session, source string) {
+func (h *Handler) give(p *place) {
 	s := &h.slots
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.places, p)
 	s.running--
-	if s.perSess[sess]--; s.perSess[sess] <= 0 {
-		delete(s.perSess, sess)
+	if s.perSess[p.sess]--; s.perSess[p.sess] <= 0 {
+		delete(s.perSess, p.sess)
 	}
-	if source != "" {
-		if s.perSource[source]--; s.perSource[source] <= 0 {
-			delete(s.perSource, source)
+	if s.perPrincipal[p.sess.Principal]--; s.perPrincipal[p.sess.Principal] <= 0 {
+		delete(s.perPrincipal, p.sess.Principal)
+	}
+	if p.source != "" {
+		if s.perSource[p.source]--; s.perSource[p.source] <= 0 {
+			delete(s.perSource, p.source)
 		}
 	}
 	if s.freed != nil {
@@ -260,8 +379,9 @@ func (m *meter) moved(n int, took time.Duration) {
 // meteredBody holds a request body's reads to the meter.
 type meteredBody struct {
 	io.ReadCloser
-	rc *http.ResponseController
-	m  *meter
+	rc    *http.ResponseController
+	m     *meter
+	moved *atomic.Int64
 }
 
 func (b *meteredBody) Read(p []byte) (int, error) {
@@ -274,6 +394,7 @@ func (b *meteredBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	_ = b.rc.SetReadDeadline(time.Time{})
 	b.m.moved(n, time.Since(now))
+	b.moved.Add(int64(n))
 	return n, err
 }
 
@@ -282,8 +403,9 @@ func (b *meteredBody) Read(p []byte) (int, error) {
 // request's context ends it at MaxDuration.
 type meteredWriter struct {
 	http.ResponseWriter
-	rc *http.ResponseController
-	m  *meter
+	rc    *http.ResponseController
+	m     *meter
+	moved *atomic.Int64
 }
 
 func (w *meteredWriter) Write(p []byte) (int, error) {
@@ -296,6 +418,7 @@ func (w *meteredWriter) Write(p []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(p)
 	_ = w.rc.SetWriteDeadline(time.Time{})
 	w.m.moved(n, time.Since(now))
+	w.moved.Add(int64(n))
 	return n, err
 }
 
