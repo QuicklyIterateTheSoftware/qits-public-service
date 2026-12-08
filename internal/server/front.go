@@ -633,8 +633,12 @@ func (f *Front) handle(accepted net.Conn, public *chanListener) {
 		// Nothing is refused for it.
 		f.Stats.HandshakeFailed()
 		if f.LogLimiter.Allow(addr) {
+			msg := err.Error()
+			if len(msg) > 256 {
+				msg = msg[:256] + "..."
+			}
 			f.log().Info("a registration handshake failed", "event", "refused",
-				"reason", "handshake", "remote", addr, "error", err.Error())
+				"reason", "handshake", "remote", addr, "error", msg)
 		} else {
 			f.Stats.HandshakeLogSuppressed()
 		}

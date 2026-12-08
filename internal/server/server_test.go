@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -490,6 +491,32 @@ func TestTheLimiterRefillsAndForgets(t *testing.T) {
 	var nilLimiter *server.Limiter
 	if !nilLimiter.Allow("a") {
 		t.Fatal("a nil limiter holds back")
+	}
+}
+
+// Many addresses (an IPv6 /64 holds 2^64) cannot each spend a burst: the
+// limiter keys an IPv6 address by its /64, and all keys share a total
+// bucket of four bursts.
+func TestTheLimiterBoundsManyAddresses(t *testing.T) {
+	l := &server.Limiter{Burst: 3, Refill: time.Hour}
+	allowed := 0
+	for i := range 1000 {
+		if l.Allow(fmt.Sprintf("2001:db8:%x::%x", i, i)) {
+			allowed++
+		}
+	}
+	if allowed > 12 {
+		t.Fatalf("1000 addresses got %d log lines", allowed)
+	}
+	l = &server.Limiter{Burst: 3, Refill: time.Hour}
+	allowed = 0
+	for i := range 100 {
+		if l.Allow(fmt.Sprintf("2001:db8::%x", i)) {
+			allowed++
+		}
+	}
+	if allowed != 3 {
+		t.Fatalf("100 addresses of one /64 got %d lines, want one burst of 3", allowed)
 	}
 }
 

@@ -56,6 +56,29 @@ type Handler struct {
 	Limits
 
 	slots slots
+
+	failMu   sync.Mutex
+	failLast time.Time
+	failRest int // failures since the last line
+}
+
+// failed counts a forwarded request that broke off; an anonymous client
+// can cause any number, so at most one line per 10 s is logged, with the
+// count since the last one.
+func (h *Handler) failed(sess *routing.Session, prefix string, err error) {
+	h.Stats.ForwardFailed()
+	h.failMu.Lock()
+	h.failRest++
+	now := time.Now()
+	if now.Sub(h.failLast) < 10*time.Second {
+		h.failMu.Unlock()
+		return
+	}
+	n := h.failRest
+	h.failLast, h.failRest = now, 0
+	h.failMu.Unlock()
+	h.log().Info("forwarded requests failed (at most one line per 10 s; the summary counts each)", "failed", n,
+		"session", sess.ID, "serial", sess.Serial, "prefix", prefix, "lastError", cut(err.Error(), 256))
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -321,7 +344,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			h.log().Info("a forwarded request failed", "session", sess.ID, "serial", sess.Serial, "prefix", prefix, "error", err)
+			h.failed(sess, prefix, err)
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
 				w.WriteHeader(http.StatusGatewayTimeout)

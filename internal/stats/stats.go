@@ -14,22 +14,23 @@ import (
 // Stats are the counters since the last summary. A nil *Stats counts
 // nothing.
 type Stats struct {
-	mu          sync.Mutex
-	served      map[string]int64
-	notFound    int64
-	unavailable int64
-	badRequest  int64
-	failed      int64
-	busy        int64
-	suppressed  int64
-	stalled     int64
-	shed        int64
-	publicShed  int64
-	connRefused int64
-	connEvicted int64
-	streamFull  int64
-	tooLarge    int64
-	evicted     int64
+	mu            sync.Mutex
+	served        map[string]int64
+	notFound      int64
+	unavailable   int64
+	badRequest    int64
+	failed        int64
+	busy          int64
+	suppressed    int64
+	stalled       int64
+	shed          int64
+	publicShed    int64
+	connRefused   int64
+	connEvicted   int64
+	streamFull    int64
+	tooLarge      int64
+	evicted       int64
+	forwardFailed int64
 }
 
 func (s *Stats) add(f func()) {
@@ -94,6 +95,10 @@ func (s *Stats) StreamRefused() { s.add(func() { s.streamFull++ }) }
 // RequestEvicted counts a forwarded request ended to make room for another.
 func (s *Stats) RequestEvicted() { s.add(func() { s.evicted++ }) }
 
+// ForwardFailed counts a forwarded request that broke off (the client or
+// the service went away, a timeout) and got 502 or 504.
+func (s *Stats) ForwardFailed() { s.add(func() { s.forwardFailed++ }) }
+
 // HandshakeTooLarge counts a TLS handshake closed because the client sent
 // more than a handshake needs (a big ClientHello or client certificate).
 func (s *Stats) HandshakeTooLarge() { s.add(func() { s.tooLarge++ }) }
@@ -116,6 +121,7 @@ type Summary struct {
 	ConnectionsEvicted                                       int64
 	HandshakesTooLarge                                       int64
 	RequestsEvicted                                          int64
+	ForwardsFailed                                           int64
 }
 
 // Take returns the counts and starts the next interval at zero.
@@ -126,12 +132,12 @@ func (s *Stats) Take() Summary {
 		HandshakesFailed: s.failed, HandshakesBusy: s.busy, HandshakeLogsSuppressed: s.suppressed,
 		HandshakesStalled: s.stalled, HandshakesShed: s.shed,
 		PublicHandshakesShed: s.publicShed, ConnectionsRefused: s.connRefused, StreamsRefused: s.streamFull, ConnectionsEvicted: s.connEvicted,
-		HandshakesTooLarge: s.tooLarge, RequestsEvicted: s.evicted}
+		HandshakesTooLarge: s.tooLarge, RequestsEvicted: s.evicted, ForwardsFailed: s.forwardFailed}
 	if out.Served == nil {
 		out.Served = map[string]int64{}
 	}
 	s.served, s.notFound, s.unavailable, s.badRequest, s.failed, s.busy, s.suppressed, s.stalled, s.shed = nil, 0, 0, 0, 0, 0, 0, 0, 0
-	s.publicShed, s.connRefused, s.streamFull, s.connEvicted, s.tooLarge, s.evicted = 0, 0, 0, 0, 0, 0
+	s.publicShed, s.connRefused, s.streamFull, s.connEvicted, s.tooLarge, s.evicted, s.forwardFailed = 0, 0, 0, 0, 0, 0, 0
 	return out
 }
 
@@ -155,7 +161,7 @@ func (s *Stats) Log(log *slog.Logger, interval time.Duration) {
 		"registrationHandshakesStalled", sum.HandshakesStalled, "registrationHandshakesShed", sum.HandshakesShed,
 		"handshakesShed", sum.PublicHandshakesShed, "connectionsRefused", sum.ConnectionsRefused, "connectionsEvicted", sum.ConnectionsEvicted,
 		"handshakesTooLarge", sum.HandshakesTooLarge, "requestsRefusedFull", sum.StreamsRefused,
-		"requestsEvicted", sum.RequestsEvicted)
+		"requestsEvicted", sum.RequestsEvicted, "forwardsFailed", sum.ForwardsFailed)
 }
 
 // Run writes a summary every interval until ctx ends.

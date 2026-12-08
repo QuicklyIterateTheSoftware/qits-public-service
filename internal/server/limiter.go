@@ -20,6 +20,7 @@ type Limiter struct {
 
 	mu      sync.Mutex
 	buckets map[string]*bucket
+	total   *bucket // all keys together: 4 bursts, refilled 4 times as fast
 	now     func() time.Time
 }
 
@@ -46,15 +47,29 @@ func (l *Limiter) refilled(b *bucket, now time.Time) {
 	b.at = now
 }
 
-// Allow takes a token from addr and reports whether there was one. A nil
-// Limiter allows everything.
+// Allow takes a token from addr's bucket and one from the total bucket,
+// and reports whether there were both. An IPv6 address counts by its /64
+// (SourceKey), and the total bucket bounds what many addresses can spend.
+// A nil Limiter allows everything.
 func (l *Limiter) Allow(addr string) bool {
 	if l == nil {
 		return true
 	}
+	addr = SourceKey(addr)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.clock()
+	if l.total == nil {
+		l.total = &bucket{tokens: float64(4 * l.Burst), at: now}
+	}
+	if l.Refill > 0 {
+		l.total.tokens += 4 * float64(now.Sub(l.total.at)) / float64(l.Refill)
+	}
+	l.total.tokens = min(l.total.tokens, float64(4*l.Burst))
+	l.total.at = now
+	if l.total.tokens < 1 {
+		return false
+	}
 	if l.buckets == nil {
 		l.buckets = map[string]*bucket{}
 	}
@@ -69,6 +84,7 @@ func (l *Limiter) Allow(addr string) bool {
 		return false
 	}
 	b.tokens--
+	l.total.tokens--
 	return true
 }
 

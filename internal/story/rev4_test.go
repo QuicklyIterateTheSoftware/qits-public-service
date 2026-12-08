@@ -72,3 +72,45 @@ func TestFreshCookieNamesKeepNothingAndLogOnce(t *testing.T) {
 		t.Errorf("96000 dropped cookie names grew the heap by %d MiB", grew>>20)
 	}
 }
+
+// failingBody sends one byte, then breaks off.
+type failingBody struct{ sent bool }
+
+func (b *failingBody) Read(p []byte) (int, error) {
+	if !b.sent {
+		b.sent = true
+		p[0] = 'x'
+		return 1, nil
+	}
+	return 0, fmt.Errorf("client gives up")
+}
+
+// An anonymous client whose request bodies break off writes at most one
+// log line per 10 s about it; the summary counts every one.
+func TestBrokenOffRequestsAreCountedNotLoggedEach(t *testing.T) {
+	cw := &countWriter{}
+	e := start(t, options{log: slog.New(slog.NewJSONHandler(cw, nil))})
+	c := e.dial(t, "qits-onboarding-service")
+	c.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.Copy(io.Discard, r.Body) }))
+	mustClaim(t, c, "/onboarding/api/redeem")
+	l0 := cw.lines.Load()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				req, _ := http.NewRequest(http.MethodPost, e.publicURL+"/onboarding/api/redeem", &failingBody{})
+				req.ContentLength = 1000
+				if res, err := e.public.Do(req); err == nil {
+					_, _ = io.Copy(io.Discard, res.Body)
+					res.Body.Close()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if lines := cw.lines.Load() - l0; lines > 3 {
+		t.Fatalf("400 broken-off requests wrote %d log lines", lines)
+	}
+}

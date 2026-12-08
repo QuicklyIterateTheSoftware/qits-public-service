@@ -91,7 +91,7 @@ ruling of 2026-12-08). Every line has `event` where an operator needs to find it
 | `release` | INFO | a service releases its prefixes | `principal`, `instance`, `serial` |
 | `evicted` | WARN, at most once per 10 s | a request stalled on its client is ended to make room (see Memory limits) | `reason: stalled`, `principal`, `session`, `age`, `for`, `running` |
 | `session-end` | INFO | a session ends | `principal`, `instance`, `serial`, `service` |
-| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one), `handshakesShed`, `handshakesTooLarge`, `requestsEvicted`, `connectionsEvicted`, `connectionsRefused`, `requestsRefusedFull` (the memory limits below) |
+| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one), `handshakesShed`, `handshakesTooLarge`, `requestsEvicted`, `forwardsFailed` (502 or 504: a client or service broke off; logged at most once per 10 s with the count), `connectionsEvicted`, `connectionsRefused`, `requestsRefusedFull` (the memory limits below) |
 
 `instance` is what the client sent; `serial` is its workload certificate's serial (hex), which the
 client cannot choose. A line about a session carries both.
@@ -148,7 +148,9 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   checked; a stalled, shed or busy registration is counted apart, as no failure.
 - The log lines of failed registration handshakes are limited per source address: 20, then one more
   every 3 s (`QITS_PUBLIC_HANDSHAKE_FAILURE_BURST`, `QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL`), at most
-  10 000 addresses held. Every failure is still counted in the summary.
+  10 000 addresses held. An IPv6 address counts by its /64, and all addresses together get four
+  times the burst, refilled four times as fast. The error is cut to 256 bytes. Every failure is
+  still counted in the summary.
 - A claim may carry `"instance"`, the task's host name (the client libraries send it); without it
   the certificate's serial stands for the task. It tells a hand-over from a second session.
   `instance`, `service` and `version` are at most 128 bytes of `A-Z a-z 0-9 . _ : -`; a claim with
