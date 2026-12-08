@@ -217,6 +217,9 @@ func canonical(u *url.URL) bool {
 	return path.Clean(trimmed) == trimmed
 }
 
+// MaxResponseHeaderBytes caps the response headers of a service.
+const MaxResponseHeaderBytes = 64 << 10
+
 func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string, sess *routing.Session, stream net.Conn) {
 	var once sync.Once
 	transport := &http.Transport{
@@ -231,6 +234,9 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 		},
 		DisableKeepAlives:  true,
 		DisableCompression: true,
+		// Go's default is 10 MiB of response headers, held in memory.
+		MaxResponseHeaderBytes: MaxResponseHeaderBytes,
+		ResponseHeaderTimeout:  orDefault(h.ResponseHeaderTimeout, time.Minute),
 	}
 	defer transport.CloseIdleConnections()
 	rp := &httputil.ReverseProxy{
@@ -254,7 +260,12 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			h.log().Info("a forwarded request failed", "session", sess.ID, "prefix", prefix, "error", err)
+			h.log().Info("a forwarded request failed", "session", sess.ID, "serial", sess.Serial, "prefix", prefix, "error", err)
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				w.WriteHeader(http.StatusGatewayTimeout)
+				return
+			}
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}

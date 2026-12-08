@@ -76,6 +76,7 @@ type options struct {
 	minRate                    int64
 	sharedSources              bool
 	streamCloseTimeout         time.Duration
+	responseHeaderTimeout      time.Duration
 }
 
 func start(t *testing.T, o options) *env {
@@ -109,7 +110,7 @@ func start(t *testing.T, o options) *env {
 		Started: time.Now(), HoldWindow: o.holdWindow, HoldMax: o.holdMax,
 		Limits: proxy.Limits{MaxStreams: o.maxRequests, MaxStreamsPerSession: o.maxPerSession, BodyTimeout: o.bodyTimeout,
 			MaxStreamsPerSource: o.maxPerSource, QueueWait: o.queueWait, MaxDuration: o.maxDuration, MinRate: o.minRate,
-			SharedSources: o.sharedSources},
+			SharedSources: o.sharedSources, ResponseHeaderTimeout: o.responseHeaderTimeout},
 	}
 	if o.addr == "" {
 		o.addr = "127.0.0.1:0"

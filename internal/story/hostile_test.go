@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -220,5 +221,54 @@ func TestStreamsAServiceLeavesOpenAreCapped(t *testing.T) {
 	time.Sleep(time.Second)
 	if res, _ := e.get(t, "/githost/public/x", nil); res.StatusCode != http.StatusOK {
 		t.Fatalf("after the close timeout: %d", res.StatusCode)
+	}
+}
+
+// A service's response headers are at most 64 KiB: Go's transport alone
+// takes 10 MiB and holds them in memory. A bigger answer is 502.
+func TestBigResponseHeadersAnswer502(t *testing.T) {
+	e := start(t, options{})
+	svc := e.dial(t, "qits-githost-goservice")
+	mustClaim(t, svc, "/githost/public")
+	big := strings.Repeat("a", 1<<20)
+	svc.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/githost/public/big" {
+			w.Header().Set("X-Big", big)
+		} else {
+			w.Header().Set("X-Small", big[:32<<10])
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	if res, _ := e.get(t, "/githost/public/big", nil); res.StatusCode != http.StatusBadGateway {
+		t.Fatalf("1 MiB of response headers answered %d", res.StatusCode)
+	}
+	if res, _ := e.get(t, "/githost/public/small", nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("32 KiB of response headers answered %d", res.StatusCode)
+	}
+}
+
+// A service that does not start its answer within ResponseHeaderTimeout
+// answers 504, and its place frees.
+func TestAServiceThatDoesNotAnswerTimesOut(t *testing.T) {
+	e := start(t, options{responseHeaderTimeout: 300 * time.Millisecond})
+	svc := e.dial(t, "qits-githost-goservice")
+	mustClaim(t, svc, "/githost/public")
+	release := make(chan struct{})
+	defer close(release)
+	svc.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	began := time.Now()
+	client := &http.Client{Transport: e.public.Transport, Timeout: 5 * time.Second}
+	res, err := client.Get(e.publicURL + "/githost/public/x")
+	if err != nil {
+		t.Fatalf("no answer: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusGatewayTimeout || time.Since(began) > 3*time.Second {
+		t.Fatalf("answered %d after %s", res.StatusCode, time.Since(began))
 	}
 }

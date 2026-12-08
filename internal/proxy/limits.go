@@ -47,6 +47,9 @@ type Limits struct {
 	// swarm's ingress mode; then the per-source cap does not act. False, the
 	// default, keeps it.
 	SharedSources bool
+	// ResponseHeaderTimeout is how long a service may take to start its
+	// answer after the request was sent (default 60 s); then 504.
+	ResponseHeaderTimeout time.Duration
 }
 
 func (l *Limits) maxDuration() time.Duration { return orDefault(l.MaxDuration, 5*time.Minute) }

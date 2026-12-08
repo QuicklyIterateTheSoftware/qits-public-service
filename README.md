@@ -240,6 +240,8 @@ worst case fits it:
   `Retry-After`. No running request is cut for a new one: a flood could then cut every running
   request. The duration and rate limits free a place within bounded time instead. Each forwarded
   request can hold yamux's smallest receive window, 256 KiB.
+- A service's response headers: at most 64 KiB, else 502; they must arrive within 60 s of the
+  request, else 504. (Go's transport alone takes 10 MiB and waits for ever.)
 - Registrations waiting for their certificate: 512; claiming sessions: 128.
 
 **Client addresses.** A per-address cap counts an IPv4 address (also written IPv4-mapped) by
