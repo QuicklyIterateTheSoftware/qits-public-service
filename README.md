@@ -153,9 +153,11 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   the certificate's serial stands for the task. It tells a hand-over from a second session.
   `instance`, `service` and `version` are at most 128 bytes of `A-Z a-z 0-9 . _ : -`; a claim with
   anything else ends the session (logged `refused`, `bad-label`). A claim with no prefix is refused.
-- A session cannot flood the log. Lines about one session: 20 at once, then one per 10 s; the rest
-  are counted in its `session-end` line (`logLinesSuppressed`). Ten refused claims, unknown ops or
-  `release` lines end the session (`control-flood`). A refused registration (`bad-identity`, a
+- A session cannot flood the log. Lines that change what a session holds (`registered`,
+  `handover`, `release`) are always logged; a claim identical to the one held is not. Other lines
+  about one session (refused claims, unknown ops): 5 at once, then one per 10 s; the rest are
+  counted in its `session-end` line (`logLinesSuppressed`). Ten refused claims, unknown ops,
+  `release` lines or claims after the first end the session (`control-flood`). A refused registration (`bad-identity`, a
   session cap) is logged at most once per 10 s per reason and application. Values a client sent
   are cut to 128 bytes in the log.
 - yamux: the service is the yamux client. The first stream it opens is the control stream, JSON

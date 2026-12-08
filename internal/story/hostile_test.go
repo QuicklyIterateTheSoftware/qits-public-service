@@ -131,17 +131,20 @@ func TestAStreamTheServiceOpensEndsTheSession(t *testing.T) {
 
 // Two tasks of one application claim the same prefix again and again: the
 // hand-over check reads the other session's names while that session's own
-// claim writes them. Under -race this must stay quiet.
+// claim writes them. Under -race this must stay quiet. Each session claims
+// as often as its strikes allow (a claim after the first is one).
 func TestRepeatedClaimsOfTwoTasksDoNotRace(t *testing.T) {
 	e := start(t, options{})
-	a := e.dialAs(t, "qits-githost-goservice", "a")
-	b := e.dialAs(t, "qits-githost-goservice", "b")
+	var clients []*testclient.Client
+	for _, name := range []string{"a", "b", "c", "d"} {
+		clients = append(clients, e.dialAs(t, "qits-githost-goservice", name))
+	}
 	var wg sync.WaitGroup
-	for _, c := range []*testclient.Client{a, b} {
+	for _, c := range clients {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for range 100 {
+			for range 9 {
 				if m, err := c.Claim("/githost/public"); err != nil || m.Op != "claimed" {
 					t.Errorf("claim: %+v, %v", m, err)
 					return
@@ -705,5 +708,34 @@ func TestClaimNamesAreShortTokens(t *testing.T) {
 	mustClaim(t, ok, "/githost/public")
 	if m, err := ok.Claim(); err != nil || m.Op != "refused" {
 		t.Fatalf("a claim with no prefix: %+v, %v", m, err)
+	}
+}
+
+// The log limiter never hides a change: a session that spent its log
+// budget on junk still has its claim logged, and its hand-over too.
+// Repeated claims count as strikes and end the session.
+func TestAFloodDoesNotHideAChangedClaim(t *testing.T) {
+	lines := &logLines{}
+	e := start(t, options{log: slog.New(slog.NewJSONHandler(lines, nil))})
+	first := e.dialAs(t, "qits-githost-goservice", "task-1")
+	mustClaim(t, first, "/githost/public")
+	c := e.rawSession(t, "qits-githost-goservice")
+	go func() { _, _ = io.Copy(io.Discard, c) }()
+	junk := []byte(strings.Repeat(`{"op":"x"}`+"\n", 8))
+	_, _ = c.Write(append(frame(yamuxData, yamuxSYN, 1, uint32(len(junk))), junk...))
+	time.Sleep(200 * time.Millisecond)
+	claim := []byte(`{"op":"claim","prefixes":["/githost/public"],"instance":"task-2"}` + "\n")
+	_, _ = c.Write(append(frame(yamuxData, 0, 1, uint32(len(claim))), claim...))
+	for end := time.Now().Add(3 * time.Second); len(lines.events("registered")) < 2 || len(lines.events("handover")) < 1; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("after a flood, the claim logged %d registered and %d handover lines",
+				len(lines.events("registered")), len(lines.events("handover")))
+		}
+	}
+	// Eight strikes so far, the first claim is free: two more claims end it.
+	again := []byte(strings.Repeat(`{"op":"claim","prefixes":["/githost/public"],"instance":"task-2"}`+"\n", 2))
+	_, _ = c.Write(append(frame(yamuxData, 0, 1, uint32(len(again))), again...))
+	if !ended(c, 3*time.Second) {
+		t.Fatal("repeated claims did not end the session")
 	}
 }

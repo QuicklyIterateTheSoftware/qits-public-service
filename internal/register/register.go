@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -104,6 +105,7 @@ type conn struct {
 
 	// The control loop's own: no lock.
 	strikes    int
+	held       string // the prefixes and label of the last granted claim
 	tokens     float64
 	lastLog    time.Time
 	suppressed int
@@ -205,14 +207,18 @@ const (
 // [A-Za-z0-9._:-], so a log line about a session stays short.
 var labelGrammar = regexp.MustCompile(`^[A-Za-z0-9._:-]{0,128}$`)
 
-// maxStrikes is how many refused claims, unknown ops and release lines a
-// session may send; the next ends it. A service sends a few in its life.
+// maxStrikes is how many refused claims, unknown ops, release lines and
+// claims after the first a session may send; the tenth ends it. A service
+// sends a few in its life.
 const maxStrikes = 10
 
-// The log lines about one session: logBurst at once, then one per
-// logEvery; the rest are counted and the count logged at its end.
+// The log lines about one session that change nothing (refused claims,
+// unknown ops, a claim identical to the one it holds): logBurst at once,
+// then one per logEvery; the rest are counted and the count logged at its
+// end. Lines that change which prefixes a session holds (registered,
+// handover, release) are always logged: strikes bound them.
 const (
-	logBurst = 20
+	logBurst = 5
 	logEvery = 10 * time.Second
 )
 
@@ -436,10 +442,9 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		case "release":
 			c.strikes++
 			s.Registry.Release(sess)
-			if c.logs() {
-				s.log().Info("a claiming session released its prefixes", "event", "release", "session", sess.ID,
-					"principal", sess.Principal, "instance", sess.Label().Instance, "serial", sess.Serial)
-			}
+			c.held = ""
+			s.log().Info("a claiming session released its prefixes", "event", "release", "session", sess.ID,
+				"principal", sess.Principal, "instance", sess.Label().Instance, "serial", sess.Serial)
 		default:
 			c.strikes++
 			if c.logs() {
@@ -508,11 +513,21 @@ func (s *Server) claim(c *conn, m Message) bool {
 		}
 		return s.refuse(c, reason, refused)
 	}
-	if c.logs() {
+	// Every claim after the first is a strike; only a claim identical to
+	// the one held goes unlogged (beyond the limiter).
+	if c.granted.Load() {
+		c.strikes++
+	}
+	key := slices.Sorted(slices.Values(prefixes))
+	held := strings.Join(key, ",") + "\x00" + label.Service + "\x00" + label.Version + "\x00" + label.Instance
+	if held != c.held {
+		c.held = held
 		s.log().Info("a service claimed prefixes", "event", "registered", "session", sess.ID,
 			"principal", sess.Principal, "instance", label.Instance, "serial", sess.Serial, "service", label.Service,
 			"version", label.Version, "prefixes", strings.Join(prefixes, ","))
 		s.handOver(sess, prefixes)
+	} else if c.logs() {
+		s.log().Info("a service claimed the prefixes it holds again", "session", sess.ID, "serial", sess.Serial)
 	}
 	c.granted.Store(true)
 	if prefixes == nil {
