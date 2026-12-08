@@ -16,7 +16,7 @@ func setAll(t *testing.T, anchors string) {
 	for _, name := range []string{"QITS_HTTP_ADDR", "QITS_PUBLIC_ADDR", "QITS_TLS_CERT_FILE", "QITS_TLS_KEY_FILE", "QITS_TLS_RELOAD_INTERVAL", "QITS_PUBLIC_DRAIN_TIMEOUT",
 		"QITS_PUBLIC_HOST", "QITS_PUBLIC_HOLD_WINDOW", "QITS_PUBLIC_HOLD_MAX", "QITS_PUBLIC_TASK_ID",
 		"QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY", "QITS_PUBLIC_HANDSHAKE_FAILURE_BURST", "QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL", "QITS_PUBLIC_SUMMARY_INTERVAL",
-		"QITS_PUBLIC_MAX_REGISTERING", "QITS_PUBLIC_HANDSHAKE_TIMEOUT"} {
+		"QITS_PUBLIC_MAX_REGISTERING", "QITS_PUBLIC_HANDSHAKE_TIMEOUT", "QITS_PUBLIC_SLOT_WAIT", "QITS_PUBLIC_CERT_TIMEOUT", "QITS_PUBLIC_MAX_PENDING"} {
 		t.Setenv(name, "")
 	}
 	t.Setenv("QITS_DOMAIN", "example.test")
@@ -34,7 +34,8 @@ func TestDefaults(t *testing.T) {
 		c.CertInterval != time.Minute || c.DrainTimeout != 110*time.Second || c.PublicHost != "public.qits.example.test" ||
 		c.HoldWindow != 30*time.Second || c.HoldMax != 10*time.Second || c.TaskID == "" ||
 		c.MaxClientValidity != 24*time.Hour+10*time.Minute || c.FailureBurst != 20 || c.FailureRefill != 3*time.Second ||
-		c.SummaryInterval != 5*time.Minute || c.MaxRegistering != 64 || c.HandshakeTimeout != 10*time.Second {
+		c.SummaryInterval != 5*time.Minute || c.MaxRegistering != 64 || c.HandshakeTimeout != 10*time.Second ||
+		c.SlotWait != 5*time.Second || c.CertTimeout != 3*time.Second || c.MaxPending != 4096 {
 		t.Fatalf("defaults: %+v", c)
 	}
 	if c.Claims.Holder("/onboarding/api/redeem") != "application:qits-onboarding-service" || c.Anchors == nil {

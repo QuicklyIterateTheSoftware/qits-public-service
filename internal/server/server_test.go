@@ -275,7 +275,7 @@ func (l *lockedLog) count(text string) int {
 	return strings.Count(l.b.String(), text)
 }
 
-func startLimited(t *testing.T, maxRegistering int) *limitedEnv {
+func startLimited(t *testing.T, maxRegistering int, tune ...func(*server.Front)) *limitedEnv {
 	t.Helper()
 	public, anchors := testpki.NewCA(t, "public"), testpki.NewCA(t, "anchors")
 	certs := loaded(t, public)
@@ -292,6 +292,9 @@ func startLimited(t *testing.T, maxRegistering int) *limitedEnv {
 		LogLimiter:        &server.Limiter{Burst: 3, Refill: time.Hour},
 		MaxRegistering:    maxRegistering, HandshakeTimeout: 5 * time.Second,
 		Stats: e.counts, Log: slog.New(slog.NewJSONHandler(e.logged, nil))}
+	for _, f := range tune {
+		f(e.front)
+	}
 	srv := server.Public("", server.NotFound(), certs)
 	go e.front.Serve(ln, srv)
 	t.Cleanup(func() { e.front.Close(); srv.Close() })
@@ -331,36 +334,117 @@ func TestBadRegistrationsCannotLockOutValidOnes(t *testing.T) {
 	}
 }
 
-// With every registration slot held by a client that stalls before showing
-// its certificate, a valid registration waits for the slot and then passes:
-// the cap delays, it does not lock out. The stalled client's timeout is no
-// failure counted against anyone.
-func TestTheRegistrationCapDelaysButDoesNotRefuse(t *testing.T) {
-	e := startLimited(t, 1)
-	stalled := make(chan struct{})
-	go func() {
-		defer close(stalled)
-		c, err := tls.Dial("tcp", e.addr, &tls.Config{
-			RootCAs: e.public.Pool(), ServerName: "public.qits.example.test", NextProtos: []string{"qits-public/1"},
-			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-				time.Sleep(time.Second) // holds the one slot
-				return &e.good, nil
-			},
-		})
-		if err == nil {
-			c.Close()
+// stall opens n registrations that send their ClientHello and then never
+// their certificate, until the test ends.
+func stall(t *testing.T, e *limitedEnv, n int) {
+	t.Helper()
+	never := make(chan struct{})
+	var wg sync.WaitGroup
+	t.Cleanup(func() { close(never); wg.Wait() })
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := tls.Dial("tcp", e.addr, &tls.Config{
+				RootCAs: e.public.Pool(), ServerName: "public.qits.example.test", NextProtos: []string{"qits-public/1"},
+				GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+					<-never
+					return nil, errors.New("stalled")
+				},
+			})
+			if err == nil {
+				c.Close()
+			}
+		}()
+	}
+}
+
+// totals sums the counters until want holds or 5 s pass.
+func totals(e *limitedEnv, want func(stats.Summary) bool) stats.Summary {
+	var sum stats.Summary
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		s := e.counts.Take()
+		sum.HandshakesStalled += s.HandshakesStalled
+		sum.HandshakesShed += s.HandshakesShed
+		sum.HandshakesBusy += s.HandshakesBusy
+		sum.HandshakesFailed += s.HandshakesFailed
+		if want(sum) {
+			break
 		}
-	}()
-	time.Sleep(200 * time.Millisecond)
+	}
+	return sum
+}
+
+// More stalled hellos than there are verification slots hold none: a valid
+// registration passes at once, well inside the certificate deadline, and the
+// stalled ones are closed when their deadline ends, counted as stalled.
+func TestStalledHellosHoldNoVerificationSlot(t *testing.T) {
+	e := startLimited(t, 64, func(f *server.Front) { f.CertTimeout = 500 * time.Millisecond })
+	stall(t, e, 100)
+	time.Sleep(100 * time.Millisecond)
 	began := time.Now()
 	if !registersFrom(t, "127.0.0.1", e.addr, e.public, e.good) {
-		t.Fatal("a valid registration was refused while the slot was held")
+		t.Fatal("a valid registration was refused behind stalled hellos")
 	}
-	if time.Since(began) < 500*time.Millisecond {
-		t.Error("the registration did not wait for the slot")
+	if took := time.Since(began); took >= 500*time.Millisecond {
+		t.Errorf("the valid registration took %s, as long as the certificate deadline", took)
 	}
-	<-stalled
-	if sum := e.counts.Take(); sum.HandshakesBusy != 0 {
+	sum := totals(e, func(s stats.Summary) bool { return s.HandshakesStalled >= 100 })
+	if sum.HandshakesStalled != 100 || sum.HandshakesFailed != 0 || sum.HandshakesBusy != 0 {
+		t.Fatalf("counted %+v", sum)
+	}
+}
+
+// Past MaxPending the oldest waiting registration is closed; a new one is
+// never refused.
+func TestTheOldestStalledRegistrationIsShed(t *testing.T) {
+	e := startLimited(t, 64, func(f *server.Front) { f.MaxPending = 10; f.CertTimeout = 3 * time.Second })
+	stall(t, e, 20)
+	sum := totals(e, func(s stats.Summary) bool { return s.HandshakesShed >= 10 })
+	if sum.HandshakesShed != 10 {
+		t.Fatalf("shed %+v, want 10", sum)
+	}
+	if !registersFrom(t, "127.0.0.1", e.addr, e.public, e.good) {
+		t.Fatal("a valid registration was refused while the waiting list was full")
+	}
+}
+
+// A valid registration whose certificate finds every slot in use waits for
+// one, within its own wait budget, and passes. Past the budget it ends,
+// counted as busy, and the client dials again.
+func TestARegistrationWaitsForAVerificationSlot(t *testing.T) {
+	held := make(chan struct{}, 1)
+	e := startLimited(t, 1, func(f *server.Front) {
+		f.SlotWait = 3 * time.Second
+		var once sync.Once
+		server.SetHold(f, func() { once.Do(func() { held <- struct{}{}; time.Sleep(time.Second) }) })
+	})
+	first := make(chan bool)
+	go func() { first <- registersFrom(t, "127.0.0.1", e.addr, e.public, e.good) }()
+	<-held
+	began := time.Now()
+	if !registersFrom(t, "127.0.0.1", e.addr, e.public, e.good) {
+		t.Fatal("a valid registration waiting for the slot was refused")
+	}
+	if took := time.Since(began); took < 500*time.Millisecond {
+		t.Errorf("took %s: it did not wait for the slot", took)
+	}
+	if !<-first {
+		t.Fatal("the slot holder was refused")
+	}
+
+	short := startLimited(t, 1, func(f *server.Front) {
+		f.SlotWait = 200 * time.Millisecond
+		var once sync.Once
+		server.SetHold(f, func() { once.Do(func() { held <- struct{}{}; time.Sleep(time.Second) }) })
+	})
+	go func() { first <- registersFrom(t, "127.0.0.1", short.addr, short.public, short.good) }()
+	<-held
+	if registersFrom(t, "127.0.0.1", short.addr, short.public, short.good) {
+		t.Fatal("passed without a slot")
+	}
+	<-first
+	if sum := totals(short, func(s stats.Summary) bool { return s.HandshakesBusy >= 1 }); sum.HandshakesBusy != 1 || sum.HandshakesFailed != 0 {
 		t.Fatalf("counted %+v", sum)
 	}
 }

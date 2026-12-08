@@ -87,6 +87,9 @@ func run(log *slog.Logger) error {
 		MaxClientValidity: cfg.MaxClientValidity,
 		LogLimiter:        &server.Limiter{Burst: cfg.FailureBurst, Refill: cfg.FailureRefill},
 		MaxRegistering:    cfg.MaxRegistering,
+		SlotWait:          cfg.SlotWait,
+		CertTimeout:       cfg.CertTimeout,
+		MaxPending:        cfg.MaxPending,
 		HandshakeTimeout:  cfg.HandshakeTimeout,
 		Stats:             counts, Log: log,
 	}

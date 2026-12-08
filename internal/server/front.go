@@ -1,6 +1,7 @@
 package server
 
 import (
+	"container/list"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -42,16 +43,28 @@ type Front struct {
 	// LogLimiter limits the log lines of failed registration handshakes per
 	// source address; nil logs every one. It never refuses a connection.
 	LogLimiter *Limiter
-	// MaxRegistering caps registration handshakes in flight at once (default
-	// 64). A registration over the cap waits for a slot, at most until its
-	// handshake times out: under a flood a valid registration is delayed,
-	// never refused by an address or a count of failures. This bounds the
-	// CPU a flood spends on signatures and certificate checks.
+	// MaxRegistering caps the registration certificate checks that run at
+	// once (default 64). A slot is taken only once the client's certificate
+	// has arrived, around its verification, so a client that stalls before
+	// sending it holds none.
 	MaxRegistering int
+	// SlotWait is how long a registration whose certificate arrived waits
+	// for a slot (default 5 s), apart from the other deadlines. Past it the
+	// handshake ends and the client dials again; it is counted as busy.
+	SlotWait time.Duration
+	// CertTimeout is how long a registration may take from its ClientHello
+	// to its certificate, and again for the rest of its handshake after the
+	// check (default 3 s). Before its certificate a registration costs a
+	// goroutine and a socket.
+	CertTimeout time.Duration
+	// MaxPending caps the registrations waiting for their client's
+	// certificate (default 4096). Past it the oldest is closed; a new one is
+	// never refused.
+	MaxPending int
 	// Stats counts failed and limited registration handshakes; nil counts
 	// nothing.
 	Stats *stats.Stats
-	// HandshakeTimeout bounds a TLS handshake (default 10 s).
+	// HandshakeTimeout bounds a public TLS handshake (default 10 s).
 	HandshakeTimeout time.Duration
 	Log              *slog.Logger
 
@@ -60,12 +73,13 @@ type Front struct {
 	public      *chanListener
 	closing     bool
 	registering chan struct{}
+	pending     *list.List
+	hold        func() // tests: runs inside a verification slot
 }
 
-// errBusy ends a registration handshake that found no slot before its
-// handshake timed out. It is no failure of the client's: not counted as one,
-// not logged per connection.
-var errBusy = errors.New("no registration slot before the handshake timed out")
+// errBusy ends a registration whose certificate found no verification slot
+// within SlotWait. It is no failure of the client's.
+var errBusy = errors.New("no verification slot within the wait")
 
 func (f *Front) slots() chan struct{} {
 	f.mu.Lock()
@@ -80,19 +94,89 @@ func (f *Front) slots() chan struct{} {
 	return f.registering
 }
 
+func orDefault(d, def time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	return def
+}
+
+// registration is one registration handshake's state.
+type registration struct {
+	raw     net.Conn
+	pending *list.Element // in f.pending until the certificate arrives
+	started bool          // the client asked for the registration protocol
+	arrived bool          // its certificate arrived
+	shed    bool          // closed to make room for a newer one
+}
+
+// await puts r among the registrations waiting for a certificate; past
+// MaxPending the oldest is closed.
+func (f *Front) await(r *registration) {
+	f.mu.Lock()
+	if f.pending == nil {
+		f.pending = list.New()
+	}
+	r.pending = f.pending.PushBack(r)
+	max := f.MaxPending
+	if max <= 0 {
+		max = 4096
+	}
+	var shed []*registration
+	for f.pending.Len() > max {
+		old := f.pending.Remove(f.pending.Front()).(*registration)
+		old.pending, old.shed = nil, true
+		shed = append(shed, old)
+	}
+	f.mu.Unlock()
+	for _, old := range shed {
+		f.Stats.HandshakeShed()
+		_ = old.raw.Close()
+	}
+}
+
+// settle takes r out of the waiting registrations.
+func (f *Front) settle(r *registration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.pending != nil {
+		f.pending.Remove(r.pending)
+		r.pending = nil
+	}
+}
+
 // TLSConfig is the listener's TLS configuration for one connection, chosen by
-// the protocols the client offers. A registration takes a slot (MaxRegistering)
-// before the expensive work; *held is set then, and the caller frees it when
-// the handshake ends.
-func (f *Front) TLSConfig(held *bool) *tls.Config {
+// the protocols the client offers.
+func (f *Front) TLSConfig(r *registration) *tls.Config {
 	public := PublicTLS(f.Certs)
+	certTimeout := orDefault(f.CertTimeout, 3*time.Second)
 	register := &tls.Config{
-		MinVersion:       tls.VersionTLS13,
-		NextProtos:       []string{f.RegisterALPN},
-		ClientAuth:       tls.RequireAndVerifyClientCert,
-		ClientCAs:        f.Anchors,
-		GetCertificate:   f.Certs.GetCertificate,
-		VerifyConnection: f.verifyWorkload,
+		MinVersion: tls.VersionTLS13,
+		NextProtos: []string{f.RegisterALPN},
+		// Any certificate is asked for; verifyWorkload checks it inside a
+		// slot, so the chain check is what the slots bound.
+		ClientAuth:     tls.RequireAnyClientCert,
+		GetCertificate: f.Certs.GetCertificate,
+		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+			r.arrived = true
+			f.settle(r)
+			_ = r.raw.SetDeadline(time.Now().Add(orDefault(f.SlotWait, 5*time.Second) + certTimeout))
+			wait := time.NewTimer(orDefault(f.SlotWait, 5*time.Second))
+			defer wait.Stop()
+			select {
+			case f.slots() <- struct{}{}:
+			case <-wait.C:
+				f.Stats.HandshakeBusy()
+				return errBusy
+			}
+			if f.hold != nil {
+				f.hold()
+			}
+			err := f.verifyWorkload(raw)
+			<-f.slots()
+			_ = r.raw.SetDeadline(time.Now().Add(certTimeout))
+			return err
+		},
 	}
 	return &tls.Config{
 		MinVersion: tls.VersionTLS12,
@@ -100,39 +184,39 @@ func (f *Front) TLSConfig(held *bool) *tls.Config {
 			if !slices.Contains(hello.SupportedProtos, f.RegisterALPN) {
 				return public, nil
 			}
-			select {
-			case f.slots() <- struct{}{}:
-				*held = true
-				return register, nil
-			case <-hello.Context().Done():
-				f.Stats.HandshakeBusy()
-				return nil, errBusy
-			}
+			r.started = true
+			_ = r.raw.SetDeadline(time.Now().Add(certTimeout))
+			f.await(r)
+			return register, nil
 		},
 	}
 }
 
-// verifyWorkload holds a registering client certificate, already verified
-// against the anchors, to the shape of a workload certificate: signed by an
-// anchor itself (qits-certificates issues no intermediates) and valid for no
-// longer than a workload certificate lives.
-func (f *Front) verifyWorkload(cs tls.ConnectionState) error {
-	if len(cs.PeerCertificates) == 0 {
+// verifyWorkload checks a registering client certificate: it chains to an
+// anchor directly (qits-certificates issues no intermediates, so none are
+// taken from the client), is in its validity with clientAuth, and is valid
+// for no longer than a workload certificate lives.
+func (f *Front) verifyWorkload(raw [][]byte) error {
+	if len(raw) == 0 {
 		return errors.New("no client certificate")
 	}
-	leaf := cs.PeerCertificates[0]
+	leaf, err := x509.ParseCertificate(raw[0])
+	if err != nil {
+		return fmt.Errorf("the client certificate does not parse: %w", err)
+	}
 	if f.MaxClientValidity <= 0 {
 		return errors.New("no limit on the client certificate's validity is set")
 	}
 	if window := leaf.NotAfter.Sub(leaf.NotBefore); window > f.MaxClientValidity {
 		return fmt.Errorf("the client certificate is valid for %s, longer than a workload certificate (%s)", window, f.MaxClientValidity)
 	}
-	for _, chain := range cs.VerifiedChains {
-		if len(chain) == 2 {
-			return nil
-		}
+	if f.Anchors == nil {
+		return errors.New("no anchors")
 	}
-	return errors.New("the client certificate is not signed by an anchor itself")
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: f.Anchors, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+		return fmt.Errorf("the client certificate is not signed by an anchor itself: %w", err)
+	}
+	return nil
 }
 
 // Serve accepts on ln until Close, handing public connections to srv. srv
@@ -185,33 +269,42 @@ func (f *Front) log() *slog.Logger {
 }
 
 func (f *Front) handle(raw net.Conn, public *chanListener) {
-	timeout := f.HandshakeTimeout
-	if timeout <= 0 {
-		timeout = 10 * time.Second
-	}
 	addr := raw.RemoteAddr().String()
 	if host, _, err := net.SplitHostPort(addr); err == nil {
 		addr = host
 	}
-	var held bool
-	tc := tls.Server(raw, f.TLSConfig(&held))
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	err := tc.HandshakeContext(ctx)
-	cancel()
-	if held {
-		<-f.slots()
-	}
+	// The public's whole handshake has HandshakeTimeout; a registration's
+	// deadlines are set as it goes (TLSConfig). Deadlines, not a context:
+	// a context would cut a registration waiting for its slot.
+	_ = raw.SetDeadline(time.Now().Add(orDefault(f.HandshakeTimeout, 10*time.Second)))
+	r := &registration{raw: raw}
+	tc := tls.Server(raw, f.TLSConfig(r))
+	err := tc.HandshakeContext(context.Background())
+	f.settle(r)
 	if err != nil {
 		_ = raw.Close()
-		if !held {
-			// The public, or a registration that found no slot (counted in
-			// the summary): not worth more than a debug line.
+		switch {
+		case !r.started:
+			// Scanners and broken clients: not worth more than a debug line.
 			f.log().Debug("a TLS handshake failed", "remote", addr, "error", err)
 			return
+		case !r.arrived:
+			// Stalled before its certificate, or shed for a newer one:
+			// counted in the summary, no failure of a certificate.
+			f.mu.Lock()
+			shed := r.shed
+			f.mu.Unlock()
+			if !shed {
+				f.Stats.HandshakeStalled()
+			}
+			f.log().Debug("a registration ended before its certificate", "remote", addr, "error", err)
+			return
+		case errors.Is(err, errBusy):
+			return
 		}
-		// A registration that failed after it could show its certificate.
-		// Counted always; logged at most Burst lines per address, then one
-		// per Refill. Nothing is refused for it.
+		// A registration whose certificate was refused. Counted always;
+		// logged at most Burst lines per address, then one per Refill.
+		// Nothing is refused for it.
 		f.Stats.HandshakeFailed()
 		if f.LogLimiter.Allow(addr) {
 			f.log().Info("a registration handshake failed", "event", "refused",
@@ -221,6 +314,7 @@ func (f *Front) handle(raw net.Conn, public *chanListener) {
 		}
 		return
 	}
+	_ = raw.SetDeadline(time.Time{})
 	if tc.ConnectionState().NegotiatedProtocol == f.RegisterALPN {
 		f.Register(tc)
 		_ = tc.Close()

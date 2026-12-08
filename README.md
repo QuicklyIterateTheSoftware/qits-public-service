@@ -45,7 +45,7 @@ ruling of 2026-12-08). Every line has `event` where an operator needs to find it
 | `refused` | INFO, limited per address | a registration handshake fails | `reason: handshake`, `remote`, `error` |
 | `release` | INFO | a service releases its prefixes | `principal`, `instance` |
 | `session-end` | INFO | a session ends | `principal`, `instance`, `service` |
-| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no slot before the timeout), `registrationHandshakeLogsSuppressed` |
+| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one) |
 
 Public 404s are only counted, never logged one by one: scanners would flood the log.
 
@@ -82,11 +82,15 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   limit would let anyone on the internet stop every registration. Host-mode publishing would show
   the real address, but two tasks cannot hold a host port at once, so it would make every
   qits-public release stop-first and dark; ingress mode stays. What bounds the CPU instead: at most
-  64 registration handshakes run at once (`QITS_PUBLIC_MAX_REGISTERING`); one more waits for a
-  slot until its handshake times out (10 s, `QITS_PUBLIC_HANDSHAKE_TIMEOUT`), and the slot is taken
-  only once the client asks for `qits-public/1`. A flood delays a valid registration (its client
-  dials again with backoff); it never locks it out. A failure counts only after the client could
-  show its certificate; one that found no slot is no failure.
+  64 certificate checks run at once (`QITS_PUBLIC_MAX_REGISTERING`). A check takes its slot only
+  once the client's certificate has arrived and frees it when the check returns, so a client that
+  stalls after its ClientHello holds no slot: it costs a goroutine and a socket. A registration must
+  send its certificate within 3 s of its ClientHello (`QITS_PUBLIC_CERT_TIMEOUT`); one whose
+  certificate finds every slot in use waits up to 5 s for one (`QITS_PUBLIC_SLOT_WAIT`), then ends
+  and its client dials again. At most 4096 registrations wait for their certificate at once
+  (`QITS_PUBLIC_MAX_PENDING`); past that the oldest is closed, never the new one. A flood delays a
+  valid registration; it never locks it out. A failure counts only for a certificate that was
+  checked; a stalled, shed or busy registration is counted apart, as no failure.
 - The log lines of failed registration handshakes are limited per source address: 20, then one more
   every 3 s (`QITS_PUBLIC_HANDSHAKE_FAILURE_BURST`, `QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL`), at most
   10 000 addresses held. Every failure is still counted in the summary.
@@ -171,8 +175,11 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_PUBLIC_TASK_ID` | the host name | Names this task in `claimed`. |
 | `QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY` | `24h10m` | The longest window of a registering client certificate. |
 | `QITS_PUBLIC_HANDSHAKE_FAILURE_BURST`, `QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL` | `20`, `3s` | The limit on log lines of failed registration handshakes per source address. |
-| `QITS_PUBLIC_MAX_REGISTERING` | `64` | Registration handshakes in flight at once; more wait. |
-| `QITS_PUBLIC_HANDSHAKE_TIMEOUT` | `10s` | Every TLS handshake on the public port, and a registration's wait for a slot. |
+| `QITS_PUBLIC_MAX_REGISTERING` | `64` | Registration certificate checks at once; more wait. |
+| `QITS_PUBLIC_SLOT_WAIT` | `5s` | How long an arrived certificate waits for a check slot. |
+| `QITS_PUBLIC_CERT_TIMEOUT` | `3s` | From a registration's ClientHello to its certificate, and again for the rest of its handshake. |
+| `QITS_PUBLIC_MAX_PENDING` | `4096` | Registrations waiting for their certificate; past it the oldest is closed. |
+| `QITS_PUBLIC_HANDSHAKE_TIMEOUT` | `10s` | A public (browser) TLS handshake. |
 | `QITS_PUBLIC_SUMMARY_INTERVAL` | `5m` | How often the `summary` line is written. |
 
 `QITS_DOMAIN` is required unless `QITS_PUBLIC_HOST` is set. No `QITS_RESOURCE_IDP_*`: the service

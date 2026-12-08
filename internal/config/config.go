@@ -66,12 +66,20 @@ type Config struct {
 	// QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL, default 3s: one more every 3 s).
 	FailureBurst  int
 	FailureRefill time.Duration
-	// MaxRegistering caps registration handshakes in flight
-	// (QITS_PUBLIC_MAX_REGISTERING, default 64); more wait for a slot.
+	// MaxRegistering caps the registration certificate checks that run at
+	// once (QITS_PUBLIC_MAX_REGISTERING, default 64); more wait for a slot.
 	MaxRegistering int
-	// HandshakeTimeout bounds every TLS handshake on the public port, and so
-	// how long a registration waits for a slot (QITS_PUBLIC_HANDSHAKE_TIMEOUT,
-	// default 10s).
+	// SlotWait is how long a registration whose certificate arrived waits
+	// for a check slot (QITS_PUBLIC_SLOT_WAIT, default 5s).
+	SlotWait time.Duration
+	// CertTimeout is how long a registration may take to send its
+	// certificate after its ClientHello (QITS_PUBLIC_CERT_TIMEOUT, default 3s).
+	CertTimeout time.Duration
+	// MaxPending caps the registrations waiting for their certificate; past
+	// it the oldest is closed (QITS_PUBLIC_MAX_PENDING, default 4096).
+	MaxPending int
+	// HandshakeTimeout bounds a public TLS handshake
+	// (QITS_PUBLIC_HANDSHAKE_TIMEOUT, default 10s).
 	HandshakeTimeout time.Duration
 	// SummaryInterval is how often the traffic summary line is logged
 	// (QITS_PUBLIC_SUMMARY_INTERVAL, default 5m).
@@ -142,6 +150,15 @@ func Load() (Config, error) {
 		return c, err
 	}
 	if c.MaxRegistering, err = positive("QITS_PUBLIC_MAX_REGISTERING", 64); err != nil {
+		return c, err
+	}
+	if c.SlotWait, err = duration("QITS_PUBLIC_SLOT_WAIT", 5*time.Second); err != nil {
+		return c, err
+	}
+	if c.CertTimeout, err = duration("QITS_PUBLIC_CERT_TIMEOUT", 3*time.Second); err != nil {
+		return c, err
+	}
+	if c.MaxPending, err = positive("QITS_PUBLIC_MAX_PENDING", 4096); err != nil {
 		return c, err
 	}
 	c.TaskID = get("QITS_PUBLIC_TASK_ID", "")
