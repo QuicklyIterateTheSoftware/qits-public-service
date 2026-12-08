@@ -343,6 +343,10 @@ func TestBadRegistrationsCannotLockOutValidOnes(t *testing.T) {
 	if registersFrom(t, "127.0.0.2", e.addr, e.public, e.bad) {
 		t.Fatal("a stranger registered")
 	}
+	// The server logs and counts a failure after its client has seen it.
+	for end := time.Now().Add(2 * time.Second); e.logged.count(`"remote":"127.0.0.2"`) == 0 && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if n := e.logged.count(`"remote":"127.0.0.2"`); n != 1 {
 		t.Errorf("another address logged %d lines, want 1", n)
 	}

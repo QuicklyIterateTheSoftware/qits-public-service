@@ -143,16 +143,39 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	end := time.Now().Add(h.maxDuration())
 	ctx, stop := context.WithDeadline(ctx, end)
 	defer stop()
-	r = r.WithContext(ctx)
+	// When the request ends (evicted, at MaxDuration, or the client left)
+	// the stream's reads end too: closing a yamux stream only half-closes
+	// it, and the answer's copy would go on while the service sends.
 	rc := http.NewResponseController(w)
+	// The function must not touch the response after the handler returned:
+	// the handler waits for a running one and stops a later one.
+	var endMu sync.Mutex
+	returned := false
+	stopEnd := context.AfterFunc(ctx, func() {
+		endMu.Lock()
+		defer endMu.Unlock()
+		if returned {
+			return
+		}
+		_ = stream.SetDeadline(time.Unix(1, 0))
+		// A read of the request body waiting for the client ends too.
+		_ = rc.SetReadDeadline(time.Unix(1, 0))
+	})
+	defer func() {
+		stopEnd()
+		endMu.Lock()
+		returned = true
+		endMu.Unlock()
+	}()
+	r = r.WithContext(ctx)
 	// The server's ReadTimeout is for requests that are not forwarded; a
 	// forwarded one is bound by MaxDuration and the meters instead, so a
 	// WebSocket is not cut by it.
 	_ = rc.SetReadDeadline(time.Time{})
 	if r.Body != nil && r.Body != http.NoBody {
-		r.Body = &meteredBody{ReadCloser: r.Body, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}
+		r.Body = &meteredBody{ctx: ctx, ReadCloser: r.Body, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}
 	}
-	h.forward(&meteredWriter{ResponseWriter: w, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}, r, prefix, sess, stream)
+	h.forward(&meteredWriter{ResponseWriter: w, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}, r, prefix, sess, stream, &pl.prog)
 }
 
 func (h *Handler) retryAfter() string {
@@ -231,7 +254,7 @@ func canonical(u *url.URL) bool {
 // MaxResponseHeaderBytes caps the response headers of a service.
 const MaxResponseHeaderBytes = 64 << 10
 
-func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string, sess *routing.Session, stream net.Conn) {
+func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string, sess *routing.Session, stream net.Conn, prog *progress) {
 	var once sync.Once
 	transport := &http.Transport{
 		// One stream, one request (contract C3).
@@ -268,6 +291,12 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 		Transport:     transport,
 		FlushInterval: -1,
 		ModifyResponse: func(res *http.Response) error {
+			// An event stream or an upgraded connection may idle for long:
+			// the eviction's fallback spares it.
+			if res.StatusCode == http.StatusSwitchingProtocols ||
+				strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "text/event-stream") {
+				prog.streaming.Store(true)
+			}
 			h.originHeaders(res.Header, prefix, sess)
 			h.cookies(res.Header, prefix, sess)
 			return nil

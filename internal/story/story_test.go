@@ -1279,7 +1279,7 @@ func TestAStalledRequestBodyEnds(t *testing.T) {
 // A client that stops reading a response is dropped after the body
 // timeout, and its forwarding place is freed for the next request.
 func TestAClientThatStopsReadingIsDropped(t *testing.T) {
-	e := start(t, options{bodyTimeout: 300 * time.Millisecond, maxRequests: 1})
+	e := start(t, options{bodyTimeout: 300 * time.Millisecond, maxRequests: 1, queueWait: 5 * time.Second})
 	c := e.dial(t, "qits-onboarding-service")
 	c.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/onboarding/api/redeem/big" {

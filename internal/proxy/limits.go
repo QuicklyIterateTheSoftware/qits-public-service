@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"qits.wohlben.eu/qits-public-service/internal/routing"
@@ -281,7 +282,7 @@ func (s *slots) victim(sess *routing.Session, maxAll, maxPrincipal, maxSess int,
 			(s.perPrincipal[principal] >= share || s.perPrincipal[p.sess.Principal] <= share):
 			continue
 		}
-		rate, stalled := p.prog.stalled(now, window, floor)
+		rate, stalled := p.prog.stalled(now, now.Sub(p.start), window, floor, floor/8)
 		if stalled && (pick == nil || rate < slowest) {
 			pick, slowest = p, rate
 		}
@@ -308,18 +309,25 @@ func (h *Handler) evict(victim *place, waiting *routing.Session) {
 	}
 }
 
+// The two directions of a request's transfers with its client.
+const (
+	reading = 0 // the request body
+	writing = 1 // the answer
+)
+
 // progress follows how a request's transfers with its client go, over a
 // sliding window (exponential decay with the window as time constant): the
 // time spent waiting for the client inside a read of the request body or a
-// write of the response, and the bytes moved. Time between transfers (a
-// service that has nothing to send yet, an idle event stream) is no
-// waiting. A WebSocket after its upgrade is not followed and never stalls.
+// write of the answer, each direction on its own, and the bytes moved. Time
+// between transfers (a service that has nothing to send yet, an idle event
+// stream) is no waiting.
 type progress struct {
-	mu      sync.Mutex
-	last    time.Time
-	wait    float64 // seconds, decayed
-	bytes   float64 // decayed
-	blocked time.Time
+	mu        sync.Mutex
+	last      time.Time
+	wait      float64 // seconds, decayed
+	bytes     float64 // decayed
+	blocked   [2]time.Time
+	streaming atomic.Bool // an event stream or an upgraded connection
 }
 
 func (p *progress) decay(now time.Time, window time.Duration) {
@@ -331,39 +339,48 @@ func (p *progress) decay(now time.Time, window time.Duration) {
 	}
 }
 
-// begin marks a transfer that waits for the client.
-func (p *progress) begin(now time.Time) {
+// begin marks a transfer in direction dir that waits for the client.
+func (p *progress) begin(dir int, now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.blocked = now
+	p.blocked[dir] = now
 }
 
-// end books the transfer begun last: its wait and its bytes.
-func (p *progress) end(now time.Time, n int, window time.Duration) {
+// end books the transfer in direction dir: its wait and its bytes. The
+// other direction's mark stays.
+func (p *progress) end(dir int, now time.Time, n int, window time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.decay(now, window)
-	if !p.blocked.IsZero() {
-		p.wait += now.Sub(p.blocked).Seconds()
-		p.blocked = time.Time{}
+	if !p.blocked[dir].IsZero() {
+		p.wait += now.Sub(p.blocked[dir]).Seconds()
+		p.blocked[dir] = time.Time{}
 	}
 	p.bytes += float64(n)
 }
 
-// stalled tells whether the request spent at least half the window waiting
-// for its client and moved less than floor bytes per second meanwhile, and
-// its rate. A request that moves its bytes, however slowly its client
-// reads, and one that is idle, are not stalled.
-func (p *progress) stalled(now time.Time, window time.Duration, floor int64) (float64, bool) {
+// stalled tells whether the request may be ended for a waiter, and its
+// rate. It may when it spent at least half the window waiting for its
+// client and moved less than floor bytes per second meanwhile; or, the
+// fallback, when it is older than three windows, moved less than minRate
+// bytes per second over the window, and is no event stream or upgraded
+// connection, whatever it waits for. A request that moves its bytes, and an
+// idle event stream, may not.
+func (p *progress) stalled(now time.Time, age, window time.Duration, floor, minRate int64) (float64, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.decay(now, window)
 	wait := p.wait
-	if !p.blocked.IsZero() {
-		wait += now.Sub(p.blocked).Seconds()
+	for _, b := range p.blocked {
+		if !b.IsZero() {
+			wait += now.Sub(b).Seconds()
+		}
 	}
 	rate := p.bytes / window.Seconds()
-	return rate, wait >= window.Seconds()/2 && rate < float64(floor)
+	if wait >= window.Seconds()/2 && rate < float64(floor) {
+		return rate, true
+	}
+	return rate, age >= 3*window && rate < float64(minRate) && !p.streaming.Load()
 }
 
 func (h *Handler) refused(sess *routing.Session, maxAll, maxSess, maxSource int) {
@@ -474,6 +491,7 @@ func (m *meter) moved(n int, took time.Duration) {
 
 // meteredBody holds a request body's reads to the meter.
 type meteredBody struct {
+	ctx context.Context // when it ends, no read waits again
 	io.ReadCloser
 	rc     *http.ResponseController
 	m      *meter
@@ -482,15 +500,18 @@ type meteredBody struct {
 }
 
 func (b *meteredBody) Read(p []byte) (int, error) {
+	if err := b.ctx.Err(); err != nil {
+		return 0, err
+	}
 	now := time.Now()
 	d, err := b.m.deadline(now)
 	if err != nil {
 		return 0, err
 	}
 	_ = b.rc.SetReadDeadline(d)
-	b.prog.begin(now)
+	b.prog.begin(reading, now)
 	n, err := b.ReadCloser.Read(p)
-	b.prog.end(time.Now(), n, b.window)
+	b.prog.end(reading, time.Now(), n, b.window)
 	_ = b.rc.SetReadDeadline(time.Time{})
 	b.m.moved(n, time.Since(now))
 	return n, err
@@ -514,9 +535,9 @@ func (w *meteredWriter) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	_ = w.rc.SetWriteDeadline(d)
-	w.prog.begin(now)
+	w.prog.begin(writing, now)
 	n, err := w.ResponseWriter.Write(p)
-	w.prog.end(time.Now(), n, w.window)
+	w.prog.end(writing, time.Now(), n, w.window)
 	_ = w.rc.SetWriteDeadline(time.Time{})
 	w.m.moved(n, time.Since(now))
 	return n, err
@@ -531,9 +552,9 @@ func (w *meteredWriter) FlushError() error {
 		return err
 	}
 	_ = w.rc.SetWriteDeadline(d)
-	w.prog.begin(now)
+	w.prog.begin(writing, now)
 	err = w.rc.Flush()
-	w.prog.end(time.Now(), 0, w.window)
+	w.prog.end(writing, time.Now(), 0, w.window)
 	_ = w.rc.SetWriteDeadline(time.Time{})
 	w.m.moved(0, time.Since(now))
 	return err

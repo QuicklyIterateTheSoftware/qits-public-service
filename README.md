@@ -251,8 +251,11 @@ worst case fits it:
   at most 64 waiting, then answers 503 with `Retry-After`. While it waits it may end one running
   request, and only one **stalled on its client**: over the last 10 s it spent at least half the
   time waiting inside a read of its request body or a write of its answer, and moved less than
-  8 KiB/s (8 times the minimum rate). A request whose client keeps up 8 KiB/s, an
-  idle server-sent events stream and a WebSocket are never ended. The stalled request must hold a
+  8 KiB/s (8 times the minimum rate); each direction's wait counts on its own, so trickling an
+  answer does not hide a stalled upload. Or, the fallback: it is older than 30 s and moved less
+  than 1 KiB/s over the last 10 s, whatever it waits for (a long poll can be ended this way). A
+  request whose client keeps up 8 KiB/s, an idle server-sent events stream and a WebSocket are
+  never ended. The stalled request must hold a
   place the waiter can then take: in its session when the session is full, in its application when
   that is full; when only the total is full, in the waiter's own application, or in an application
   above its share (64 over the applications holding places) while the waiter's is below it. A

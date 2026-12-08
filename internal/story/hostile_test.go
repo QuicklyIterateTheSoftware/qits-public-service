@@ -531,3 +531,118 @@ func TestAWaiterOverItsOwnCapEndsNothing(t *testing.T) {
 		t.Fatalf("a waiter over its own cap ended a request: %v", ev)
 	}
 }
+
+// A request that stalls its upload while the service trickles answer bytes
+// is still stalled: the wait of the body read is not lost when a response
+// write ends.
+func TestAStalledUploadWithATricklingAnswerIsEnded(t *testing.T) {
+	e := start(t, options{maxRequests: 4, maxPerSession: 1, maxRequestsPerPrincipal: 1, queueWait: 2 * time.Second,
+		evictAfter: 600 * time.Millisecond})
+	svc := e.dial(t, "qits-githost-goservice")
+	mustClaim(t, svc, "/githost/public")
+	svc.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/githost/public/up" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		_ = http.NewResponseController(w).EnableFullDuplex()
+		go func() { _, _ = io.Copy(io.Discard, r.Body) }()
+		w.WriteHeader(http.StatusOK)
+		for {
+			if _, err := w.Write([]byte("x")); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}))
+	// HTTP/2, so the answer flows while the upload stalls: a little body,
+	// then nothing.
+	body, feed := io.Pipe()
+	defer feed.Close()
+	go func() { _, _ = feed.Write([]byte("abc")) }()
+	req, _ := http.NewRequest(http.MethodPost, e.publicURL+"/githost/public/up", body)
+	var got atomic.Int64
+	go func() {
+		res, err := e.public.Do(req)
+		if err != nil {
+			return
+		}
+		defer res.Body.Close()
+		buf := make([]byte, 512)
+		for {
+			n, err := res.Body.Read(buf)
+			got.Add(int64(n))
+			if err != nil {
+				return
+			}
+		}
+	}()
+	time.Sleep(1200 * time.Millisecond)
+	if got.Load() == 0 {
+		t.Fatal("no answer bytes arrived while the upload stalled")
+	}
+	if c := e.getFrom("127.0.0.1", "/githost/public/x"); c != http.StatusNoContent {
+		t.Fatalf("a request behind a stalled upload with a trickling answer answered %d", c)
+	}
+}
+
+// The fallback: a request that moves almost nothing for three windows is
+// ended for a waiter whatever it waits for (here, a service that never
+// answers); an event stream is not.
+func TestARequestThatMovesNothingForLongIsEnded(t *testing.T) {
+	e := start(t, options{maxRequests: 4, maxPerSession: 2, maxRequestsPerPrincipal: 2, queueWait: 2 * time.Second,
+		evictAfter: 300 * time.Millisecond})
+	svc := e.dial(t, "qits-githost-goservice")
+	mustClaim(t, svc, "/githost/public")
+	svc.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/githost/public/hold":
+			<-r.Context().Done()
+		case "/githost/public/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: e.public.Transport.(*http.Transport).TLSClientConfig,
+		DisableKeepAlives: true}}
+	events, err := client.Get(e.publicURL + "/githost/public/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer events.Body.Close()
+	held := make(chan int, 1)
+	go func() {
+		res, err := client.Get(e.publicURL + "/githost/public/hold")
+		if err != nil {
+			held <- 0
+			return
+		}
+		res.Body.Close()
+		held <- res.StatusCode
+	}()
+	time.Sleep(1200 * time.Millisecond)
+	if c := e.getFrom("127.0.0.1", "/githost/public/x"); c != http.StatusNoContent {
+		t.Fatalf("a request behind one that moved nothing for long answered %d", c)
+	}
+	if c := <-held; c != http.StatusServiceUnavailable {
+		t.Fatalf("the ended request answered %d, want 503", c)
+	}
+	// The event stream is still open: a read does not end at once.
+	buf := make([]byte, 1)
+	done := make(chan error, 1)
+	go func() { _, err := events.Body.Read(buf); done <- err }()
+	select {
+	case err := <-done:
+		t.Fatalf("the event stream was ended: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
