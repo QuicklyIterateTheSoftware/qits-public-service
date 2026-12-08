@@ -72,10 +72,11 @@ type Front struct {
 	FirstByteTimeout time.Duration
 	// MaxHandshakes caps the connections whose TLS handshake runs and that
 	// are not a registration waiting for its certificate (default 256).
-	// Past it a connection is closed, never the new one: first the oldest
-	// that has not sent its whole ClientHello, then the oldest of all. So a
+	// Past it a connection is closed, never the new one: the oldest that
+	// has not sent its whole ClientHello, else the oldest that has. So a
 	// flood of empty connections does not cut running handshakes, and a
-	// flood of slow handshakes delays the others but locks none out.
+	// flood of stalled handshakes (each ends at HandshakeTimeout anyway)
+	// delays the others but locks none out.
 	MaxHandshakes int
 	// MaxConns caps the public connections after their handshake (default
 	// 256), MaxConnsPerSource those from one source address (default 32).
@@ -134,9 +135,14 @@ func (f *Front) enter(r *registration) {
 	}
 	var shed []*registration
 	for f.silent.Len()+f.handshaking.Len() > max {
+		// Never the connection just added: an attacker holding max
+		// stalled handshakes would lock out every new client.
 		from := f.silent
-		if from.Len() == 0 {
+		if from.Front().Value.(*registration) == r {
 			from = f.handshaking
+		}
+		if from.Len() == 0 {
+			break
 		}
 		old := from.Remove(from.Front()).(*registration)
 		old.handshake, old.in, old.shed = nil, nil, true

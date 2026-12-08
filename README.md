@@ -208,9 +208,10 @@ the shape of qits-integrations-golib `tlsserve.CertSource`.
 The deployment declares `memory: 256m`. Everything an anonymous client can fill is capped, so the
 worst case fits it:
 
-- TLS handshakes at once: 256; past it one is closed, never the new one: first the oldest that has
-  not sent its whole ClientHello, then the oldest of all. So a flood of empty connections does not
-  cut running handshakes. A new connection must send its first byte within 2 s.
+- TLS handshakes at once: 256; past it one is closed, never the new one: the oldest that has not
+  sent its whole ClientHello, else the oldest that has. So a flood of empty connections does not cut
+  running handshakes, and stalled handshakes (each ends 10 s after its accept) lock out no new
+  client. A new connection must send its first byte within 2 s.
 - A client may send at most 16 KiB of ClientHello and then 16 KiB more until its handshake ends (a
   registration's certificate is one leaf of about 1 KiB). Past that the connection is closed at once
   (logged `refused`, `handshake-too-large`, at most once per 10 s; counted `handshakesTooLarge`).

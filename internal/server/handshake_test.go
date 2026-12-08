@@ -191,3 +191,26 @@ func TestSilentConnectionsAreShedBeforeRunningHandshakes(t *testing.T) {
 	}
 	res.Body.Close()
 }
+
+// MaxHandshakes clients send their ClientHello and then stall. A new client
+// is never the one closed for them: the oldest stalled handshake is.
+func TestStalledHandshakesDoNotLockOutANewClient(t *testing.T) {
+	e := startLimited(t, 0, func(f *server.Front) { f.MaxHandshakes = 5; f.HandshakeTimeout = 10 * time.Second })
+	for range 5 {
+		raw, err := net.Dial("tcp", e.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		c := tls.Client(slowReader{raw, time.Minute}, &tls.Config{RootCAs: e.public.Pool(),
+			ServerName: "public.qits.example.test", NextProtos: []string{"http/1.1"}})
+		go func() { _ = c.Handshake() }()
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond) // every ClientHello arrived
+	for i := range 3 {
+		if _, ok := publicConn(t, e); !ok {
+			t.Fatalf("client %d was locked out by stalled handshakes", i)
+		}
+	}
+}
