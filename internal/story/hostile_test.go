@@ -2,6 +2,7 @@ package story_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/binary"
 	"fmt"
@@ -863,5 +864,44 @@ func TestALongPollIsNotEndedForAWaiter(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the long poll did not end")
+	}
+}
+
+// Connections closed while a request on them runs leave nothing behind. Go's
+// HTTP/2 server re-arms its idle timer when it closes such a connection,
+// and the timer held the closed connection's buffers (about 16 KiB) for the
+// idle timeout: a client that churned connections through held requests
+// grew the heap without bound (1.2 GiB in 8 s, measured).
+func TestChurnedConnectionsAreFreed(t *testing.T) {
+	e := start(t, options{holdWindow: time.Minute, holdMax: 10 * time.Second, sharedSources: true, maxConns: 16})
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+	ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stop()
+	var n atomic.Int64
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ctx.Err() == nil {
+				tr := &http.Transport{TLSClientConfig: e.public.Transport.(*http.Transport).TLSClientConfig.Clone(), ForceAttemptHTTP2: true}
+				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, e.publicURL+"/githost/public/x", nil)
+				if res, err := (&http.Client{Transport: tr}).Do(req); err == nil {
+					res.Body.Close()
+				}
+				n.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	grew := int64(after.HeapInuse) - int64(before.HeapInuse)
+	t.Logf("%d requests on new connections; heap +%d MiB", n.Load(), grew>>20)
+	if grew > 16<<20 && grew/max(1, n.Load()) > 8<<10 {
+		t.Fatalf("%d requests on churned connections left %d MiB on the heap", n.Load(), grew>>20)
 	}
 }

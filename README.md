@@ -251,7 +251,8 @@ worst case fits it:
   here: their sessions have their own caps.
 - HTTP/2: 16 streams per connection, 64 KiB of unread request body per connection and 32 KiB per
   stream, headers at most 16 KiB (also HTTP/1.1). Headers must arrive within 10 s; a request that is
-  not forwarded must be read within 30 s; an idle connection closes after 60 s; an HTTP/2
+  not forwarded must be read within 30 s; an idle connection stays until the connection cap needs its place (Go's HTTP/2 idle timer held
+  closed connections' buffers, so there is none); an HTTP/2
   connection that can write nothing for 30 s closes. An HTTP/1.1 request with a body that is not
   forwarded (400, 404, 503) is answered with `Connection: close` and the connection closes at once;
   the body is not read.

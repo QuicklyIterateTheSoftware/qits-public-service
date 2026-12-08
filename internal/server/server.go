@@ -64,8 +64,9 @@ func PublicTLS(source certsource.CertSource) *tls.Config {
 // Its limits bound the memory one connection can hold (see Budget in
 // limits.go): headers of at most 16 KiB, 16 streams per HTTP/2
 // connection, 64 KiB of unread request body per connection and 32 KiB per
-// stream. Headers must arrive within 10 s; an idle connection closes after
-// 60 s; an HTTP/2 connection that can write nothing for 30 s closes. The
+// stream. Headers must arrive within 10 s; an idle connection stays until
+// the Front needs its place; an HTTP/2 connection that can write nothing for
+// 30 s closes. The
 // bodies' own deadlines are the proxy's (each read and write must make
 // progress within the body timeout), so a long download or server-sent
 // events are not cut.
@@ -77,8 +78,17 @@ func Public(addr string, handler http.Handler, source certsource.CertSource) *ht
 		ReadHeaderTimeout: 10 * time.Second,
 		// A backstop for a request that is not forwarded (the proxy clears
 		// it for one that is: MaxDuration and the meters bind that one).
-		ReadTimeout:    ReadTimeout,
-		IdleTimeout:    60 * time.Second,
+		ReadTimeout: ReadTimeout,
+		// No idle timeout, on purpose. Go's HTTP/2 server re-arms its idle
+		// timer when it closes a connection that still has a stream (its
+		// deferred Stop runs before it closes the streams), and the timer
+		// then holds the closed connection's buffers, about 16 KiB, for the
+		// whole timeout: a client that churned connections grew the heap
+		// by 1.2 GiB in 8 s. A negative value turns the timer off (and the
+		// HTTP/1.1 keep-alive deadline). Idle connections are bounded by
+		// the Front's connection caps instead, which close the one idle the
+		// longest when full.
+		IdleTimeout:    -1,
 		MaxHeaderBytes: MaxHeaderBytes,
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams:          MaxStreamsPerConn,

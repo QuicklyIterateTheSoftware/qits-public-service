@@ -688,10 +688,11 @@ func isTimeout(err error) bool {
 
 // The public server's limits: small headers, 16 streams per HTTP/2
 // connection, small receive windows, deadlines on headers, idle
-// connections and stalled HTTP/2 writes.
+// stalled HTTP/2 writes; no idle timeout (see Public: the Front's caps
+// bound idle connections).
 func TestThePublicServerHasLimits(t *testing.T) {
 	s := server.Public("", server.NotFound(), loaded(t, testpki.NewCA(t, "public")))
-	if s.MaxHeaderBytes != 16<<10 || s.ReadTimeout != 30*time.Second || s.ReadHeaderTimeout != 10*time.Second || s.IdleTimeout != time.Minute {
+	if s.MaxHeaderBytes != 16<<10 || s.ReadTimeout != 30*time.Second || s.ReadHeaderTimeout != 10*time.Second || s.IdleTimeout >= 0 {
 		t.Fatalf("%+v", s)
 	}
 	h := s.HTTP2

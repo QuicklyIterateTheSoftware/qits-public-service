@@ -68,6 +68,8 @@ type options struct {
 	// limits; zero keeps the defaults.
 	firstClaim                   time.Duration
 	maxSessions, maxPerPrincipal int
+	// maxConns caps the public connections (0: the default).
+	maxConns int
 	// maxRequests, maxPerSession and bodyTimeout tune the proxy's limits.
 	maxRequests, maxPerSession int
 	bodyTimeout                time.Duration
@@ -124,7 +126,7 @@ func start(t *testing.T, o options) *env {
 		t.Fatal(err)
 	}
 	front := &server.Front{Certs: certs, Anchors: o.anchors.Pool(), RegisterALPN: register.ALPN, Register: reg.ServeConn,
-		MaxClientValidity: config.DefaultMaxClientValidity, SharedSources: o.sharedSources}
+		MaxClientValidity: config.DefaultMaxClientValidity, SharedSources: o.sharedSources, MaxConns: o.maxConns}
 	srv := server.Public("", handler, certs)
 	go front.Serve(ln, srv)
 	e := &env{
