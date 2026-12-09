@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -123,15 +124,29 @@ func TestTheSelfCheckFailsReadinessWhenAConnectionPasses(t *testing.T) {
 	}
 }
 
-// Outside the lock (this test process: no rules, privileges of its own)
-// both checks of the second stage fail, so the service would not start.
+// Outside the lock (this test process: no rules) the egress check of the
+// second stage fails, so the service would not start. The privilege check
+// reads this process: a test process with no_new_privs unset (a
+// workstation) is refused; one that holds nothing (a CI step container:
+// user 1001, no capability, no_new_privs) is not, and that is right.
 func TestAnUnlockedProcessWouldNotStart(t *testing.T) {
 	if err := Check(context.Background(), DialNet, Targets(DefaultGateway())); err == nil {
 		t.Fatal("the self-check passed without the rules")
 	}
-	if err := SelfUnprivileged(); err == nil {
-		t.Fatal("the test process counts as unprivileged")
+	f, err := os.Open("/proc/self/status")
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer f.Close()
+	status := ReadStatus(f)
+	got := SelfUnprivileged()
+	if (got == nil) != (status.Unprivileged() == nil) {
+		t.Fatalf("SelfUnprivileged says %v, the status read here says %v", got, status.Unprivileged())
+	}
+	if status.NoNewPrivs != "1" && got == nil {
+		t.Fatal("a process without no_new_privs counts as unprivileged")
+	}
+	t.Logf("this test process: %v", got)
 }
 
 func TestOnlyAnEmptyStatusIsUnprivileged(t *testing.T) {

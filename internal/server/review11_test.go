@@ -281,8 +281,11 @@ func TestReview11TrickBlocksAnotherAddress(t *testing.T) {
 	}
 }
 
+// trickRate is the attackers' dials a second in all.
+const trickRate = 2000
+
 // At the default caps (256 certified), attackers on 300 addresses that
-// each dial again as soon as their connection ends. Honest registrations
+// each dial again as soon as their connection ends, trickRate in all. Honest registrations
 // from another address, 30 ms per read, 20 tries.
 func TestReview11TrickFloodDefaults(t *testing.T) {
 	for _, mode := range []string{"withheld", "trick"} {
@@ -293,12 +296,33 @@ func TestReview11TrickFloodDefaults(t *testing.T) {
 			var stop atomic.Bool
 			var wg sync.WaitGroup
 			var dials atomic.Int64
+			// At most trickRate dials a second in all: unthrottled the rate,
+			// and so the result, follows the machine's speed.
+			tokens := make(chan struct{}, 100)
+			go func() {
+				tick := time.NewTicker(10 * time.Millisecond)
+				defer tick.Stop()
+				for !stop.Load() {
+					<-tick.C
+					for range trickRate / 100 {
+						select {
+						case tokens <- struct{}{}:
+						default:
+						}
+					}
+				}
+			}()
 			for i := range 300 {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
 					from := fmt.Sprintf("127.0.%d.%d", 1+i/200, 10+i%200)
 					for !stop.Load() {
+						select {
+						case <-tokens:
+						case <-time.After(50 * time.Millisecond):
+							continue
+						}
 						dials.Add(1)
 						if mode == "trick" {
 							if _, err := trickRegister(e.addr, from, e.good.Certificate[0], 200); err != nil {
@@ -332,9 +356,10 @@ func TestReview11TrickFloodDefaults(t *testing.T) {
 			stop.Store(true)
 			wg.Wait()
 			t.Logf("%s: %d attacker dials; honest registrations from another address %d of 20", mode, dials.Load(), ok)
-			// 0 of 20 with the trick on 8c314a6; 10 of 20 either way now.
-			if ok < 3 {
-				t.Errorf("%s: honest registrations from another address %d of 20, want at least 3", mode, ok)
+			// At trickRate: 3 of 20 with the trick on 8c314a6, 17 to 20 now,
+			// with and without the race detector.
+			if ok < 12 {
+				t.Errorf("%s: honest registrations from another address %d of 20, want at least 12", mode, ok)
 			}
 		})
 	}

@@ -674,9 +674,14 @@ connection out"); `go run .` on a workstation refuses to start. The tests do not
     go vet ./... && go test ./...
 
 - The browser tests (`internal/story/browser_test.go`, and the review's Chrome checks beside it)
-  run headless `google-chrome`, else `chromium`, from `PATH`. Without either they skip on a
+  run Chrome's headless shell (`chrome-headless-shell`): from `PATH`, else the newest under
+  `PLAYWRIGHT_BROWSERS_PATH` (the ci-slot image: `/ms-playwright`) or `~/.cache/ms-playwright`
+  (`npx playwright install chromium-headless-shell`). Not the full Chrome: Chrome for Testing 153
+  with `--headless=new --dump-dom` never prints the page nor exits. Without the shell they skip on a
   workstation and fail in a CI step (where `QITS_CI_SHA` is set), so CI cannot pass without them.
-  The ci-slot image carries Playwright's Chromium at `/usr/local/bin/chromium`. Every other test
+  Chrome runs with `--no-sandbox` (a step container has no user namespace and sets
+  no_new_privs; the pages are the test's own, on loopback), in a process group of its own that is
+  killed and reaped after each page; a page that takes 30 s is tried once more. Every other test
   runs or fails.
 - `internal/story` runs the whole service in one process: the handed-over table and anchors, the
   one public listener, two CAs (the public certificate's issuer and the anchors), and small claiming

@@ -1,7 +1,6 @@
 package story_test
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -11,9 +10,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -22,43 +25,97 @@ import (
 
 // The seventh review's checks in headless Chrome. The public host shares
 // its site, and the platform session cookie's Domain (example.test here),
-// with the private hosts. Skipped where no google-chrome is installed.
+// with the private hosts. Skipped where no browser is installed, except in
+// CI.
 
-// browserBinary is google-chrome, else chromium (the CI image carries
-// Playwright's at /usr/local/bin/chromium). Without either the test
-// skips on a workstation and fails in a CI step (QITS_CI_SHA set), so CI
-// never passes without the browser checks.
+// browserBinary is Chrome's headless shell, the build of Chrome that
+// Playwright runs headless: chrome-headless-shell on PATH, else the newest
+// under PLAYWRIGHT_BROWSERS_PATH (the CI image: /ms-playwright), else under
+// ~/.cache/ms-playwright. Not the full Chrome: Chrome for Testing 153 with
+// --headless=new --dump-dom never prints the page nor exits, on a
+// workstation as in the CI image (Chrome 151 does), so every check timed
+// out in CI. The shell is the same Blink and network stack. Without it the
+// test skips on a workstation and fails in a CI step (QITS_CI_SHA set), so
+// CI never passes without the browser checks.
 func browserBinary(t *testing.T) string {
 	t.Helper()
-	for _, name := range []string{"google-chrome", "chromium"} {
-		if bin, err := exec.LookPath(name); err == nil {
-			return bin
+	if bin, err := exec.LookPath("chrome-headless-shell"); err == nil {
+		return bin
+	}
+	var roots []string
+	if p := os.Getenv("PLAYWRIGHT_BROWSERS_PATH"); p != "" {
+		roots = append(roots, p)
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		roots = append(roots, filepath.Join(home, ".cache", "ms-playwright"))
+	}
+	for _, root := range roots {
+		found, _ := filepath.Glob(filepath.Join(root, "chromium_headless_shell-*", "chrome-headless-shell-*", "chrome-headless-shell"))
+		// The newest revision: the directory names end in a number.
+		slices.SortFunc(found, func(a, b string) int { return revision(b) - revision(a) })
+		for _, bin := range found {
+			if st, err := os.Stat(bin); err == nil && st.Mode()&0o111 != 0 {
+				return bin
+			}
 		}
 	}
 	if os.Getenv("QITS_CI_SHA") != "" {
-		t.Fatal("no google-chrome or chromium on PATH: in CI the browser checks must run")
+		t.Fatal("no chrome-headless-shell (PATH, PLAYWRIGHT_BROWSERS_PATH): in CI the browser checks must run")
 	}
-	t.Skip("no google-chrome or chromium on PATH: the browser checks need one")
+	t.Skip("no chrome-headless-shell (PATH, PLAYWRIGHT_BROWSERS_PATH, ~/.cache/ms-playwright): the browser checks need one")
 	return ""
 }
 
+// revision is the number at the end of a Playwright browser directory
+// (chromium_headless_shell-1243), 0 when there is none.
+func revision(bin string) int {
+	dir := filepath.Base(filepath.Dir(filepath.Dir(bin)))
+	n, _ := strconv.Atoi(dir[strings.LastIndex(dir, "-")+1:])
+	return n
+}
+
+// chromeFlags are what Chrome needs in a CI step container, and nothing
+// it would do on its own:
+//   - --no-sandbox: the step container offers no user namespace (unshare
+//     fails) and sets no_new_privs, so Chrome's sandbox cannot start.
+//     Acceptable in a test: Chrome loads only pages of the test's own
+//     servers on loopback.
+//   - --disable-dev-shm-usage: /dev/shm of a container is 64 MiB.
+//   - --disable-gpu: there is none.
+//   - no network of its own (component updates, safe browsing, metrics,
+//     GCM): Chrome tried to reach Google from the CI step.
+//   - its own profile per chromeAt (--user-data-dir), so cookies persist
+//     between that chromeAt's pages and nowhere else.
+var chromeFlags = []string{"--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+	"--disable-background-networking", "--disable-component-update", "--disable-default-apps",
+	"--disable-sync", "--no-first-run", "--metrics-recording-only", "--disable-breakpad",
+	"--ignore-certificate-errors"}
+
+// pageTimeout is how long one page may take. The shell answers in about a
+// second; a CI node runs several steps at once.
+const pageTimeout = 30 * time.Second
+
 // chromeAt runs headless Chrome with one profile (cookies persist from one
 // call to the next) and returns the page's body text after scripts ran.
+// A run that hits pageTimeout is tried once more; a run that ends with a
+// wrong page is not (the caller sees the page).
 func chromeAt(t *testing.T, extra ...string) func(url string) string {
 	t.Helper()
 	bin := browserBinary(t)
 	dir := t.TempDir()
 	return func(url string) string {
 		t.Helper()
-		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
-		defer cancel()
-		args := append([]string{"--headless=new", "--no-sandbox", "--disable-gpu", "--ignore-certificate-errors",
-			"--user-data-dir=" + dir, "--virtual-time-budget=4000", "--dump-dom"}, extra...)
-		out, err := exec.CommandContext(ctx, bin, append(args, url)...).Output()
-		if err != nil {
-			t.Logf("chrome %s: %v", url, err)
+		args := append(append(append([]string{}, chromeFlags...), "--user-data-dir="+dir,
+			"--virtual-time-budget=4000", "--dump-dom"), extra...)
+		out, timedOut, err := runChrome(bin, append(args, url))
+		if timedOut {
+			t.Logf("chrome %s: no answer in %s, trying once more", url, pageTimeout)
+			out, timedOut, err = runChrome(bin, append(args, url))
 		}
-		dom := string(out)
+		if err != nil {
+			t.Logf("chrome %s: %v (timed out: %v)", url, err, timedOut)
+		}
+		dom := out
 		if i := strings.Index(dom, "<body>"); i >= 0 {
 			dom = dom[i+len("<body>"):]
 		}
@@ -66,6 +123,36 @@ func chromeAt(t *testing.T, extra ...string) func(url string) string {
 		dom = strings.ReplaceAll(dom, `<pre style="word-wrap: break-word; white-space: pre-wrap;">`, "")
 		return strings.TrimSpace(strings.ReplaceAll(dom, "</pre>", ""))
 	}
+}
+
+// reaper makes the test process the subreaper of its descendants once:
+// Chrome's children left behind when Chrome ends are then the test's to
+// reap (runChrome), not the container's first process's, which in a CI
+// step (no init) reaps nothing.
+var reaper sync.Once
+
+// runChrome runs Chrome in a process group of its own, up to pageTimeout,
+// then kills what is left of the group and reaps it.
+func runChrome(bin string, args []string) (string, bool, error) {
+	reaper.Do(func() { _ = setSubreaper() })
+	var out strings.Builder
+	cmd := exec.Command(bin, args...)
+	cmd.Stdout = &out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return "", false, err
+	}
+	pgid := cmd.Process.Pid
+	var timedOut atomic.Bool
+	timer := time.AfterFunc(pageTimeout, func() {
+		timedOut.Store(true)
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	})
+	err := cmd.Wait()
+	timer.Stop()
+	_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	reapGroup(pgid)
+	return out.String(), timedOut.Load(), err
 }
 
 // requests records what a test server saw.
