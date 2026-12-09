@@ -1,10 +1,13 @@
 package proxy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"mime"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -107,6 +110,9 @@ func (w *answerWriter) WriteHeader(code int) {
 	}
 	w.wrote = true
 	hd := w.ResponseWriter.Header()
+	// The handler set qits-public's own policy before forwarding; it is
+	// no service's and is added again last.
+	hd["Content-Security-Policy"] = slices.DeleteFunc(hd["Content-Security-Policy"], func(v string) bool { return v == server.HostPolicy })
 	built := w.h.answerHeaders(hd, &w.a, w.sess)
 	clear(hd)
 	for k, v := range built {
@@ -174,11 +180,17 @@ func (h *Handler) answerHeaders(in http.Header, a *answer, sess *routing.Session
 }
 
 // cookies writes a new Set-Cookie line for each cookie that parses
-// strictly: name=value; Path=<prefix>; Secure; HttpOnly; SameSite Lax or
-// Strict; Max-Age and Expires as parsed. A service cannot choose the Path
-// or a Domain. Refused: anything Go leaves unparsed, SameSite=None, the
-// __Host- and __Secure- prefixes, a cookie past maxCookieBytes, and every
-// cookie past maxCookies.
+// strictly: <claim marker><name>=value; Path=/; Secure; HttpOnly; SameSite
+// Lax or Strict; Max-Age and Expires as parsed. A service cannot choose
+// the name's start, the Path or a Domain. Refused: anything Go leaves
+// unparsed, SameSite=None, the __Host- and __Secure- prefixes, a cookie
+// past maxCookieBytes, and every cookie past maxCookies.
+//
+// The marker (cookieMarker) starts with "__Host-": a browser takes such a
+// cookie only from this host itself, over https, with Path=/ and no
+// Domain. So no other host of the domain (the idp, a private service, a
+// script on any of them) can set one, and a service can set one only with
+// its own claim's marker. requestCookies forwards only those.
 func (h *Handler) cookies(lines []string, prefix string, sess *routing.Session) []string {
 	var out []string
 	refused := ""
@@ -199,7 +211,7 @@ func (h *Handler) cookies(lines []string, prefix string, sess *routing.Session) 
 			}
 			continue
 		}
-		built := &http.Cookie{Name: c.Name, Value: c.Value, Quoted: c.Quoted, Path: prefix, Secure: true, HttpOnly: true,
+		built := &http.Cookie{Name: cookieMarker(prefix) + c.Name, Value: c.Value, Quoted: c.Quoted, Path: "/", Secure: true, HttpOnly: true,
 			SameSite: http.SameSiteLaxMode, MaxAge: c.MaxAge, Expires: c.Expires}
 		if c.SameSite == http.SameSiteStrictMode {
 			built.SameSite = http.SameSiteStrictMode
@@ -214,7 +226,7 @@ func (h *Handler) cookies(lines []string, prefix string, sess *routing.Session) 
 }
 
 func strictCookie(c *http.Cookie) bool {
-	if len(c.Unparsed) > 0 || len(c.Name)+len(c.Value) > maxCookieBytes || c.SameSite == http.SameSiteNoneMode {
+	if len(c.Unparsed) > 0 || markerLen+len(c.Name)+len(c.Value) > maxCookieBytes || c.SameSite == http.SameSiteNoneMode {
 		return false
 	}
 	lower := strings.ToLower(c.Name)
@@ -533,7 +545,7 @@ var cspDirective = regexp.MustCompile(`^[a-z0-9-]+$`)
 
 // csp writes the service's policy again, directive by directive, without
 // report-uri and report-to (no report leaves for an address the service
-// chose). A browser enforces every policy, so qits-public's own policy,
+// chose) and without sandbox. A browser enforces every policy, so qits-public's own policy,
 // added after it, still holds.
 func csp(v string, _ *answer) string {
 	var policies []string
@@ -548,7 +560,9 @@ func csp(v string, _ *answer) string {
 			if !cspDirective.MatchString(name) {
 				return ""
 			}
-			if name == "report-uri" || name == "report-to" {
+			// sandbox: qits-public's own (server.HostPolicy) is the one
+			// that acts; a service's could only add flags to read.
+			if name == "report-uri" || name == "report-to" || name == "sandbox" {
 				continue
 			}
 			dirs = append(dirs, strings.Join(append([]string{name}, f[1:]...), " "))
@@ -558,4 +572,64 @@ func csp(v string, _ *answer) string {
 		}
 	}
 	return strings.Join(policies, ", ")
+}
+
+// cookieMarker starts the name of every cookie qits-public sets for the
+// claim of prefix: "__Host-qp" and 12 hex digits of the prefix's SHA-256,
+// then "-". The hash keeps the name short and of the cookie grammar.
+func cookieMarker(prefix string) string {
+	sum := sha256.Sum256([]byte(prefix))
+	return "__Host-qp" + hex.EncodeToString(sum[:6]) + "-"
+}
+
+const markerLen = len("__Host-qp") + 12 + 1
+
+// Caps on the cookies forwarded with one request.
+const (
+	maxRequestCookies     = 16
+	maxRequestCookieBytes = 8 << 10
+)
+
+// requestCookies builds the Cookie header for the service of prefix from
+// the browser's: only cookies with the claim's marker, the marker removed,
+// at most maxRequestCookies and maxRequestCookieBytes. Every other cookie
+// (the platform's session, another claim's, one with a broken name) stays
+// behind. It parses each pair on its own, so a malformed cookie of another
+// host cannot make the claim's own ones drop. "" when none is left.
+func requestCookies(lines []string, prefix string) string {
+	marker := cookieMarker(prefix)
+	var out []string
+	size := 0
+	for _, line := range lines {
+		for _, part := range strings.Split(line, ";") {
+			name, value, ok := strings.Cut(strings.TrimSpace(part), "=")
+			if !ok || !strings.HasPrefix(name, marker) {
+				continue
+			}
+			name = name[len(marker):]
+			raw := value
+			if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+				raw = value[1 : len(value)-1]
+			}
+			if !isToken(name) || !cookieValue(raw) {
+				continue
+			}
+			pair := name + "=" + value
+			if len(out) >= maxRequestCookies || size+len(pair)+2 > maxRequestCookieBytes {
+				return strings.Join(out, "; ")
+			}
+			out = append(out, pair)
+			size += len(pair) + 2
+		}
+	}
+	return strings.Join(out, "; ")
+}
+
+func cookieValue(v string) bool {
+	for i := 0; i < len(v); i++ {
+		if !cookieOctet(v[i]) {
+			return false
+		}
+	}
+	return true
 }

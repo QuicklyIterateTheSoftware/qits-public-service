@@ -1,0 +1,284 @@
+package story_test
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"qits.wohlben.eu/qits-integrations-golib/cors"
+)
+
+// The seventh review's checks in headless Chrome. The public host shares
+// its site, and the platform session cookie's Domain (example.test here),
+// with the private hosts. Skipped where no google-chrome is installed.
+
+// chromeAt runs headless Chrome with one profile (cookies persist from one
+// call to the next) and returns the page's body text after scripts ran.
+func chromeAt(t *testing.T, extra ...string) func(url string) string {
+	t.Helper()
+	bin, err := exec.LookPath("google-chrome")
+	if err != nil {
+		t.Skip("no google-chrome: the browser checks need it")
+	}
+	dir := t.TempDir()
+	return func(url string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		defer cancel()
+		args := append([]string{"--headless=new", "--no-sandbox", "--disable-gpu", "--ignore-certificate-errors",
+			"--user-data-dir=" + dir, "--virtual-time-budget=4000", "--dump-dom"}, extra...)
+		out, err := exec.CommandContext(ctx, bin, append(args, url)...).Output()
+		if err != nil {
+			t.Logf("chrome %s: %v", url, err)
+		}
+		dom := string(out)
+		if i := strings.Index(dom, "<body>"); i >= 0 {
+			dom = dom[i+len("<body>"):]
+		}
+		dom = strings.TrimSuffix(strings.TrimSpace(dom), "</body></html>")
+		dom = strings.ReplaceAll(dom, `<pre style="word-wrap: break-word; white-space: pre-wrap;">`, "")
+		return strings.TrimSpace(strings.ReplaceAll(dom, "</pre>", ""))
+	}
+}
+
+// requests records what a test server saw.
+type requests struct {
+	mu  sync.Mutex
+	saw []string
+}
+
+func (r *requests) add(req *http.Request) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.saw = append(r.saw, req.Method+" "+req.URL.Path+" Origin: "+req.Header.Get("Origin")+" Cookie: "+req.Header.Get("Cookie"))
+}
+
+func (r *requests) all() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.saw...)
+}
+
+const platformLogin = "qits-session=REAL-PLATFORM-SESSION; Path=/; Domain=example.test; Max-Age=3600; HttpOnly; SameSite=Lax; Secure"
+
+// A visitor signed in to the platform opens claimant pages. The claimant
+// gets nothing of the platform session; its page can neither plant a
+// cookie for the parent domain nor send the session along with a
+// same-site POST to the idp. The claimant's own cookies and a plain form
+// POST to its own path still work.
+func TestAClaimantGetsNothingOfThePlatformSession(t *testing.T) {
+	chrome := chromeAt(t, "--host-resolver-rules=MAP *.example.test 127.0.0.1")
+	e := start(t, options{})
+	_, port, _ := net.SplitHostPort(e.addr)
+	public := "https://public.qits.example.test:" + port + "/onboarding/api/redeem"
+
+	idpSaw := &requests{}
+	idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		idpSaw.add(r)
+		if r.URL.Path == "/login" {
+			w.Header().Add("Set-Cookie", platformLogin)
+		}
+		fmt.Fprint(w, "idp got Cookie: "+r.Header.Get("Cookie"))
+	}))
+	defer idp.Close()
+	_, idpPort, _ := net.SplitHostPort(idp.Listener.Addr().String())
+	idpURL := "https://idp.qits.example.test:" + idpPort
+
+	claimantSaw := &requests{}
+	c := e.dial(t, "qits-onboarding-service")
+	c.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		claimantSaw.add(r)
+		switch strings.TrimPrefix(r.URL.Path, "/onboarding/api/redeem") {
+		case "/leak":
+			fmt.Fprint(w, "claimant received Cookie: "+r.Header.Get("Cookie"))
+		case "/set":
+			// Max-Age: each chromeAt call is a new Chrome, which keeps
+			// only persistent cookies.
+			w.Header().Add("Set-Cookie", "own=1; Path=/onboarding/api/redeem; Max-Age=600")
+			w.Header().Add("Set-Cookie", "strict=1; Max-Age=600; SameSite=Strict")
+			fmt.Fprint(w, "set")
+		case "/page":
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprintf(w, `<html><body>wait<script>
+const r = [];
+try { document.cookie = "qits-session=ATTACKER-SESSION; Domain=example.test; Path=/echo; Secure; Max-Age=3600"; r.push("cookie write: no error"); } catch (e) { r.push("cookie write: " + e.name); }
+try { localStorage.setItem("a", "1"); r.push("storage: written"); } catch (e) { r.push("storage: " + e.name); }
+r.push("origin: " + self.origin);
+fetch(%q, {method: "POST", credentials: "include", mode: "no-cors", body: "x"})
+  .then(() => r.push("idp post: sent"), e => r.push("idp post: " + e))
+  .then(() => fetch("/onboarding/api/redeem/leak", {credentials: "include"}))
+  .then(res => res.text().then(t => r.push("own fetch: read " + t)), e => r.push("own fetch: " + e.name))
+  .finally(() => { document.body.textContent = r.join(" | "); });
+</script></body></html>`, idpURL+"/state-change")
+		case "/form":
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, `<html><body><form method=post action="/onboarding/api/redeem/post"><input name=a value=1></form>
+<script>document.forms[0].submit()</script></body></html>`)
+		case "/post":
+			body, _ := io.ReadAll(r.Body)
+			fmt.Fprintf(w, "%s %s with Cookie: %s", r.Method, body, r.Header.Get("Cookie"))
+		}
+	}))
+	mustClaim(t, c, "/onboarding/api/redeem")
+
+	steps := []struct{ name, url string }{
+		{"sign in at the private idp", idpURL + "/login"},
+		{"open a public path of the claimant", public + "/leak"},
+		{"open the claimant's page", public + "/page"},
+		{"later, the private idp", idpURL + "/echo"},
+		{"the claimant sets its own cookie", public + "/set"},
+		{"a form on the claimant's page posts to its own path", public + "/form"},
+		{"a link opened later", public + "/leak"},
+	}
+	got := map[string]string{}
+	for _, s := range steps {
+		got[s.name] = chrome(s.url)
+		t.Logf("%s: %s", s.name, got[s.name])
+	}
+	for _, s := range idpSaw.all() {
+		t.Logf("idp saw: %s", s)
+	}
+	for _, s := range claimantSaw.all() {
+		t.Logf("claimant saw: %s", s)
+	}
+
+	if !strings.Contains(got["sign in at the private idp"], "idp got") {
+		t.Fatal("the sign-in did not load")
+	}
+	if g := got["open a public path of the claimant"]; g != "claimant received Cookie:" {
+		t.Errorf("the claimant received cookies: %q", g)
+	}
+	page := got["open the claimant's page"]
+	for _, want := range []string{"cookie write: SecurityError", "storage: SecurityError", "origin: null", "idp post: sent", "own fetch: TypeError"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the page reported %q, want %q in it", page, want)
+		}
+	}
+	posted := false
+	for _, s := range idpSaw.all() {
+		if strings.HasPrefix(s, "POST /state-change") {
+			posted = true
+			if strings.Contains(s, "REAL-PLATFORM-SESSION") || !strings.Contains(s, "Origin: null") {
+				t.Errorf("the page's POST reached the idp as %q", s)
+			}
+		}
+	}
+	if !posted {
+		t.Error("the page's POST never reached the idp: the check proves nothing")
+	}
+	if g := got["later, the private idp"]; strings.Contains(g, "ATTACKER") || !strings.Contains(g, "REAL-PLATFORM-SESSION") {
+		t.Errorf("the idp later got %q", g)
+	}
+	for _, s := range claimantSaw.all() {
+		if strings.Contains(s, "REAL-PLATFORM-SESSION") {
+			t.Errorf("the claimant saw the platform session: %q", s)
+		}
+	}
+	// A form POST from the sandboxed page arrives, with "Origin: null" and
+	// without the claimant's cookies: the page's origin is opaque, so the
+	// POST is cross-site, and SameSite Lax and Strict cookies stay home.
+	// A top-level GET (a link, a typed address) carries them.
+	if g := got["a form on the claimant's page posts to its own path"]; g != "POST a=1 with Cookie:" {
+		t.Errorf("the form post answered %q", g)
+	}
+	if g := got["a link opened later"]; g != "claimant received Cookie: own=1; strict=1" {
+		t.Errorf("a top-level GET carried %q, want the claimant's own cookies, renamed back", g)
+	}
+}
+
+// A claimant's page cannot read a private service's API with the visitor's
+// session, although that service's CORS admits every https origin under
+// the domain with credentials (qits-integrations-golib cors as released):
+// the sandboxed page's origin is null.
+func TestAClaimantsPageCannotReadAPrivateAPI(t *testing.T) {
+	e := start(t, options{})
+	private := httptest.NewTLSServer(cors.Middleware("example.test")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/login" {
+			w.Header().Add("Set-Cookie", platformLogin)
+			fmt.Fprint(w, "logged in")
+			return
+		}
+		c, err := r.Cookie("qits-session")
+		if err != nil {
+			http.Error(w, "401 no session", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"private":"projects of the user with session %s"}`, c.Value)
+	})))
+	defer private.Close()
+	proxy := connectProxy(t, map[string]string{
+		"public.qits.example.test:443":   e.addr,
+		"projects.qits.example.test:443": private.Listener.Addr().String(),
+	})
+	chrome := chromeAt(t, "--proxy-server=http://"+proxy)
+	c := e.dial(t, "qits-onboarding-service")
+	c.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<html><body>wait<script>
+fetch("https://projects.qits.example.test/api/projects", {credentials: "include"})
+  .then(r => r.text()).then(t => { document.body.textContent = "read cross-origin: " + t; })
+  .catch(err => { document.body.textContent = "blocked: " + err; });
+</script></body></html>`)
+	}))
+	mustClaim(t, c, "/onboarding/api/redeem")
+	t.Logf("sign in on the private side: %s", chrome("https://projects.qits.example.test/login"))
+	got := chrome("https://public.qits.example.test/onboarding/api/redeem/page")
+	t.Logf("open the claimant's public page: %s", got)
+	if !strings.HasPrefix(got, "blocked:") {
+		t.Errorf("the page read a private API: %q", got)
+	}
+}
+
+// What the sandbox rests on, checked in Chrome directly: two policies with
+// sandbox act together, so a second one that allows the same origin does
+// not undo the first.
+func TestChromeAppliesBothSandboxPolicies(t *testing.T) {
+	chrome := chromeAt(t)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Header().Add("Content-Security-Policy", "sandbox allow-scripts allow-same-origin")
+		w.Header().Add("Content-Security-Policy", "frame-ancestors 'none'; sandbox allow-scripts allow-forms")
+		fmt.Fprint(w, `<html><body>wait<script>document.body.textContent = "origin: " + self.origin;</script></body></html>`)
+	}))
+	defer srv.Close()
+	if got := chrome(srv.URL + "/"); got != "origin: null" {
+		t.Errorf("with both policies the page reported %q, want an opaque origin", got)
+	}
+}
+
+// connectProxy maps host:443 to a local address, so Chrome sees origins
+// without a port, as live.
+func connectProxy(t *testing.T, routes map[string]string) string {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		to, ok := routes[r.Host]
+		if r.Method != http.MethodConnect || !ok {
+			http.Error(w, "no", http.StatusForbidden)
+			return
+		}
+		up, err := net.Dial("tcp", to)
+		if err != nil {
+			http.Error(w, "down", http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		conn, buf, _ := http.NewResponseController(w).Hijack()
+		go func() { io.Copy(up, buf); up.Close() }()
+		io.Copy(conn, up)
+		conn.Close()
+	}))
+	return ln.Addr().String()
+}

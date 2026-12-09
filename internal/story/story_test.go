@@ -281,7 +281,7 @@ func TestAClaimedPathAnswers(t *testing.T) {
 			t.Errorf("%s reached the service: %q", k, got.Header[k])
 		}
 	}
-	if csp := res.Header.Values("Content-Security-Policy"); len(csp) != 1 || csp[0] != "frame-ancestors 'none'" {
+	if csp := res.Header.Values("Content-Security-Policy"); len(csp) != 1 || csp[0] != server.HostPolicy {
 		t.Errorf("Content-Security-Policy %q", csp)
 	}
 }
@@ -605,8 +605,9 @@ func TestANewTaskHoldsRequestsForGrantedPrefixes(t *testing.T) {
 	}
 }
 
-// Cookies are written anew: Path is the claimed prefix, never a Domain,
-// always Secure and HttpOnly (internal/proxy answer_test has the details).
+// Cookies are written anew under the claim's __Host- marker: Path=/,
+// never a Domain, always Secure and HttpOnly (internal/proxy answer_test
+// has the details).
 func TestCookiesAreWrittenForThePrefix(t *testing.T) {
 	e := start(t, options{})
 	c := e.dial(t, "qits-onboarding-service")
@@ -627,7 +628,8 @@ func TestCookiesAreWrittenForThePrefix(t *testing.T) {
 	for _, ck := range res.Cookies() {
 		got = append(got, ck.Name+" "+ck.Path+" "+ck.Domain)
 	}
-	if strings.Join(got, ",") != "inside /onboarding/api/redeem ,root /onboarding/api/redeem ,domain /onboarding/api/redeem " {
+	m := "__Host-qp73d45d7dde67-" // the claim's marker: SHA-256 of the prefix
+	if strings.Join(got, ",") != m+"inside / ,"+m+"root / ,"+m+"domain / " {
 		t.Errorf("cookies: %q", got)
 	}
 	if csp := res.Header.Values("Content-Security-Policy"); len(csp) != 2 {

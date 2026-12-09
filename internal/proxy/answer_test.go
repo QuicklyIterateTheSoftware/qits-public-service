@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 
 	"qits.wohlben.eu/qits-public-service/internal/claims"
 	"qits.wohlben.eu/qits-public-service/internal/routing"
+	"qits.wohlben.eu/qits-public-service/internal/server"
 )
 
 // answerProxy puts one service (application:b) at /b behind the real
@@ -75,7 +77,8 @@ func getB(t *testing.T, srv *httptest.Server, path string, header http.Header) *
 
 // Sixth review, finding 1: Go does not trim attribute names ("Path =/"),
 // Chrome does and would store Path=/ and a parent Domain. qits-public writes
-// every cookie anew: Path is the claimed prefix, never a Domain.
+// every cookie anew, under the claim's __Host- marker: Path=/, never a
+// Domain (seventh review: only this host can set such a cookie).
 func TestCookiesAreWrittenAnew(t *testing.T) {
 	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
 		for _, line := range []string{
@@ -98,13 +101,14 @@ func TestCookiesAreWrittenAnew(t *testing.T) {
 	})
 	res := getB(t, srv, "/b/x", nil)
 	got := res.Header.Values("Set-Cookie")
+	m := cookieMarker("/b")
 	want := []string{
-		"plain=1; Path=/b; HttpOnly; Secure; SameSite=Lax",
-		"deep=2; Path=/b; Max-Age=60; HttpOnly; Secure; SameSite=Strict",
-		"gone=; Path=/b; Max-Age=0; HttpOnly; Secure; SameSite=Lax",
-		"lax=3; Path=/b; Expires=Wed, 21 Oct 2037 07:28:00 GMT; HttpOnly; Secure; SameSite=Lax",
-		`quote="x"; Path=/b; HttpOnly; Secure; SameSite=Lax`,
-		"partitioned=8; Path=/b; HttpOnly; Secure; SameSite=Lax",
+		m + "plain=1; Path=/; HttpOnly; Secure; SameSite=Lax",
+		m + "deep=2; Path=/; Max-Age=60; HttpOnly; Secure; SameSite=Strict",
+		m + "gone=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax",
+		m + "lax=3; Path=/; Expires=Wed, 21 Oct 2037 07:28:00 GMT; HttpOnly; Secure; SameSite=Lax",
+		m + `quote="x"; Path=/; HttpOnly; Secure; SameSite=Lax`,
+		m + "partitioned=8; Path=/; HttpOnly; Secure; SameSite=Lax",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("Set-Cookie:\n got %q\nwant %q", got, want)
@@ -295,7 +299,7 @@ func TestTheHostsSecurityHeadersWin(t *testing.T) {
 		w.Header().Set("Strict-Transport-Security", "max-age=0")
 	})
 	res := getB(t, srv, "/b/x", nil)
-	if v := res.Header.Values("Content-Security-Policy"); !slices.Equal(v, []string{"frame-ancestors *", "frame-ancestors 'none'"}) {
+	if v := res.Header.Values("Content-Security-Policy"); !slices.Equal(v, []string{"frame-ancestors *", server.HostPolicy}) {
 		t.Errorf("Content-Security-Policy %q", v)
 	}
 	if v := res.Header.Values("Strict-Transport-Security"); !slices.Equal(v, []string{"max-age=31536000"}) {
@@ -320,5 +324,75 @@ func TestTrailersAreNotSent(t *testing.T) {
 	raw, _ := io.ReadAll(bufio.NewReader(conn))
 	if s := string(raw); strings.Contains(s, "late=1") || strings.Contains(s, "Clear-Site-Data") || strings.Contains(s, "Trailer:") {
 		t.Errorf("a trailer passed:\n%s", s)
+	}
+}
+
+// Seventh review, finding 1: the browser's Cookie header carried the
+// platform's session (Domain=<domain>) to every claimant. Only the claim's
+// own cookies pass, the marker removed; everything else stays behind,
+// whatever its name.
+func TestOnlyTheClaimsOwnCookiesReachTheService(t *testing.T) {
+	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, r.Header.Get("Cookie"))
+	})
+	m, other := cookieMarker("/b"), cookieMarker("/c")
+	ask := func(lines ...string) string {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/b/x", nil)
+		for _, l := range lines {
+			req.Header.Add("Cookie", l)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, _ := io.ReadAll(res.Body)
+		return string(body)
+	}
+	cases := []struct {
+		lines []string
+		want  string
+	}{
+		{[]string{"qits-session=REAL; qits-device=D"}, ""},
+		{[]string{"qits-session=REAL; " + m + "sid=1; " + other + "x=2; sid=tossed; " + m + `tok="q"`}, `sid=1; tok="q"`},
+		{[]string{"bad name=1; " + m + "sid=1; " + m + "=empty; " + m + "v=a,b; =x; " + m + "ok=2"}, "sid=1; ok=2"},
+		{[]string{m + "a=1", "qits-session=REAL; " + m + "b=2"}, "a=1; b=2"},
+		{[]string{strings.ToLower(m) + "sid=1; " + strings.TrimPrefix(m, "__Host-") + "sid=2"}, ""},
+	}
+	for _, c := range cases {
+		if got := ask(c.lines...); got != c.want {
+			t.Errorf("Cookie %q reached the service as %q, want %q", c.lines, got, c.want)
+		}
+	}
+	var many []string
+	for i := range 40 {
+		many = append(many, fmt.Sprintf("%sc%d=%s", m, i, strings.Repeat("v", 100)))
+	}
+	if got := ask(strings.Join(many, "; ")); strings.Count(got, "=") != 16 {
+		t.Errorf("%d cookies reached the service, want 16", strings.Count(got, "="))
+	}
+	big := m + "a=" + strings.Repeat("v", 4000) + "; " + m + "b=" + strings.Repeat("v", 4000) + "; " + m + "c=" + strings.Repeat("v", 4000)
+	if got := ask(big); len(got) > 8<<10 || !strings.HasPrefix(got, "a=") {
+		t.Errorf("%d bytes of cookies reached the service, want at most 8 KiB", len(got))
+	}
+}
+
+// Seventh review, finding 2: every answer carries the sandbox policy last,
+// and a service's own sandbox directive is dropped.
+func TestEveryAnswerIsSandboxed(t *testing.T) {
+	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "sandbox allow-same-origin allow-scripts; default-src 'self'")
+	})
+	for _, path := range []string{"/b/x", "/nobody"} {
+		v := getB(t, srv, path, nil).Header.Values("Content-Security-Policy")
+		if len(v) == 0 || v[len(v)-1] != "frame-ancestors 'none'; sandbox allow-scripts allow-forms" {
+			t.Errorf("%s: Content-Security-Policy %q", path, v)
+		}
+		for _, p := range v[:max(len(v)-1, 0)] {
+			if strings.Contains(p, "sandbox") {
+				t.Errorf("%s: the service's sandbox passed: %q", path, p)
+			}
+		}
 	}
 }

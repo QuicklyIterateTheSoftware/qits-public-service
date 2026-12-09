@@ -48,7 +48,7 @@ func TestThePublicListenerAnswers404WithTheFileCertificate(t *testing.T) {
 		if res.StatusCode != http.StatusNotFound {
 			t.Errorf("%s answered %d", path, res.StatusCode)
 		}
-		if got := res.Header.Get("Content-Security-Policy"); got != "frame-ancestors 'none'" {
+		if got := res.Header.Get("Content-Security-Policy"); got != server.HostPolicy {
 			t.Errorf("%s: Content-Security-Policy %q", path, got)
 		}
 		if res.TLS.PeerCertificates[0].DNSNames[0] != "*.qits.example.test" {

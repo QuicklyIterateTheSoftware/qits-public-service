@@ -370,6 +370,12 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 			// build links or decisions on a name the client chose.
 			pr.Out.Host = h.PublicHost
 			strip(pr.Out.Header)
+			// Only the claim's own cookies, renamed back (requestCookies).
+			if c := requestCookies(pr.In.Header.Values("Cookie"), prefix); c != "" {
+				pr.Out.Header["Cookie"] = []string{c}
+			} else {
+				pr.Out.Header.Del("Cookie")
+			}
 			// No protocol upgrades (WebSocket): an upgraded connection would
 			// carry bytes past every rule here.
 			pr.Out.Header.Del("Upgrade")

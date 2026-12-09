@@ -213,6 +213,13 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
 - Removed from the public request: `Forwarded`, every `X-Forwarded-*` and every `X-Qits-*` header,
   every header whose name holds `_` (some servers read `X_Qits_User` as `X-Qits-User`), and every
   request trailer.
+- `Cookie` is built anew: only the cookies qits-public set for this claim (named
+  `__Host-qp<12 hex digits of the prefix's SHA-256>-<name>`, see `Set-Cookie` below), with that
+  marker removed; at most 16 and 8 KiB. Every other cookie stays behind, whatever its name: the
+  platform's login session (`qits-session`, `qits-device`, set by qits-idp for the whole domain),
+  another claim's cookies, a cookie planted for the parent domain. A browser takes a `__Host-`
+  cookie only from this host itself, over https, with `Path=/` and no `Domain`, so no other host
+  can set one, and a service can set one only under its own claim's marker.
   Added: `X-Forwarded-Proto: https`, `X-Forwarded-Host: <QITS_PUBLIC_HOST>`,
   `X-Qits-Public-Prefix: <prefix>`, `Forwarded: for="_hidden";proto=https`: the client's
   address is not passed on.
@@ -234,8 +241,8 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   - CORS: `Access-Control-Allow-Origin` (`*` or one origin, never `null`), `-Allow-Methods`,
     `-Allow-Headers`, `-Expose-Headers`, `-Max-Age`. Never `Access-Control-Allow-Credentials`: no
     other origin may read an answer made with the public host's cookies.
-  - Restrictions of the service's own page: `Content-Security-Policy` (without `report-uri` and
-    `report-to`; qits-public adds its own policy last, and a browser enforces both),
+  - Restrictions of the service's own page: `Content-Security-Policy` (without `report-uri`,
+    `report-to` and `sandbox`; qits-public adds its own policy last, and a browser enforces both),
     `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Cross-Origin-Resource-Policy`,
     `-Opener-Policy`, `-Embedder-Policy` (known values only).
   - Dropped, among all others: `Clear-Site-Data`, `Link` (preload, service worker), `Refresh`,
@@ -243,17 +250,21 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
     `Reporting-Endpoints`, `NEL`, `Report-To`, every `Sec-*`, `Service-Worker-Allowed`,
     `Permissions-Policy`, `X-Frame-Options`, `Content-Security-Policy-Report-Only`, `Accept-CH`,
     and trailers. A value with a byte outside visible ASCII is dropped; at most 16 lines per header.
-- `Set-Cookie` is written anew: `name=value; Path=<the claimed prefix>; HttpOnly; Secure;
+- `Set-Cookie` is written anew: `__Host-qp<hash>-name=value; Path=/; HttpOnly; Secure;
   SameSite=Lax` (or `Strict` if the service said so), with the parsed `Max-Age` and `Expires`. The
-  service cannot choose the Path or a Domain. Refused: a line with anything Go leaves unparsed, a
+  service cannot choose the name's start, the Path or a Domain; the service sees the cookie under
+  its own name again. Refused: a line with anything Go leaves unparsed, a
   name or value outside RFC 6265's grammar, `SameSite=None`, the `__Host-` and `__Secure-` names, a
   cookie of more than 4 KiB; at most 16 cookies per answer.
 - A service worker's scope stays inside the prefix: `Service-Worker-Allowed` is never sent, and a
   service worker script (the browser's `Service-Worker: script` request) at the prefix itself
-  answers 403, since the directory of `/b` is `/`.
+  answers 403, since the directory of `/b` is `/`. (Under the sandbox below a page cannot register
+  a service worker at all; the rule stays for a browser that ignores the sandbox.)
 - 1xx answers of a service (such as 103 Early Hints) are not forwarded. qits-public's own
-  `Content-Security-Policy: frame-ancestors 'none'` and `Strict-Transport-Security:
-  max-age=31536000` are set last, on every answer.
+  `Content-Security-Policy: frame-ancestors 'none'; sandbox allow-scripts allow-forms` and
+  `Strict-Transport-Security: max-age=31536000` are set last, on every answer. A service's own
+  `sandbox` directive is dropped, so qits-public's is the one that acts (and a browser enforces
+  every policy: a second one cannot widen it, checked in Chrome).
 - The first dropped cookie and the first dropped header of a session are logged (WARN, the name cut
   to 64 bytes); the rest are counted in the session's `session-end` line (`droppedCookies`,
   `droppedHeaders`). `Date`, `Server` and the service's `Strict-Transport-Security` are dropped
@@ -403,13 +414,40 @@ start the service reads the container's memory from its cgroup, sets the Go heap
 85 % of it, and refuses to start if the worst case does not fit under that. A limit past its cap
 logs one WARN line per 10 s with the counts, and the summary line counts every refusal.
 
-## Known limit: one origin
+## Known limit: one site with the platform
 
-Every claimant is served from the one origin `public.qits.<domain>`. The browser's same-origin
-policy does not separate paths: a script on a page of one claimant can read another claimant's
-responses, and their cookies and storage, in the browser. The header and cookie rules above narrow
-this but cannot close it. So public paths must serve APIs that take bearers, not pages with
-scripts. A claimant that needs pages needs its own origin, which this design does not give.
+`public.qits.<domain>` is one origin for every claimant, and the same site as every private host
+(`*.qits.<domain>`, the idp included). The platform's login cookies (`qits-session`, `qits-device`)
+are set by qits-idp for the whole domain, and private services admit every https origin under it.
+qits-public closes what this would give a claimant, with two rules (checked in headless Chrome,
+`internal/story/browser_test.go`):
+
+- A claimant gets nothing of a visiting platform user: the browser sends the platform cookies to
+  the public host, and qits-public forwards none of them (`Cookie` above).
+- Every page is sandboxed (`sandbox allow-scripts allow-forms`): its origin is opaque. Its
+  requests carry `Origin: null`; it cannot read or write cookies or storage; it gets no same-site
+  cookies on its requests. So a claimant's page:
+  - cannot read a private API with the visitor's session (the request carries no session, and no
+    private service admits `null`);
+  - cannot write a cookie for the parent domain (`document.cookie` throws);
+  - can send a request to a private host, the idp included, but without the visitor's cookies
+    (a POST arrives with `Origin: null` and no `qits-session`);
+  - cannot read another claimant's answers, nor its cookies.
+  - What it can still do: navigate its own window, submit forms and send requests without
+    credentials, to any host, as any web page on the internet can.
+
+So public pages are forms and plain scripts:
+
+- A page's script cannot use cookies or storage, and its `fetch` to its own path is cross-origin
+  (from `null`): it carries no cookie and can read the answer only if the service sends
+  `Access-Control-Allow-Origin: *`. No credentialed fetch.
+- A form POST from a page arrives with `Origin: null` and without the claimant's cookies (the
+  POST is cross-site, so `SameSite` Lax and Strict cookies stay home). A top-level GET (a link, a
+  typed address) carries them. State a form needs goes into the form.
+- No popups, no downloads started from a page (no `allow-downloads`), no service workers.
+
+The class goes away only with a registrable domain of its own for the public host, which shares
+no site and no cookie scope with the platform. That is an owner decision, recorded on qits-3262.
 
 ## Settings
 

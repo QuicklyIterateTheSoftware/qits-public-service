@@ -39,21 +39,30 @@ func NotFound() http.Handler {
 // a claiming service's own HSTS would act on every claimant's paths.
 const HSTS = "max-age=31536000"
 
-// FramePolicy is qits-public's own Content-Security-Policy.
-const FramePolicy = "frame-ancestors 'none'"
+// HostPolicy is qits-public's own Content-Security-Policy, on every
+// answer. frame-ancestors: no page may be framed. sandbox: every page gets
+// an opaque origin, with scripts and forms but without allow-same-origin,
+// popups or downloads. The public host shares its site, and the platform
+// session cookie's Domain, with the private hosts; a page of an opaque
+// origin sends "Origin: null", gets no same-site cookies on its requests,
+// and cannot read or write cookies or storage. So a claimant's page can
+// neither read a private API with a visitor's session nor plant cookies
+// for the parent domain.
+const HostPolicy = "frame-ancestors 'none'; sandbox allow-scripts allow-forms"
 
-// SecurityHeaders sets what every public answer carries: no page of the
-// public host may be framed, and HSTS. The frame policy is added beside any
-// policy the service sent; a browser enforces every policy, so the service
-// cannot loosen it. Calling it again adds nothing twice.
+// SecurityHeaders sets what every public answer carries: HostPolicy and
+// HSTS. HostPolicy is added last, beside any policy the service sent; a
+// browser enforces every policy, so the service cannot loosen it (its own
+// sandbox directive is dropped in any case, see package proxy). Calling it
+// again adds nothing twice.
 func SecurityHeaders(h http.Header) {
 	var csp []string
 	for _, v := range h.Values("Content-Security-Policy") {
-		if v != FramePolicy {
+		if v != HostPolicy {
 			csp = append(csp, v)
 		}
 	}
-	h["Content-Security-Policy"] = append(csp, FramePolicy)
+	h["Content-Security-Policy"] = append(csp, HostPolicy)
 	h.Set("Strict-Transport-Security", HSTS)
 }
 
