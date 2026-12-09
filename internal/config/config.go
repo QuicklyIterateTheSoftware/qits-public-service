@@ -240,7 +240,12 @@ func Load() (Config, error) {
 	if c.MaxRequests, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS", 64, 1024); err != nil {
 		return c, err
 	}
-	if c.MaxRequestsPerSession, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS_PER_SESSION", 16, 1024); err != nil {
+	// At most ClientMaxRequestsPerSession: a session holds up to twice its
+	// requests in yamux streams (the ones a service left open), each with a
+	// 256 KiB window, and the Go client library holds at most 8 MiB of
+	// unread data per session, 32 full windows. More would let honest load
+	// trip the client's bound and end its session.
+	if c.MaxRequestsPerSession, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS_PER_SESSION", 16, ClientMaxRequestsPerSession); err != nil {
 		return c, err
 	}
 	if c.MaxRequestsPerPrincipal, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS_PER_PRINCIPAL", 32, 1024); err != nil {
@@ -405,6 +410,11 @@ func positiveAtMost(name string, def, max int) (int, error) {
 //     HTTP/2 framer and its goroutine; 27 KiB each measured with the
 //     client side included, 64 KiB;
 //   - the process itself: runtime, code, claim table, certificates, 24 MiB.
+//
+// ClientMaxRequestsPerSession is the most forwarded requests per session
+// the client libraries take: 32 streams of 256 KiB fill their 8 MiB bound.
+const ClientMaxRequestsPerSession = 16
+
 const (
 	costHandshake    = 80 << 10
 	costPending      = 80 << 10

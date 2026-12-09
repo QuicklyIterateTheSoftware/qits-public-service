@@ -344,7 +344,7 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_PUBLIC_MAX_HANDSHAKES` | `256`, at most `4096` | TLS handshakes at once; past it the oldest is closed. |
 | `QITS_PUBLIC_MAX_CONNECTIONS` | `256`, at most `4096` | Public connections after their handshake; past it the one idle the longest is closed, or the new one when none is idle. |
 | `QITS_PUBLIC_MAX_REQUESTS` | `64`, at most `1024` | Public requests forwarded at once; past it a request waits up to 2 s, then 503. |
-| `QITS_PUBLIC_MAX_REQUESTS_PER_SESSION` | `16`, at most `1024` | Forwarded requests on one claiming session; past it 503. Not above the cap per application. |
+| `QITS_PUBLIC_MAX_REQUESTS_PER_SESSION` | `16`, at most `16` | Forwarded requests on one claiming session; past it 503. Not above the cap per application. At most 16: a session holds up to twice its requests in streams of 256 KiB, and the Go client library holds at most 8 MiB (32 windows) of unread data per session. |
 | `QITS_PUBLIC_MAX_REQUESTS_PER_PRINCIPAL` | `32`, below `QITS_PUBLIC_MAX_REQUESTS` | Forwarded requests of one application. |
 | `QITS_PUBLIC_BODY_TIMEOUT` | `30s`, at most `5m` | The waiting budget of a body transfer, each way. |
 | `QITS_PUBLIC_MIN_TRANSFER_RATE` | `1024` bytes/s, from `64` to `1048576` | The slowest a client may send or read a body while the transfer waits for it. |
