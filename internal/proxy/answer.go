@@ -1,7 +1,10 @@
 package proxy
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"mime"
 	"net/http"
@@ -180,17 +183,18 @@ func (h *Handler) answerHeaders(in http.Header, a *answer, sess *routing.Session
 }
 
 // cookies writes a new Set-Cookie line for each cookie that parses
-// strictly: <claim marker><name>=value; Path=/; Secure; HttpOnly; SameSite
-// Lax or Strict; Max-Age and Expires as parsed. A service cannot choose
-// the name's start, the Path or a Domain. Refused: anything Go leaves
-// unparsed, SameSite=None, the __Host- and __Secure- prefixes, a cookie
-// past maxCookieBytes, and every cookie past maxCookies.
+// strictly: <claim marker><name>=<MAC>.<value>; Path=<prefix>; Secure;
+// HttpOnly; SameSite Lax or Strict; Max-Age and Expires as parsed. A
+// service cannot choose the name's start, the Path or a Domain. Refused:
+// anything Go leaves unparsed, SameSite=None, the __Host- and __Secure-
+// prefixes, a quoted value, a cookie past maxCookieBytes, and every cookie
+// past maxCookies.
 //
-// The marker (cookieMarker) starts with "__Host-": a browser takes such a
-// cookie only from this host itself, over https, with Path=/ and no
-// Domain. So no other host of the domain (the idp, a private service, a
-// script on any of them) can set one, and a service can set one only with
-// its own claim's marker. requestCookies forwards only those.
+// Another host of the domain can set a cookie of any name for this host
+// (Domain=<parent>), so the name proves nothing. The MAC does: it covers
+// the claim, the name and the value with a key only this process holds
+// (cookieKey), and requestCookies forwards only cookies whose MAC holds.
+// Path=<prefix> keeps one claim's cookies off the requests of the others.
 func (h *Handler) cookies(lines []string, prefix string, sess *routing.Session) []string {
 	var out []string
 	refused := ""
@@ -211,7 +215,8 @@ func (h *Handler) cookies(lines []string, prefix string, sess *routing.Session) 
 			}
 			continue
 		}
-		built := &http.Cookie{Name: cookieMarker(prefix) + c.Name, Value: c.Value, Quoted: c.Quoted, Path: "/", Secure: true, HttpOnly: true,
+		built := &http.Cookie{Name: cookieMarker(prefix) + c.Name, Value: h.cookieMAC(prefix, c.Name, c.Value) + "." + c.Value,
+			Path: prefix, Secure: true, HttpOnly: true,
 			SameSite: http.SameSiteLaxMode, MaxAge: c.MaxAge, Expires: c.Expires}
 		if c.SameSite == http.SameSiteStrictMode {
 			built.SameSite = http.SameSiteStrictMode
@@ -226,7 +231,7 @@ func (h *Handler) cookies(lines []string, prefix string, sess *routing.Session) 
 }
 
 func strictCookie(c *http.Cookie) bool {
-	if len(c.Unparsed) > 0 || markerLen+len(c.Name)+len(c.Value) > maxCookieBytes || c.SameSite == http.SameSiteNoneMode {
+	if len(c.Unparsed) > 0 || c.Quoted || markerLen+len(c.Name)+macLen+1+len(c.Value) > maxCookieBytes || c.SameSite == http.SameSiteNoneMode {
 		return false
 	}
 	lower := strings.ToLower(c.Name)
@@ -575,14 +580,44 @@ func csp(v string, _ *answer) string {
 }
 
 // cookieMarker starts the name of every cookie qits-public sets for the
-// claim of prefix: "__Host-qp" and 12 hex digits of the prefix's SHA-256,
-// then "-". The hash keeps the name short and of the cookie grammar.
+// claim of prefix: "__Secure-qp" and 12 hex digits of the prefix's
+// SHA-256, then "-". The hash keeps the name short and of the cookie
+// grammar. "__Secure-": a browser takes the cookie only over https.
 func cookieMarker(prefix string) string {
 	sum := sha256.Sum256([]byte(prefix))
-	return "__Host-qp" + hex.EncodeToString(sum[:6]) + "-"
+	return "__Secure-qp" + hex.EncodeToString(sum[:6]) + "-"
 }
 
-const markerLen = len("__Host-qp") + 12 + 1
+const (
+	markerLen = len("__Secure-qp") + 12 + 1
+	macLen    = 22 // 16 bytes, base64url without padding
+)
+
+// cookieKey is the MAC key: 32 random bytes made at the first use, held in
+// memory only. A restart makes a new one, so the cookies of the task
+// before no longer pass (their services see none and start over).
+func (h *Handler) cookieKey() []byte {
+	h.keyOnce.Do(func() {
+		if h.CookieKey == nil {
+			h.CookieKey = make([]byte, 32)
+			if _, err := rand.Read(h.CookieKey); err != nil {
+				panic("qits-public: no random bytes for the cookie key: " + err.Error())
+			}
+		}
+	})
+	return h.CookieKey
+}
+
+// cookieMAC binds a cookie's value to its claim and name.
+func (h *Handler) cookieMAC(prefix, name, value string) string {
+	m := hmac.New(sha256.New, h.cookieKey())
+	m.Write([]byte(prefix))
+	m.Write([]byte{0})
+	m.Write([]byte(name))
+	m.Write([]byte{0})
+	m.Write([]byte(value))
+	return base64.RawURLEncoding.EncodeToString(m.Sum(nil)[:16])
+}
 
 // Caps on the cookies forwarded with one request.
 const (
@@ -591,32 +626,33 @@ const (
 )
 
 // requestCookies builds the Cookie header for the service of prefix from
-// the browser's: only cookies with the claim's marker, the marker removed,
-// at most maxRequestCookies and maxRequestCookieBytes. Every other cookie
-// (the platform's session, another claim's, one with a broken name) stays
-// behind. It parses each pair on its own, so a malformed cookie of another
-// host cannot make the claim's own ones drop. "" when none is left.
-func requestCookies(lines []string, prefix string) string {
+// the browser's: only cookies with the claim's marker in their raw name and
+// a MAC that holds, as name=value, at most maxRequestCookies and
+// maxRequestCookieBytes (the rest is dropped, the request still goes).
+// Every other cookie stays behind, whatever its name: the platform's
+// session, another claim's, one planted for the parent domain by another
+// host. Each pair is parsed on its own, trimmed of SP and HTAB only (as a
+// browser does), so a malformed cookie of another host cannot drop the
+// claim's own ones. "" when none is left.
+func (h *Handler) requestCookies(lines []string, prefix string) string {
 	marker := cookieMarker(prefix)
 	var out []string
 	size := 0
 	for _, line := range lines {
 		for _, part := range strings.Split(line, ";") {
-			name, value, ok := strings.Cut(strings.TrimSpace(part), "=")
-			if !ok || !strings.HasPrefix(name, marker) {
+			name, value, ok := strings.Cut(strings.Trim(part, " \t"), "=")
+			if !ok || !isToken(name) || !strings.HasPrefix(name, marker) {
 				continue
 			}
 			name = name[len(marker):]
-			raw := value
-			if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
-				raw = value[1 : len(value)-1]
-			}
-			if !isToken(name) || !cookieValue(raw) {
+			mac, value, ok := strings.Cut(value, ".")
+			if !ok || name == "" || !cookieValue(value) ||
+				!hmac.Equal([]byte(mac), []byte(h.cookieMAC(prefix, name, value))) {
 				continue
 			}
 			pair := name + "=" + value
 			if len(out) >= maxRequestCookies || size+len(pair)+2 > maxRequestCookieBytes {
-				return strings.Join(out, "; ")
+				continue
 			}
 			out = append(out, pair)
 			size += len(pair) + 2

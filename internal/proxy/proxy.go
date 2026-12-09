@@ -38,6 +38,10 @@ type Handler struct {
 	// PublicHost is the forwarded Host and X-Forwarded-Host:
 	// public.qits.<domain>.
 	PublicHost string
+	// CookieKey is the key of the cookies' MAC (see cookies); nil makes a
+	// random one at the first use. Tests set it.
+	CookieKey []byte
+	keyOnce   sync.Once
 	// Started is when this task started; HoldWindow after it, a request for
 	// a granted prefix with no session yet waits up to HoldMax for one.
 	Started    time.Time
@@ -371,7 +375,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 			pr.Out.Host = h.PublicHost
 			strip(pr.Out.Header)
 			// Only the claim's own cookies, renamed back (requestCookies).
-			if c := requestCookies(pr.In.Header.Values("Cookie"), prefix); c != "" {
+			if c := h.requestCookies(pr.In.Header.Values("Cookie"), prefix); c != "" {
 				pr.Out.Header["Cookie"] = []string{c}
 			} else {
 				pr.Out.Header.Del("Cookie")

@@ -19,6 +19,14 @@ import (
 	"qits.wohlben.eu/qits-public-service/internal/server"
 )
 
+// testKey is the cookie MAC key of answerProxy; signed writes a cookie
+// value as that handler does.
+var testKey = []byte("0123456789abcdef0123456789abcdef")
+
+func signed(prefix, name, value string) string {
+	return (&Handler{CookieKey: testKey}).cookieMAC(prefix, name, value) + "." + value
+}
+
 // answerProxy puts one service (application:b) at /b behind the real
 // Handler. Ported from the sixth review.
 func answerProxy(t *testing.T, service http.HandlerFunc) *httptest.Server {
@@ -35,7 +43,7 @@ func answerProxy(t *testing.T, service http.HandlerFunc) *httptest.Server {
 	if _, _, ok := reg.Claim(sess, []string{"/b"}); !ok {
 		t.Fatal("claim")
 	}
-	h := &Handler{Registry: reg, Table: func() *claims.Table { return table }, PublicHost: "public.qits.example",
+	h := &Handler{Registry: reg, Table: func() *claims.Table { return table }, PublicHost: "public.qits.example", CookieKey: testKey,
 		Started: time.Now().Add(-time.Hour)}
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
@@ -103,12 +111,11 @@ func TestCookiesAreWrittenAnew(t *testing.T) {
 	got := res.Header.Values("Set-Cookie")
 	m := cookieMarker("/b")
 	want := []string{
-		m + "plain=1; Path=/; HttpOnly; Secure; SameSite=Lax",
-		m + "deep=2; Path=/; Max-Age=60; HttpOnly; Secure; SameSite=Strict",
-		m + "gone=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax",
-		m + "lax=3; Path=/; Expires=Wed, 21 Oct 2037 07:28:00 GMT; HttpOnly; Secure; SameSite=Lax",
-		m + `quote="x"; Path=/; HttpOnly; Secure; SameSite=Lax`,
-		m + "partitioned=8; Path=/; HttpOnly; Secure; SameSite=Lax",
+		m + "plain=" + signed("/b", "plain", "1") + "; Path=/b; HttpOnly; Secure; SameSite=Lax",
+		m + "deep=" + signed("/b", "deep", "2") + "; Path=/b; Max-Age=60; HttpOnly; Secure; SameSite=Strict",
+		m + "gone=" + signed("/b", "gone", "") + "; Path=/b; Max-Age=0; HttpOnly; Secure; SameSite=Lax",
+		m + "lax=" + signed("/b", "lax", "3") + "; Path=/b; Expires=Wed, 21 Oct 2037 07:28:00 GMT; HttpOnly; Secure; SameSite=Lax",
+		m + "partitioned=" + signed("/b", "partitioned", "8") + "; Path=/b; HttpOnly; Secure; SameSite=Lax",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("Set-Cookie:\n got %q\nwant %q", got, want)
@@ -350,31 +357,44 @@ func TestOnlyTheClaimsOwnCookiesReachTheService(t *testing.T) {
 		body, _ := io.ReadAll(res.Body)
 		return string(body)
 	}
+	ok := func(name, value string) string { return m + name + "=" + signed("/b", name, value) }
 	cases := []struct {
+		name  string
 		lines []string
 		want  string
 	}{
-		{[]string{"qits-session=REAL; qits-device=D"}, ""},
-		{[]string{"qits-session=REAL; " + m + "sid=1; " + other + "x=2; sid=tossed; " + m + `tok="q"`}, `sid=1; tok="q"`},
-		{[]string{"bad name=1; " + m + "sid=1; " + m + "=empty; " + m + "v=a,b; =x; " + m + "ok=2"}, "sid=1; ok=2"},
-		{[]string{m + "a=1", "qits-session=REAL; " + m + "b=2"}, "a=1; b=2"},
-		{[]string{strings.ToLower(m) + "sid=1; " + strings.TrimPrefix(m, "__Host-") + "sid=2"}, ""},
+		{"platform cookies", []string{"qits-session=REAL; qits-device=D"}, ""},
+		{"own among others", []string{"qits-session=REAL; " + ok("sid", "1") + "; " + other + "x=" + signed("/c", "x", "2") + "; sid=tossed; " + ok("tok", "q")}, "sid=1; tok=q"},
+		{"broken pairs", []string{"bad name=1; " + ok("sid", "1") + "; " + m + "=" + signed("/b", "", "e") + "; " + m + "v=" + signed("/b", "v", "a,b") + "; =x; " + ok("ok", "2")}, "sid=1; ok=2"},
+		{"two lines", []string{ok("a", "1"), "qits-session=REAL; " + ok("b", "2")}, "a=1; b=2"},
+		{"case of the marker", []string{strings.ToLower(m) + "sid=" + signed("/b", "sid", "1")}, ""},
+		{"forged MAC", []string{m + "sid=AAAAAAAAAAAAAAAAAAAAAA.1; " + m + "sid=1"}, ""},
+		{"value changed", []string{m + "sid=" + strings.TrimSuffix(signed("/b", "sid", "1"), "1") + "2"}, ""},
+		{"another claim's MAC", []string{m + "x=" + signed("/c", "x", "2")}, ""},
+		{"renamed", []string{m + "other=" + signed("/b", "sid", "1")}, ""},
+		{"Unicode space before the name", []string{"\u00a0" + ok("sid", "1") + ";\u3000" + ok("t", "2")}, ""},
+		{"tab and space", []string{" \t" + ok("sid", "1") + "\t;  " + ok("t", "2")}, "sid=1; t=2"},
 	}
 	for _, c := range cases {
 		if got := ask(c.lines...); got != c.want {
-			t.Errorf("Cookie %q reached the service as %q, want %q", c.lines, got, c.want)
+			t.Errorf("%s: reached the service as %q, want %q", c.name, got, c.want)
 		}
+	}
+	// Another key, as after a restart: nothing passes.
+	other2 := (&Handler{CookieKey: []byte("another key of thirty-two bytes!")}).cookieMAC("/b", "sid", "1")
+	if got := ask(m + "sid=" + other2 + ".1"); got != "" {
+		t.Errorf("a cookie of another key reached the service as %q", got)
 	}
 	var many []string
 	for i := range 40 {
-		many = append(many, fmt.Sprintf("%sc%d=%s", m, i, strings.Repeat("v", 100)))
+		many = append(many, ok(fmt.Sprintf("c%d", i), strings.Repeat("v", 100)))
 	}
 	if got := ask(strings.Join(many, "; ")); strings.Count(got, "=") != 16 {
 		t.Errorf("%d cookies reached the service, want 16", strings.Count(got, "="))
 	}
-	big := m + "a=" + strings.Repeat("v", 4000) + "; " + m + "b=" + strings.Repeat("v", 4000) + "; " + m + "c=" + strings.Repeat("v", 4000)
-	if got := ask(big); len(got) > 8<<10 || !strings.HasPrefix(got, "a=") {
-		t.Errorf("%d bytes of cookies reached the service, want at most 8 KiB", len(got))
+	big := ok("a", strings.Repeat("v", 4000)) + "; " + ok("b", strings.Repeat("v", 4000)) + "; " + ok("c", strings.Repeat("v", 4000)) + "; " + ok("d", "small")
+	if got := ask(big); len(got) > 8<<10 || !strings.HasPrefix(got, "a=") || !strings.HasSuffix(got, "; d=small") {
+		t.Errorf("%d bytes of cookies reached the service (%.20q...), want at most 8 KiB with the small one", len(got), got)
 	}
 }
 

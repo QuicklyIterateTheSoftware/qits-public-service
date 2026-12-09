@@ -605,7 +605,7 @@ func TestANewTaskHoldsRequestsForGrantedPrefixes(t *testing.T) {
 	}
 }
 
-// Cookies are written anew under the claim's __Host- marker: Path=/,
+// Cookies are written anew under the claim's marker: Path=<prefix>,
 // never a Domain, always Secure and HttpOnly (internal/proxy answer_test
 // has the details).
 func TestCookiesAreWrittenForThePrefix(t *testing.T) {
@@ -628,8 +628,8 @@ func TestCookiesAreWrittenForThePrefix(t *testing.T) {
 	for _, ck := range res.Cookies() {
 		got = append(got, ck.Name+" "+ck.Path+" "+ck.Domain)
 	}
-	m := "__Host-qp73d45d7dde67-" // the claim's marker: SHA-256 of the prefix
-	if strings.Join(got, ",") != m+"inside / ,"+m+"root / ,"+m+"domain / " {
+	m, p := "__Secure-qp73d45d7dde67-", "/onboarding/api/redeem" // the claim's marker: SHA-256 of the prefix
+	if strings.Join(got, ",") != m+"inside "+p+" ,"+m+"root "+p+" ,"+m+"domain "+p+" " {
 		t.Errorf("cookies: %q", got)
 	}
 	if csp := res.Header.Values("Content-Security-Policy"); len(csp) != 2 {
