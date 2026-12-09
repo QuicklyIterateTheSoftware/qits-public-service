@@ -933,9 +933,8 @@ func (l *logLines) events(event string) []map[string]any {
 // A second task of the same application joining a held prefix is a
 // hand-over, logged at INFO; a second session of the same task is not; a
 // session of another application is refused and logged at WARN with its
-// reason. Every registration that changes the application's claim and
-// every session end is one line; the second session of task-a repeats the
-// claim, so it is not logged again.
+// reason. Every registration of a certificate and every session end is
+// one line.
 func TestHandOversAndRefusalsAreLogged(t *testing.T) {
 	lines := &logLines{}
 	e := start(t, options{log: slog.New(slog.NewJSONHandler(lines, nil))})
@@ -963,7 +962,7 @@ func TestHandOversAndRefusalsAreLogged(t *testing.T) {
 	if len(r) != 1 || r[0]["level"] != "WARN" || r[0]["reason"] != routing.HeldByOther || r[0]["principal"] != onboarding {
 		t.Fatalf("refusal lines: %v", r)
 	}
-	if reg := lines.events("registered"); len(reg) != 2 {
+	if reg := lines.events("registered"); len(reg) != 3 {
 		t.Fatalf("registration lines: %v", reg)
 	}
 	_ = b.Session.Close()

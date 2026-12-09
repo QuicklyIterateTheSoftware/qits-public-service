@@ -118,14 +118,13 @@ func TestBrokenOffRequestsAreCountedNotLoggedEach(t *testing.T) {
 	}
 }
 
-// A registered service that reconnects in a loop: registrations of one
-// application are limited per time, sessions shorter than 10 s are
-// summarised, and an unchanged claim is not logged again. A changed claim
-// still is.
-func TestAReconnectLoopDoesNotFloodTheLog(t *testing.T) {
+// A reconnect flood with no grant (each session claims a prefix the table
+// does not give) stays bounded in log volume: registrations of one
+// application are limited per time, and short sessions with no grant are
+// summarised.
+func TestAReconnectFloodWithoutGrantsIsBounded(t *testing.T) {
 	cw := &countWriter{}
-	lines := &logLines{}
-	e := start(t, options{log: slog.New(slog.NewJSONHandler(io.MultiWriter(cw, lines), nil))})
+	e := start(t, options{log: slog.New(slog.NewJSONHandler(cw, nil))})
 	cert := e.anchors.Application(t, envName, "qits-onboarding-service")
 	l0 := cw.lines.Load()
 	began := time.Now()
@@ -141,7 +140,7 @@ func TestAReconnectLoopDoesNotFloodTheLog(t *testing.T) {
 				if err != nil {
 					continue
 				}
-				_, _ = c.Claim("/onboarding/api/redeem")
+				_, _ = c.Claim("/githost/public")
 				c.Session.Close()
 				n.Add(1)
 			}
@@ -152,21 +151,78 @@ func TestAReconnectLoopDoesNotFloodTheLog(t *testing.T) {
 	if got := cw.lines.Load() - l0; got > 40 {
 		t.Fatalf("%d reconnects in 2 s wrote %d log lines", n.Load(), got)
 	}
-	// A changed claim (another task) is logged even now.
-	before := len(lines.events("registered"))
-	for end := time.Now().Add(5 * time.Second); ; time.Sleep(200 * time.Millisecond) {
-		other, err := testclient.Dial(t, testclient.Options{Addr: e.addr, Cert: cert, Roots: e.publicCA.Pool(),
-			ServerName: publicHost, Instance: "task-2"})
-		if err == nil {
-			if m, err := other.Claim("/onboarding/api/redeem"); err == nil && m.Op == "claimed" {
-				break
+}
+
+// A reconnect loop that is granted each time: the registration limit
+// bounds it, and every session that held a grant leaves its own record.
+func TestAReconnectLoopWithGrantsIsBoundedAndRecorded(t *testing.T) {
+	cw := &countWriter{}
+	lines := &logLines{}
+	e := start(t, options{log: slog.New(slog.NewJSONHandler(io.MultiWriter(cw, lines), nil))})
+	cert := e.anchors.Application(t, envName, "qits-onboarding-service")
+	l0 := cw.lines.Load()
+	began := time.Now()
+	var wg sync.WaitGroup
+	var granted atomic.Int64
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for time.Since(began) < 2*time.Second {
+				c, err := testclient.Dial(t, testclient.Options{Addr: e.addr, Cert: cert, Roots: e.publicCA.Pool(),
+					ServerName: publicHost, Instance: "task-1"})
+				if err != nil {
+					continue
+				}
+				if m, err := c.Claim("/onboarding/api/redeem"); err == nil && m.Op == "claimed" {
+					granted.Add(1)
+				}
+				c.Session.Close()
 			}
-		}
-		if time.Now().After(end) {
-			t.Fatal("a registration after the loop was never taken")
+		}()
+	}
+	wg.Wait()
+	deadline := time.Now().Add(3 * time.Second)
+	for int64(len(lines.events("session-end"))) < granted.Load() && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	ends := lines.events("session-end")
+	if int64(len(ends)) != granted.Load() {
+		t.Fatalf("%d granted sessions left %d session-end lines", granted.Load(), len(ends))
+	}
+	for _, l := range ends {
+		if l["session"] == nil || l["serial"] == nil || l["instance"] != "task-1" || l["service"] == nil {
+			t.Fatalf("a short granted session's record lacks a field: %v", l)
 		}
 	}
-	if len(lines.events("registered")) == before {
-		t.Fatal("the changed claim of another task was not logged")
+	// 32 at once, then one per second: about 35 sessions, two lines each at
+	// most, plus refusals logged once per 10 s.
+	if got := cw.lines.Load() - l0; got > 80 {
+		t.Fatalf("%d granted reconnects in 2 s wrote %d log lines", granted.Load(), got)
+	}
+}
+
+// A second task of the same application that takes a prefix right after
+// an identical claim is logged as registered and as a hand-over.
+func TestATakeOverRightAfterAnIdenticalClaimIsLogged(t *testing.T) {
+	lines := &logLines{}
+	e := start(t, options{log: slog.New(slog.NewJSONHandler(lines, nil))})
+	a := e.dialAs(t, "qits-githost-goservice", "task-a")
+	a.Serve(echo("a"))
+	mustClaim(t, a, "/githost/public")
+	// The same claim from another task, same instance word: another
+	// certificate, so another serial.
+	b := e.dialAs(t, "qits-githost-goservice", "task-a")
+	b.Serve(echo("b"))
+	mustClaim(t, b, "/githost/public")
+	reg := lines.events("registered")
+	if len(reg) != 2 || reg[0]["serial"] == reg[1]["serial"] {
+		t.Fatalf("the second task's identical claim was not recorded: %v", reg)
+	}
+	c := e.dialAs(t, "qits-githost-goservice", "task-c")
+	c.Serve(echo("c"))
+	mustClaim(t, c, "/githost/public")
+	if h := lines.events("handover"); len(h) != 1 || h[0]["to"] != "task-c" {
+		t.Fatalf("hand-over lines: %v", h)
 	}
 }

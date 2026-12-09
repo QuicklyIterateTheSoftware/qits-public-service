@@ -106,8 +106,9 @@ type Server struct {
 type regState struct {
 	tokens    float64
 	at        time.Time
-	lastClaim string
-	short     int
+	lastClaim string // serial and claim of the last registered line
+	short     int    // short sessions with no grant, not yet summarised
+	shortLog  time.Time
 }
 
 // Registrations of one application: regBurst at once, then one per
@@ -148,33 +149,36 @@ func (s *Server) admitRegistration(principal string) bool {
 	return true
 }
 
-// newClaim tells whether claim differs from the last claim logged for
-// principal, and records it.
-func (s *Server) newClaim(principal, claim string) bool {
+// newClaim tells whether serial's claim differs from the last one logged
+// for principal, and records it. Keyed by the certificate serial: another
+// task (another certificate) with the same claim is always new.
+func (s *Server) newClaim(principal, serial, claim string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := s.regFor(principal, time.Now())
-	if r.lastClaim == claim {
+	key := serial + "\x00" + claim
+	if r.lastClaim == key {
 		return false
 	}
-	r.lastClaim = claim
+	r.lastClaim = key
 	return true
 }
 
 // shortEnded counts a session of principal that lived under shortSession
-// and returns how many to summarise now (0: not yet; one line per 10 s).
+// and never held a grant, and returns how many to summarise now (0: not
+// yet; one line per 10 s per application). The rate state is the
+// application's own, apart from rare().
 func (s *Server) shortEnded(principal string) int {
 	s.mu.Lock()
-	r := s.regFor(principal, time.Now())
+	defer s.mu.Unlock()
+	now := time.Now()
+	r := s.regFor(principal, now)
 	r.short++
-	n := r.short
-	s.mu.Unlock()
-	if !s.rare("short\x00" + principal) {
+	if now.Sub(r.shortLog) < 10*time.Second {
 		return 0
 	}
-	s.mu.Lock()
-	r.short = 0
-	s.mu.Unlock()
+	n := r.short
+	r.short, r.shortLog = 0, now
 	return n
 }
 
@@ -513,12 +517,14 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		s.guarded(g, sess.ID, sess.Principal, sess.Serial)
 		l := sess.Label()
 		cookies, headers := sess.Dropped()
-		if time.Since(opened) < shortSession && cookies == 0 && headers == 0 && c.suppressed == 0 {
-			// A reconnect loop must not log two lines a session.
+		if !c.granted.Load() && time.Since(opened) < shortSession && cookies == 0 && headers == 0 && c.suppressed == 0 {
+			// A session that never held a grant and lived briefly is only
+			// counted: a reconnect loop must not log a line each. A
+			// session that held a grant always leaves its own line.
 			if n := s.shortEnded(sess.Principal); n > 0 {
-				s.log().Info("claiming sessions ended within 10 s of their start (summarised, at most one line per 10 s per application)",
+				s.log().Info("sessions that held no grant ended within 10 s of their start (summarised, at most one line per 10 s per application)",
 					"event", "session-end", "principal", sess.Principal, "sessions", n, "session", sess.ID,
-					"serial", sess.Serial, "instance", l.Instance)
+					"serial", sess.Serial, "instance", l.Instance, "service", l.Service)
 			}
 			return
 		}
@@ -636,16 +642,14 @@ func (s *Server) claim(c *conn, m Message) bool {
 	key := slices.Sorted(slices.Values(prefixes))
 	held := strings.Join(key, ",") + "\x00" + label.Service + "\x00" + label.Version + "\x00" + label.Instance
 	if held != c.held {
-		first := c.held == ""
 		c.held = held
-		// A session's first claim that repeats the application's last
-		// logged claim (a task that reconnects) is not logged again.
-		if first && !s.newClaim(sess.Principal, held) {
+		// Only the same certificate repeating its own last logged claim (a
+		// task that reconnects) goes unlogged; the hand-over check runs
+		// either way.
+		if !s.newClaim(sess.Principal, sess.Serial, held) {
+			s.handOver(sess, prefixes)
 			c.granted.Store(true)
 			return c.send(Message{Op: "claimed", Prefixes: orEmpty(prefixes), Task: s.TaskID}) == nil
-		}
-		if !first {
-			s.newClaim(sess.Principal, held)
 		}
 		s.log().Info("a service claimed prefixes", "event", "registered", "session", sess.ID,
 			"principal", sess.Principal, "instance", label.Instance, "serial", sess.Serial, "service", label.Service,
