@@ -226,3 +226,41 @@ func TestATakeOverRightAfterAnIdenticalClaimIsLogged(t *testing.T) {
 		t.Fatalf("hand-over lines: %v", h)
 	}
 }
+
+// A task that churns its claim's instance label and redials, while another
+// task holds the prefix: only a change of the prefixes or of the
+// certificate is logged as a claim or a hand-over; label changes go under
+// the session's limiter. The steady rate stays low.
+func TestLabelChurnDoesNotFloodTheLog(t *testing.T) {
+	cw := &countWriter{}
+	lines := &logLines{}
+	e := start(t, options{log: slog.New(slog.NewJSONHandler(io.MultiWriter(cw, lines), nil))})
+	keep := e.dialAs(t, "qits-onboarding-service", "honest")
+	mustClaim(t, keep, "/onboarding/api/redeem")
+	cert := e.anchors.Application(t, envName, "qits-onboarding-service")
+	began := time.Now()
+	var mark int64
+	for n := 0; time.Since(began) < 6*time.Second; n++ {
+		if mark == 0 && time.Since(began) >= 2*time.Second {
+			mark = cw.lines.Load()
+		}
+		c, err := testclient.Dial(t, testclient.Options{Addr: e.addr, Cert: cert, Roots: e.publicCA.Pool(), ServerName: publicHost, Instance: fmt.Sprintf("x%d", n)})
+		if err != nil {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		for k := range 12 {
+			if m, err := c.ClaimAs(fmt.Sprintf("i%d-%d", n, k), "/onboarding/api/redeem"); err != nil || m.Op != "claimed" {
+				break
+			}
+		}
+		_ = c.Session.Close()
+	}
+	steady := cw.lines.Load() - mark
+	if steady > 16 {
+		t.Fatalf("label churn wrote %d lines in 4 s of steady state", steady)
+	}
+	if n := len(lines.events("handover")); n != 1 {
+		t.Fatalf("%d hand-over lines for one pair of certificates", n)
+	}
+}

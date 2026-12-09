@@ -129,6 +129,12 @@ func (c *Client) Claim(prefixes ...string) (register.Message, error) {
 	}
 }
 
+// ClaimAs claims with another instance label from now on.
+func (c *Client) ClaimAs(instance string, prefixes ...string) (register.Message, error) {
+	c.instance = instance
+	return c.Claim(prefixes...)
+}
+
 // Serve answers every stream qits-public opens with handler.
 func (c *Client) Serve(handler http.Handler) {
 	c.server = &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}

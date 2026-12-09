@@ -157,9 +157,11 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   anything else ends the session (logged `refused`, `bad-label`). A claim with no prefix is refused.
 - An application registers at most 32 times at once, then once per second; past that a
   registration is closed before yamux starts (logged `refused`, `too-many-registrations`, at most
-  once per 10 s). A claim is not logged again only when the same certificate repeats its own last
-  logged claim (a task that reconnects); another task's claim and a changed claim are logged, and
-  the hand-over check always runs. A session that held a grant always gets its own `session-end`
+  once per 10 s). A claim is logged (`registered`) and checked for a hand-over when its prefixes
+  or its certificate change, a session's first claim included; not when the same certificate
+  repeats its own last logged prefixes (a task that reconnects). A change of the labels alone
+  (service, version, instance: the client chooses them) is logged once per session, then counted
+  in its `session-end` line. A hand-over is between two certificates and logged once per pair. A session that held a grant always gets its own `session-end`
   line. Sessions that never held a grant and ended within 10 s are summarised: one `session-end`
   line per 10 s per application with their count.
 - A session cannot flood the log. Lines that change what a session holds (`registered`,

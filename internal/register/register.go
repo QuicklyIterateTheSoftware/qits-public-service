@@ -104,11 +104,12 @@ type Server struct {
 }
 
 type regState struct {
-	tokens    float64
-	at        time.Time
-	lastClaim string // serial and claim of the last registered line
-	short     int    // short sessions with no grant, not yet summarised
-	shortLog  time.Time
+	tokens       float64
+	at           time.Time
+	lastClaim    string // serial and prefixes of the last registered line
+	lastHandover string // prefix and serials of the last hand-over line
+	short        int    // short sessions with no grant, not yet summarised
+	shortLog     time.Time
 }
 
 // Registrations of one application: regBurst at once, then one per
@@ -164,6 +165,21 @@ func (s *Server) newClaim(principal, serial, claim string) bool {
 	return true
 }
 
+// newHandover tells whether a hand-over of prefix from the certificate
+// from to the certificate to differs from the last one logged for
+// principal, and records it.
+func (s *Server) newHandover(principal, prefix, from, to string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.regFor(principal, time.Now())
+	key := prefix + "\x00" + from + "\x00" + to
+	if r.lastHandover == key {
+		return false
+	}
+	r.lastHandover = key
+	return true
+}
+
 // shortEnded counts a session of principal that lived under shortSession
 // and never held a grant, and returns how many to summarise now (0: not
 // yet; one line per 10 s per application). The rate state is the
@@ -191,7 +207,9 @@ type conn struct {
 
 	// The control loop's own: no lock.
 	strikes    int
-	held       string // the prefixes and label of the last granted claim
+	held       string // the prefixes of the last granted claim, sorted
+	label      string // its labels (service, version, instance)
+	labelLines int    // label changes logged
 	tokens     float64
 	lastLog    time.Time
 	suppressed int
@@ -563,7 +581,7 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		case "release":
 			c.strikes++
 			s.Registry.Release(sess)
-			c.held = ""
+			c.held, c.label = "", ""
 			s.log().Info("a claiming session released its prefixes", "event", "release", "session", sess.ID,
 				"principal", sess.Principal, "instance", sess.Label().Instance, "serial", sess.Serial)
 		default:
@@ -639,24 +657,37 @@ func (s *Server) claim(c *conn, m Message) bool {
 	if c.granted.Load() {
 		c.strikes++
 	}
-	key := slices.Sorted(slices.Values(prefixes))
-	held := strings.Join(key, ",") + "\x00" + label.Service + "\x00" + label.Version + "\x00" + label.Instance
-	if held != c.held {
-		c.held = held
-		// Only the same certificate repeating its own last logged claim (a
-		// task that reconnects) goes unlogged; the hand-over check runs
-		// either way.
-		if !s.newClaim(sess.Principal, sess.Serial, held) {
-			s.handOver(sess, prefixes)
-			c.granted.Store(true)
-			return c.send(Message{Op: "claimed", Prefixes: orEmpty(prefixes), Task: s.TaskID}) == nil
+	// Only a change of the prefixes (a session's first claim included) or
+	// of the certificate is a new claim: logged as registered, unless the
+	// same certificate already logged the same prefixes (a task that
+	// reconnects), and checked for a hand-over. A change of the labels
+	// alone (the client chooses them) is logged once per session, then
+	// counted with the lines the limiter held back.
+	held := strings.Join(slices.Sorted(slices.Values(prefixes)), ",")
+	labels := label.Service + "\x00" + label.Version + "\x00" + label.Instance
+	switch {
+	case held != c.held || !c.granted.Load():
+		c.held, c.label = held, labels
+		if s.newClaim(sess.Principal, sess.Serial, held) {
+			s.log().Info("a service claimed prefixes", "event", "registered", "session", sess.ID,
+				"principal", sess.Principal, "instance", label.Instance, "serial", sess.Serial, "service", label.Service,
+				"version", label.Version, "prefixes", strings.Join(prefixes, ","))
 		}
-		s.log().Info("a service claimed prefixes", "event", "registered", "session", sess.ID,
-			"principal", sess.Principal, "instance", label.Instance, "serial", sess.Serial, "service", label.Service,
-			"version", label.Version, "prefixes", strings.Join(prefixes, ","))
 		s.handOver(sess, prefixes)
-	} else if c.logs() {
-		s.log().Info("a service claimed the prefixes it holds again", "session", sess.ID, "serial", sess.Serial)
+	case labels != c.label:
+		c.label = labels
+		if c.labelLines == 0 && c.logs() {
+			c.labelLines++
+			s.log().Info("a service changed the labels of its claim (later changes of this session are counted in its session-end line)",
+				"session", sess.ID, "principal", sess.Principal, "serial", sess.Serial, "instance", label.Instance,
+				"service", label.Service, "version", label.Version)
+		} else {
+			c.suppressed++
+		}
+	default:
+		if c.logs() {
+			s.log().Info("a service claimed the prefixes it holds again", "session", sess.ID, "serial", sess.Serial)
+		}
 	}
 	c.granted.Store(true)
 	if prefixes == nil {
@@ -676,8 +707,11 @@ func (s *Server) handOver(sess *routing.Session, prefixes []string) {
 				continue
 			}
 			theirs := other.Label().Instance
-			if theirs == own {
-				continue
+			if theirs == own || other.Serial == sess.Serial {
+				continue // the same task: the same label or the same certificate
+			}
+			if !s.newHandover(sess.Principal, p, other.Serial, sess.Serial) {
+				break // this pair of certificates was logged last
 			}
 			s.log().Info("a hand-over: another task of the application joined a held prefix", "event", "handover",
 				"principal", sess.Principal, "prefix", p, "from", theirs, "to", own,
