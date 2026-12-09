@@ -184,6 +184,7 @@ func (f *Front) helloArrived(r *registration) {
 // conn is one public connection after its handshake.
 type conn struct {
 	tc     net.Conn // the *tls.Conn the HTTP server holds
+	raw    net.Conn // its TCP connection: closing it never waits for the client
 	source string   // SourceKey of its address; "" when sources are shared
 	busy   int      // requests on it that hold a forwarding place
 	since  time.Time
@@ -224,7 +225,7 @@ func (f *Front) admit(raw *trackedConn, tc net.Conn, addr string) bool {
 			victim, reason = f.oldestIdle(""), "too-many-connections"
 		}
 		if reason == "" {
-			f.conns[tc] = &conn{tc: tc, source: source, since: time.Now()}
+			f.conns[tc] = &conn{tc: tc, raw: raw, source: source, since: time.Now()}
 			if source != "" {
 				f.perSource[source]++
 			}
@@ -246,7 +247,9 @@ func (f *Front) admit(raw *trackedConn, tc net.Conn, addr string) bool {
 		f.Stats.ConnectionEvicted()
 		f.warn(reason+"-evicted", "too many public connections; closed the one idle the longest", "event", "shed",
 			"reason", reason, "connections", open, "max", max, "maxPerSource", perSource)
-		_ = victim.tc.Close()
+		// The TCP connection, not the TLS one: a TLS close sends an alert
+		// and waits up to 5 s for a client that reads nothing.
+		_ = victim.raw.Close()
 	}
 }
 
@@ -652,11 +655,11 @@ func (f *Front) handle(accepted net.Conn, public *chanListener) {
 		return
 	}
 	if f.perSourceInit(); !f.admit(raw, tc, addr) {
-		_ = tc.Close()
+		_ = raw.Close()
 		return
 	}
 	if !public.push(tc) {
-		_ = tc.Close()
+		_ = raw.Close()
 	}
 }
 
