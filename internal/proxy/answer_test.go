@@ -621,3 +621,36 @@ func TestTwoBrowserSecretsGetANewOne(t *testing.T) {
 		t.Errorf("an answer to one secret set %q", res.Header.Values("Set-Cookie"))
 	}
 }
+
+// Tenth review, finding 3: headers that name the client's address, another
+// URL, host or method do not reach the service.
+func TestProxyTrustHeadersAreStripped(t *testing.T) {
+	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		for name := range r.Header {
+			io.WriteString(w, name+"\n")
+		}
+	})
+	names := []string{"X-Real-IP", "True-Client-IP", "X-Client-IP", "X-Cluster-Client-IP", "Client-IP", "CF-Connecting-IP",
+		"Fastly-Client-IP", "X-ProxyUser-Ip", "X-Original-URL", "X-Rewrite-URL", "X-Original-URI", "X-Original-Host", "X-Host",
+		"X-HTTP-Method-Override", "X-HTTP-Method", "X-Method-Override", "Via"}
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/b/x", nil)
+	for _, n := range names {
+		req.Header.Set(n, "1")
+	}
+	req.Header.Set("X-Hub-Signature-256", "sha256=kept")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	got := strings.ToLower(string(body))
+	for _, n := range names {
+		if strings.Contains(got, strings.ToLower(n)+"\n") {
+			t.Errorf("%s reached the service", n)
+		}
+	}
+	if !strings.Contains(got, "x-hub-signature-256\n") {
+		t.Errorf("a service's own header was dropped: %q", got)
+	}
+}

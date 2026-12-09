@@ -437,18 +437,34 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 var errUpgrade = errors.New("the service switched protocols; qits-public forwards no upgrades")
 
 // strip removes what a public client may not tell the service: forwarding
-// headers, the platform's own X-Qits-* headers (caller, user, roles,
-// causation), and every name with "_".
+// headers, the headers other proxies use to name the client, its address
+// or another URL, host or method (strippedHeaders), the platform's own
+// X-Qits-* headers (caller, user, roles, causation), and every name with
+// "_". The request side stays a list of what goes, not of what passes:
+// public clients of the claimed services send headers of their own
+// (webhook signatures, API keys, conditional and range requests) that no
+// short list would hold.
 func strip(h http.Header) {
 	for name := range h {
 		lower := strings.ToLower(name)
 		// A name with "_": some servers read it as "-", so X_Qits_User
 		// would pass as X-Qits-User.
 		if lower == "forwarded" || strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-qits-") ||
-			strings.Contains(lower, "_") {
+			strings.Contains(lower, "_") || strippedHeaders[lower] {
 			delete(h, name)
 		}
 	}
+}
+
+// strippedHeaders are names a framework or a proxy in front of it may
+// trust as the client's address, the original URL or host, or the real
+// method.
+var strippedHeaders = map[string]bool{
+	"x-real-ip": true, "true-client-ip": true, "x-client-ip": true, "x-cluster-client-ip": true,
+	"client-ip": true, "cf-connecting-ip": true, "fastly-client-ip": true, "x-proxyuser-ip": true,
+	"x-original-url": true, "x-rewrite-url": true, "x-original-uri": true, "x-original-host": true,
+	"x-host": true, "x-http-method-override": true, "x-http-method": true, "x-method-override": true,
+	"via": true,
 }
 
 // cut shortens v, a value a client or service chose, to n bytes for a log.

@@ -262,8 +262,14 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
 - Sessions of one principal on one prefix take turns.
 - The service gets `Host: <QITS_PUBLIC_HOST>`, never the Host the client sent.
 - Removed from the public request: `Forwarded`, every `X-Forwarded-*` and every `X-Qits-*` header,
-  every header whose name holds `_` (some servers read `X_Qits_User` as `X-Qits-User`), and every
-  request trailer.
+  every header whose name holds `_` (some servers read `X_Qits_User` as `X-Qits-User`), the
+  headers other proxies use to name the client or the original URL, host or method (`X-Real-IP`,
+  `True-Client-IP`, `X-Client-IP`, `X-Cluster-Client-IP`, `Client-IP`, `CF-Connecting-IP`,
+  `Fastly-Client-IP`, `X-ProxyUser-Ip`, `X-Original-URL`, `X-Rewrite-URL`, `X-Original-URI`,
+  `X-Original-Host`, `X-Host`, `X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`,
+  `Via`), and every request trailer. The request side stays a list of what is removed, not an
+  allowlist: the public clients of claimed services send headers of their own (webhook
+  signatures, API keys, conditional and range requests) that no short list would hold.
   Added: `X-Forwarded-Proto: https`, `X-Forwarded-Host: <QITS_PUBLIC_HOST>`,
   `X-Qits-Public-Prefix: <prefix>`, `Forwarded: for="_hidden";proto=https`: the client's
   address is not passed on.
