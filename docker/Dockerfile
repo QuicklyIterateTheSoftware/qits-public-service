@@ -47,21 +47,24 @@ FROM mirror.qits.${QITS_DOMAIN}/redhat/ubi9/ubi-minimal:9.6
 WORKDIR /work
 
 # curl-minimal is already in the image, for the deployer's health check.
-# Owned by root and not writable by the service's user 1001.
+# Owned by root and not writable by the service's user 1001 or group 0.
 COPY --from=build --chown=0:0 --chmod=0755 /out/qits-public /work/qits-public
 
 # 8443: public TLS and the registration of claiming services (the only published port).
 # 8080: health, for the container's own health check.
 EXPOSE 8080 8443
 # NET_ADMIN ONLY FOR THE FIRST MOMENT, AND ONLY FOR THIS BINARY (qits-3523): the image runs as
-# 1001:1001, and the binary's file capability gives it NET_ADMIN at start (the deployment grants it
+# 1001:0, and the binary's file capability gives it NET_ADMIN at start (the deployment grants it
 # with `cap_add: NET_ADMIN`; without it the binary does not start). It installs nftables rules in
 # its own network namespace that block every new outbound connection, checks them, drops every
 # capability, sets no_new_privs and executes itself again, now with nothing. It refuses to start if
 # any step fails, and refuses to run as root. Every other process in the container (the health
 # check's curl, any exec) runs as 1001 with no capability. See the README, "No connection out".
 RUN setcap cap_net_admin+ep /work/qits-public
-USER 1001:1001
+# GROUP 0: the deployer mounts the certificate files as root:root, mode 0440, and the service reads
+# them again as they rotate. Group 0 grants no capability, and nothing in the image is writable by
+# group 0 alone. The service refuses to run as the root USER.
+USER 1001:0
 
 # CLIENT ADDRESSES: the deployment publishes in host mode only (`publish_mode: host` in
 # .config/qits/deployments.yml), so every client shows its own address and the per-address caps

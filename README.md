@@ -16,7 +16,9 @@ compromise of the public host reaches no private service.
 that publishes a port is on a bridge (`docker_gwbridge`; in ingress mode also swarm's `ingress`
 network), and it routes out through the host. So the service locks itself (qits-3523):
 
-1. The image runs as user and group 1001, never root. The binary carries one file capability,
+1. The image runs as user 1001 and group 0, never as the root user. Group 0 reads the
+   certificate files the deployer mounts as root:root, mode 0440; it grants no capability, and
+   nothing in the image is writable by group 0 alone. The binary carries one file capability,
    `cap_net_admin+ep`, and the deployment grants it with `cap_add: NET_ADMIN` (without the grant the
    binary does not start: "operation not permitted"). So only this binary, at its start, holds
    `NET_ADMIN`; the health check's `curl` and any other exec run as 1001 with no capability. Only

@@ -193,7 +193,7 @@ func run(log *slog.Logger) error {
 // as root anywhere else, the rules would land in the host's network
 // namespace.
 func lockEgress(log *slog.Logger) error {
-	if os.Geteuid() == 0 || os.Getegid() == 0 {
+	if os.Geteuid() == 0 {
 		return fmt.Errorf("started as root; the image runs as %d:%d and gains NET_ADMIN from the binary's file capability", egress.UID, egress.GID)
 	}
 	if os.Getpid() != 1 {

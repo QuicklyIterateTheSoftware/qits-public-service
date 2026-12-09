@@ -108,8 +108,10 @@ func TestTheImageRunsAsAUserWithTheNetAdminFileCapability(t *testing.T) {
 	}
 	// Not root: every exec in the container, the health check included,
 	// runs as this user, and must hold no capability.
-	if user != "1001:1001" {
-		t.Errorf("the image runs as %q, want 1001:1001", user)
+	// Group 0 reads the certificate files the deployer mounts as
+	// root:root, mode 0440.
+	if user != "1001:0" {
+		t.Errorf("the image runs as %q, want 1001:0", user)
 	}
 	if !strings.Contains(string(raw), "--chown=0:0 --chmod=0755 /out/qits-public") {
 		t.Error("the binary is not root-owned and read-only for the service's user")

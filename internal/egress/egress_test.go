@@ -148,9 +148,13 @@ NoNewPrivs:	1
 	if err := ReadStatus(strings.NewReader(good)).Unprivileged(); err != nil {
 		t.Fatal(err)
 	}
+	// Group 0 is the image's own group: it reads the mounted certificates.
+	if err := ReadStatus(strings.NewReader(strings.Replace(good, "Gid:	1001	1001	1001	1001", "Gid:	0	0	0	0", 1))).Unprivileged(); err != nil {
+		t.Errorf("group 0: %v", err)
+	}
 	for name, bad := range map[string]string{
 		"root":            strings.Replace(good, "Uid:	1001	1001	1001	1001", "Uid:	1001	0	1001	1001", 1),
-		"root group":      strings.Replace(good, "Gid:	1001	1001", "Gid:	0	1001", 1),
+		"root, saved":     strings.Replace(good, "Uid:	1001	1001	1001	1001", "Uid:	1001	1001	0	1001", 1),
 		"a permitted":     strings.Replace(good, "CapPrm:	0000000000000000", "CapPrm:	0000000000001000", 1),
 		"an inheritable":  strings.Replace(good, "CapInh:	0000000000000000", "CapInh:	0000000000001000", 1),
 		"an effective":    strings.Replace(good, "CapEff:	0000000000000000", "CapEff:	0000000000001000", 1),

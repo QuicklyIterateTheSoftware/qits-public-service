@@ -13,10 +13,13 @@ import (
 	"unsafe"
 )
 
-// UID and GID are the user the image runs as.
+// UID and GID are the user and group the image runs as. The group is 0:
+// the deployer mounts the certificate files as root:root, mode 0440, and
+// the service must read them as they rotate. Group 0 grants no capability,
+// and the image holds no file that group 0 may write.
 const (
 	UID = 1001
-	GID = 1001
+	GID = 0
 )
 
 const (
@@ -97,7 +100,8 @@ func ReadStatus(r io.Reader) Status {
 }
 
 // Unprivileged checks that the process holds no privilege it could use to
-// undo the rules: no root user or group, no inheritable, permitted,
+// undo the rules: no root user (group 0 is the image's own, GID), no
+// inheritable, permitted,
 // effective or ambient capability, and no_new_privs on. The bounding set
 // stays Docker's: with no_new_privs and no root, nothing can raise a
 // capability from it again.
@@ -106,9 +110,9 @@ func (s Status) Unprivileged() error {
 	if len(s.UIDs) == 0 || len(s.GIDs) == 0 {
 		problems = append(problems, "no user or group in the status")
 	}
-	for _, id := range append(append([]string{}, s.UIDs...), s.GIDs...) {
+	for _, id := range s.UIDs {
 		if id == "0" {
-			problems = append(problems, "runs as root user or group")
+			problems = append(problems, "runs as the root user")
 			break
 		}
 	}
