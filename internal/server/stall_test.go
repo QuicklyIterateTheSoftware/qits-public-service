@@ -40,6 +40,7 @@ func TestStallClientChild(t *testing.T) {
 		go func() {
 			d := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0." + strconv.Itoa(20+i%200))}}
 			raw, err := d.Dial("tcp", addr)
+			resetOnClose(raw, err)
 			if err != nil {
 				flights.Done()
 				return

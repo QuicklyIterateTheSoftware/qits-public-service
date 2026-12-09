@@ -185,6 +185,7 @@ func TestStallFloodChild(t *testing.T) {
 					return
 				}
 				raw, err := d.Dial("tcp", addr)
+				resetOnClose(raw, err)
 				if err != nil {
 					time.Sleep(10 * time.Millisecond)
 					continue

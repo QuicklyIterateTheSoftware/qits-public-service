@@ -100,6 +100,7 @@ func flood(t *testing.T, addr string, hello []byte, rate int) (stop func() int64
 					}
 					defer giveSocket()
 					c, err := net.Dial("tcp", addr)
+					resetOnClose(c, err)
 					if err != nil {
 						return
 					}

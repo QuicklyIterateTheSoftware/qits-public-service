@@ -33,6 +33,7 @@ func floodFrom(addr, from string, hello []byte, rate int, done chan struct{}, se
 				defer giveSocket()
 				d := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}
 				c, err := d.Dial("tcp", addr)
+				resetOnClose(c, err)
 				if err != nil {
 					return
 				}
@@ -123,6 +124,7 @@ func holdOne(addr string, froms []string, perSecond int, hello []byte, done chan
 				dialed++
 				d := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}
 				c, err := d.Dial("tcp", addr)
+				resetOnClose(c, err)
 				if err != nil {
 					continue
 				}

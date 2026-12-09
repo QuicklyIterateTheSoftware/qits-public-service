@@ -99,6 +99,7 @@ func hsMsg(typ byte, body []byte) []byte {
 func trickRegister(addr, local string, certDER []byte, pad int) (time.Duration, error) {
 	d := &net.Dialer{Timeout: 5 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(local)}}
 	c, err := d.Dial("tcp", addr)
+	resetOnClose(c, err)
 	if err != nil {
 		return 0, err
 	}
@@ -257,6 +258,7 @@ func TestReview11TrickBlocksAnotherAddress(t *testing.T) {
 					}
 					d := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}
 					raw, err := d.Dial("tcp", e.addr)
+					resetOnClose(raw, err)
 					if err != nil {
 						return
 					}
@@ -306,6 +308,7 @@ func TestReview11TrickFloodDefaults(t *testing.T) {
 						}
 						d := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}
 						raw, err := d.Dial("tcp", e.addr)
+						resetOnClose(raw, err)
 						if err != nil {
 							time.Sleep(20 * time.Millisecond)
 							continue
