@@ -170,12 +170,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// cancel ends the request if it is evicted for another (see take).
 	ctx, cancel := context.WithCancelCause(r.Context())
 	defer cancel(nil)
-	if !turn(r.Context(), sess, orDefault(h.QueueWait, 2*time.Second)) {
-		h.Stats.StreamRefused()
-		w.Header().Set("Retry-After", h.retryAfter())
-		http.Error(w, "503 too many requests at once", http.StatusServiceUnavailable)
-		return
-	}
 	for range 3 {
 		if pl, ok = h.take(r.Context(), sess, sources, cancel); !ok {
 			full = true

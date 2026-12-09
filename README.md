@@ -308,9 +308,12 @@ worst case fits it:
   IPv6 /64; an IPv6 /56 twice and a /48 four times as much). Past it a request answers 429 with
   `Retry-After: 1` at once and is forwarded nowhere (counted `rateLimited`; logged `refused`,
   `too-fast`, at most once per 10 s). With `QITS_PUBLIC_CLIENT_ADDRESSES=shared-ingress` there
-  is no per-address rate. One claiming session: 100 forwarded requests per second with a burst of
-  100; more wait for their turn, in order, up to 2 s, then answer 503. The rates are fixed, not
-  settings.
+  is no per-address rate. The rates are fixed, not settings. At most 30 000 addresses are kept;
+  then a new address takes the place of the least recently used one only if that one's bucket is
+  full again, else it shares one overflow bucket with the other new ones, so rotating addresses
+  resets no one's rate. There is no rate per claiming session: concurrency bounds what a session
+  receives (at most 16 requests at once, 4 of them from one address), and a shared rate would let
+  a few addresses within their own rates use it up for everyone.
 - Methods other than GET, HEAD, OPTIONS, POST, PUT, PATCH and DELETE (TRACE, CONNECT, unknown
   ones) answer 405 and are forwarded nowhere (counted `badRequest`).
 - **What the caps cannot do.** Distinct addresses (IPv4 addresses, or IPv6 /48s) that an attacker
@@ -334,7 +337,7 @@ is `own` by default). Swarm's ingress mode would show every client as the routin
 (qits-2797); only such a deployment may set `shared-ingress`, which turns the per-address caps off.
 `deployment_test.go` keeps the setting in step with the publish mode.
 
-`internal/config` `Budget` adds up the worst case of every limit (~235 MiB with the defaults). At
+`internal/config` `Budget` adds up the worst case of every limit (~237 MiB with the defaults). At
 start the service reads the container's memory from its cgroup, sets the Go heap's soft limit to
 85 % of it, and refuses to start if the worst case does not fit under that. A limit past its cap
 logs one WARN line per 10 s with the counts, and the summary line counts every refusal.

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"math/big"
 	"net"
 	"testing"
@@ -63,5 +64,22 @@ func TestAdmitDoesNotWaitForTheVictimsClient(t *testing.T) {
 	}
 	if took := time.Since(began); took > time.Second {
 		t.Fatalf("admit waited %s for the victim's close", took)
+	}
+}
+
+// An address that rotates through many others does not reset its own log
+// limit: a full table keeps buckets that are not full again.
+func TestTheLimiterIsNotResetByRotatingAddresses(t *testing.T) {
+	now := time.Now()
+	l := &Limiter{Burst: 3, Refill: time.Second, MaxAddresses: 10, now: func() time.Time { return now }}
+	for l.Allow("192.0.2.1") {
+	}
+	for i := range 100 {
+		now = now.Add(10 * time.Millisecond) // the total bucket refills; 192.0.2.1 does not, by much
+		l.Allow(fmt.Sprintf("198.51.100.%d", i))
+	}
+	now = now.Add(-500 * time.Millisecond)
+	if l.Allow("192.0.2.1") {
+		t.Fatal("other addresses filled the table and the address was allowed again")
 	}
 }

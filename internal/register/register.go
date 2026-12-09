@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+	"qits.wohlben.eu/qits-public-service/internal/bounded"
 	"qits.wohlben.eu/qits-public-service/internal/claims"
 	"qits.wohlben.eu/qits-public-service/internal/routing"
 )
@@ -96,11 +97,16 @@ type Server struct {
 	closed   bool
 	draining bool
 	ids      atomic.Int64
-	lastRare map[string]time.Time
-	// Per principal (bounded at maxPrincipals entries): registrations
-	// allowed (a token bucket), the last claim logged, and sessions shorter
-	// than shortSession not yet summarised.
-	regs map[string]*regState
+	// The last line per kind (rare), at most maxRare kinds; past them new
+	// kinds share rareOverflow.
+	lastRare     *bounded.Map[string, *time.Time]
+	rareOverflow time.Time
+	// Per principal (at most maxPrincipals): registrations allowed (a
+	// token bucket), the last claim logged, and sessions shorter than
+	// shortSession not yet summarised. Past them new principals share
+	// regOverflow.
+	regs        *bounded.Map[string, *regState]
+	regOverflow *regState
 }
 
 type regState struct {
@@ -119,20 +125,31 @@ const (
 	regBurst      = 32
 	regEvery      = time.Second
 	maxPrincipals = 1024
+	maxRare       = 1024
 	shortSession  = 10 * time.Second
 )
 
-// regFor returns principal's state, creating it. The caller holds mu.
+// regFor returns principal's state, creating it. A full table forgets
+// only a principal whose state carries nothing (its registrations refilled,
+// no short session to summarise); else the new principal shares the
+// overflow state. The caller holds mu.
 func (s *Server) regFor(principal string, now time.Time) *regState {
-	if s.regs == nil || len(s.regs) >= maxPrincipals && s.regs[principal] == nil {
-		s.regs = map[string]*regState{}
+	if s.regs == nil {
+		s.regs = &bounded.Map[string, *regState]{Max: maxPrincipals, Idle: func(r *regState) bool {
+			return r.short == 0 && r.tokens+time.Since(r.at).Seconds()/regEvery.Seconds() >= regBurst
+		}}
 	}
-	r := s.regs[principal]
-	if r == nil {
-		r = &regState{tokens: regBurst, at: now}
-		s.regs[principal] = r
+	if r, ok := s.regs.Get(principal); ok {
+		return r
 	}
-	return r
+	r := &regState{tokens: regBurst, at: now}
+	if s.regs.Put(principal, r) {
+		return r
+	}
+	if s.regOverflow == nil {
+		s.regOverflow = &regState{tokens: regBurst, at: now}
+	}
+	return s.regOverflow
 }
 
 // admitRegistration takes a registration token of principal.
@@ -407,13 +424,22 @@ func (s *Server) rare(key string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
-	if now.Sub(s.lastRare[key]) < 10*time.Second {
+	if s.lastRare == nil {
+		s.lastRare = &bounded.Map[string, *time.Time]{Max: maxRare, Idle: func(t *time.Time) bool {
+			return time.Since(*t) >= 10*time.Second
+		}}
+	}
+	last, ok := s.lastRare.Get(key)
+	if !ok {
+		last = new(time.Time)
+		if !s.lastRare.Put(key, last) {
+			last = &s.rareOverflow // a full table of recent kinds: new ones share
+		}
+	}
+	if now.Sub(*last) < 10*time.Second {
 		return false
 	}
-	if s.lastRare == nil || len(s.lastRare) > 1024 {
-		s.lastRare = map[string]time.Time{}
-	}
-	s.lastRare[key] = now
+	*last = now
 	return true
 }
 

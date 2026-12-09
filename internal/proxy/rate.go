@@ -1,45 +1,49 @@
 package proxy
 
 import (
-	"context"
 	"sync"
 	"time"
 
-	"qits.wohlben.eu/qits-public-service/internal/routing"
+	"qits.wohlben.eu/qits-public-service/internal/bounded"
 )
 
-// The request rates. Per address: 50 requests per second, a burst of 100,
+// The request rate per address: 50 requests per second, a burst of 100,
 // for an IPv4 address and an IPv6 /64; an IPv6 /56 twice and a /48 four
 // times as much. A page load of a browser is far below the burst; a client
-// past it gets 429 at once, forwarded nowhere. Per claiming session: 100
-// requests per second, a burst of 100 (what the client libraries took
-// before they dropped their own stream rate); more wait for their turn up
-// to the queue wait, then 503.
+// past it gets 429 at once, forwarded nowhere.
+//
+// There is no rate per claiming session: what a session receives is bound
+// by concurrency, not by rate. At most 16 requests run on it at once, an
+// address holds at most 4 of them, and each runs as fast as the service
+// answers; a rate per session would be one bucket that a few addresses,
+// each within its own rate, could use up for everyone.
 const (
-	addrRate     = 50
-	addrBurst    = 100
-	sessionRate  = 100
-	sessionBurst = 100
-	// maxRateKeys bounds the per-address buckets: past it, full ones are
-	// dropped first, then all (about 100 bytes each, 3 MiB at most).
+	addrRate  = 50
+	addrBurst = 100
+	// maxRateKeys bounds the per-address buckets (about 200 bytes each,
+	// 6 MiB at most). At capacity a new key takes the place of the
+	// least recently used bucket if that one is full again; otherwise it
+	// shares one overflow bucket with every other new key.
 	maxRateKeys = 30000
 )
 
 type bucket struct {
-	tokens float64
-	at     time.Time
+	tokens, rate, burst float64
+	at                  time.Time
 }
 
-// refill brings b up to now at rate per second, at most burst.
-func (b *bucket) refill(now time.Time, rate, burst float64) {
-	b.tokens = min(burst, b.tokens+now.Sub(b.at).Seconds()*rate)
+// refill brings b up to now.
+func (b *bucket) refill(now time.Time) {
+	b.tokens = min(b.burst, b.tokens+now.Sub(b.at).Seconds()*b.rate)
 	b.at = now
 }
 
 // addrRates holds the per-address buckets.
 type addrRates struct {
-	mu      sync.Mutex
-	buckets map[string]*bucket
+	mu       sync.Mutex
+	max      int // 0: maxRateKeys
+	buckets  *bounded.Map[string, *bucket]
+	overflow []*bucket // per level, for new keys past capacity
 }
 
 // allow takes one request from every key of sources (narrowest first, the
@@ -52,18 +56,26 @@ func (a *addrRates) allow(sources []string, now time.Time) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.buckets == nil {
-		a.buckets = map[string]*bucket{}
+		a.buckets = &bounded.Map[string, *bucket]{Max: orDefaultInt(a.max, maxRateKeys), Idle: func(b *bucket) bool {
+			return b.tokens+time.Since(b.at).Seconds()*b.rate >= b.burst
+		}}
 	}
 	bs := make([]*bucket, len(sources))
 	for i, k := range sources {
 		rate, burst := float64(int(addrRate)<<i), float64(int(addrBurst)<<i)
-		b := a.buckets[k]
-		if b == nil {
-			a.prune(now)
-			b = &bucket{tokens: burst, at: now}
-			a.buckets[k] = b
+		b, ok := a.buckets.Get(k)
+		if !ok {
+			b = &bucket{tokens: burst, rate: rate, burst: burst, at: now}
+			if !a.buckets.Put(k, b) {
+				for len(a.overflow) <= i {
+					l := len(a.overflow)
+					r, bu := float64(int(addrRate)<<l), float64(int(addrBurst)<<l)
+					a.overflow = append(a.overflow, &bucket{tokens: bu, rate: r, burst: bu, at: now})
+				}
+				b = a.overflow[i]
+			}
 		}
-		b.refill(now, rate, burst)
+		b.refill(now)
 		if b.tokens < 1 {
 			return false
 		}
@@ -73,40 +85,4 @@ func (a *addrRates) allow(sources []string, now time.Time) bool {
 		b.tokens--
 	}
 	return true
-}
-
-// prune keeps the map under maxRateKeys. The caller holds mu.
-func (a *addrRates) prune(now time.Time) {
-	if len(a.buckets) < maxRateKeys {
-		return
-	}
-	for k, b := range a.buckets {
-		// The widest rate: a bucket full at it is full at any level.
-		if b.tokens+now.Sub(b.at).Seconds()*addrRate >= float64(int(addrBurst)<<2) {
-			delete(a.buckets, k)
-		}
-	}
-	if len(a.buckets) >= maxRateKeys {
-		a.buckets = map[string]*bucket{}
-	}
-}
-
-// turn waits for sess's turn to forward a request, at most wait, and
-// tells whether it came. Requests are served in the order they ask.
-func turn(ctx context.Context, sess *routing.Session, wait time.Duration) bool {
-	delay, ok := sess.Reserve(time.Now(), sessionRate, sessionBurst, wait)
-	if !ok {
-		return false
-	}
-	if delay <= 0 {
-		return true
-	}
-	t := time.NewTimer(delay)
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return true
-	case <-ctx.Done():
-		return false
-	}
 }
