@@ -164,6 +164,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// The place comes back when the request ends (see release); the
 	// backstop gives it back even if this handler never returns.
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace, http.MethodPut, http.MethodDelete:
+	default:
+		pl.prog.nonIdempotent.Store(true)
+	}
 	backstop := h.backstop(pl)
 	defer func() {
 		backstop.Stop()

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -27,7 +28,7 @@ func fill(s *slots, sess *routing.Session, ago time.Duration, waits bool) *place
 }
 
 func newSlots() *slots {
-	return &slots{perSess: map[*routing.Session]int{}, perPrincipal: map[string]int{}, perSource: map[string]int{}, perUnit: map[string]int{},
+	return &slots{perSess: map[*routing.Session]int{}, perPrincipal: map[string]int{}, perSource: map[string]int{}, perScope: map[string]int{},
 		places: map[*place]bool{}}
 }
 
@@ -40,7 +41,7 @@ func TestAVictimStalledOnItsClientGoesFirst(t *testing.T) {
 		a := &routing.Session{Principal: "application:a"}
 		fill(s, a, 10*window, false) // the fallback: old, moves nothing
 		onClient := fill(s, a, 2*window, true)
-		if got := s.victim(a, "", 2, 2, 2, window, 8192); got != onClient {
+		if got := s.victim(a, 2, 2, 2, window, 8192); got != onClient {
 			t.Fatal("the fallback request went before the one stalled on its client")
 		}
 	}
@@ -61,7 +62,7 @@ func TestAVictimOfAnApplicationOverItsShareGoesFirst(t *testing.T) {
 		fill(s, a, 4*window, true)
 		fill(s, a, 2*window, true)
 		fill(s, a, 2*window, true) // a holds 5 of 6
-		if got := s.victim(c, "", 6, 6, 6, window, 8192); got != oldestOfA {
+		if got := s.victim(c, 6, 6, 6, window, 8192); got != oldestOfA {
 			t.Fatalf("picked a place of %s started %v ago, want a's oldest", got.sess.Principal, time.Since(got.start).Round(window))
 		}
 	}
@@ -163,5 +164,66 @@ func TestTheBackstopGivesThePlaceBack(t *testing.T) {
 	h.give(pl)
 	if n := h.InUse(); n != 0 {
 		t.Fatalf("a second give changed the count to %d", n)
+	}
+}
+
+// A request whose method is not idempotent and whose body the service has
+// in full may be ended only when it is stalled on its client reading the
+// answer: not for an old wait on its upload, and not by the fallback.
+func TestAReceivedPostIsEndedOnlyWhenItsClientStopsReading(t *testing.T) {
+	const window = time.Second
+	now := time.Now()
+	start := now.Add(-5 * window)
+	p := &progress{last: start}
+	p.nonIdempotent.Store(true)
+	p.bodyDone.Store(true)
+	p.headers.Store(true)
+	// It waited the whole window for its upload, then the body was done.
+	p.begin(reading, start)
+	p.end(reading, now.Add(-time.Millisecond), 0, window)
+	if k := p.stalled(now, 5*window, window, 8192, 1024); k != notStalled {
+		t.Fatalf("a received POST that waited on its upload counts as %d", k)
+	}
+	// Now its client stops reading the answer.
+	p.begin(writing, now.Add(-window))
+	if k := p.stalled(now, 5*window, window, 8192, 1024); k != onClient {
+		t.Fatalf("a received POST stalled on reading its answer counts as %d, want onClient", k)
+	}
+}
+
+// One address (an IPv4 address, an IPv6 /48) holds at most a quarter of a
+// session's places and a quarter of an application's, at least 2.
+func TestAnAddressHoldsAQuarterOfEachScope(t *testing.T) {
+	h := &Handler{Limits: Limits{QueueWait: 20 * time.Millisecond}}
+	a1 := &routing.Session{Principal: "application:a"}
+	a2 := &routing.Session{Principal: "application:a"}
+	held := 0
+	for i := range 4 { // four /64s of one /48, 8 tries each, on two sessions
+		src := h.sources(fmt.Sprintf("[2001:db8:1:%x00::1]:1234", i))
+		for j := range 8 {
+			sess := a1
+			if j%2 == 1 {
+				sess = a2
+			}
+			if _, ok := h.take(context.Background(), sess, src, func(error) {}); ok {
+				held++
+			}
+		}
+	}
+	if held != 8 {
+		t.Fatalf("one /48 holds %d places of a two-session application, want 4 per session", held)
+	}
+	if _, ok := h.take(context.Background(), a1, h.sources("198.51.100.7:1"), func(error) {}); !ok {
+		t.Fatal("another address got no place")
+	}
+	b := &routing.Session{Principal: "application:b"}
+	n := 0
+	for range 8 {
+		if _, ok := h.take(context.Background(), b, h.sources("198.51.100.8:1"), func(error) {}); ok {
+			n++
+		}
+	}
+	if n != 4 {
+		t.Fatalf("one IPv4 address holds %d places of a one-session application, want 4", n)
 	}
 }

@@ -277,36 +277,38 @@ worst case fits it:
 - Every forwarded request ends 5 minutes after it started (`QITS_PUBLIC_MAX_REQUEST_DURATION`),
   WebSockets and server-sent events included; their clients connect again.
 - Forwarded requests at once: 64 in all, 32 per application (always below the total), 16 per
-  claiming session, 8 per client address (an IPv6 /64; its /56 may hold 16 and its /48 32). 8 of
-  64: a browser rarely has more than 6 requests in flight to one host, and 8 addresses are needed
-  to fill every place. A request past a cap waits up to 2 s for a place, with
-  at most 64 waiting, then answers 503 with `Retry-After`. While it waits it may end one running
-  request, and only one **stalled on its client**: over the last 10 s it spent at least half the
-  time waiting inside a read of its request body or a write of its answer, and moved less than
-  8 KiB/s (8 times the minimum rate); each direction's wait counts on its own, so trickling an
-  answer does not hide a stalled upload. Or, the fallback: it is older than 30 s, moved less than
-  1 KiB/s over the last 10 s, and does not now wait for its service (for the answer's headers
-  after the whole request body, or inside a read of the answer's body). A request whose client
-  keeps up 8 KiB/s, a long poll, an idle server-sent events stream and a WebSocket are never
-  ended. Of the requests that may be ended, one stalled on its client goes before one of the
-  fallback; then one of an application, and of a client address, above its share; then the
-  oldest. A full waiting queue answers 503 at once only when no stalled request can be ended. The stalled request must hold a
-  place the waiter can then take: in its session when the session is full, in its application when
-  that is full; when only the total is full, in the waiter's own application, or in an application
-  above its share (64 over the applications holding places) while the waiter's is below it. A
-  waiter blocked by its own client address's cap ends nothing. When no stalled request can be
-  ended, an address above its share has no protection: a waiter whose address (IPv4, or an IPv6 /48)
-  holds less than its share (64 over the addresses holding places, its own counted) ends the newest
-  request of the address holding the most, if that is above its share, whatever the request does.
-  The waiter takes the ended request's place at once; the ended request's writes and reads stop at
-  once too, even a write waiting on a client that grants no HTTP/2 window. At most one request is
-  ended per 100 ms, and per second for the waiters of one client address. The ended request answers
-  503 with `Retry-After` if its answer had not started (logged `evicted` with reason `stalled` or
-  `over-share`, at most once per 10 s;
-  counted `requestsEvicted`). So slow uploads cannot hold a service's places, no application holds
-  more than its share of stalled places while another waits, and a flood of new requests cannot
-  end a healthy one; its client
-  connects again. Each forwarded request can hold yamux's smallest receive window, 256 KiB.
+  claiming session, 8 per client address (an IPv6 /64; its /56 may hold 16 and its /48 32). Inside
+  each scope one address (an IPv4 address, or an IPv6 /48: one site) holds at most a quarter of a
+  session's places and a quarter of an application's, at least 2: 4 of a session's 16 and 8 of an
+  application's 32. Every cap is checked when a request takes its place, and only then. A request
+  past a cap waits up to 2 s for a place, with at most 64 waiting, then answers 503 with
+  `Retry-After`. Nothing healthy is ever ended for a waiting request.
+- While it waits, a request may end one running request, and only one **stalled on its client**:
+  over the last 10 s it spent at least half the time waiting inside a read of its request body or
+  a write of its answer, and moved less than 8 KiB/s (8 times the minimum rate); each direction's
+  wait counts on its own. Or, the fallback: it is older than 30 s, moved less than 1 KiB/s over the
+  last 10 s, and does not now wait for its service. A request with a method that is not idempotent
+  (not GET, HEAD, OPTIONS, TRACE, PUT or DELETE) whose body the service has in full may have been
+  acted on: it is ended only when its client stops reading the answer, never by the fallback. A
+  request whose client keeps up 8 KiB/s, a long poll, an idle server-sent events stream and a
+  WebSocket are never ended. One stalled on its client goes before one of the fallback; then one of
+  an application above its share; then the oldest. The ended request must hold a place the waiter
+  can take: in its session when the session is full, in its application when that is full; when
+  only the total is full, in the waiter's own application, or in an application above its share
+  (64 over the applications holding places) while the waiter's is below it. A waiter blocked by a
+  cap of its own address ends nothing. The waiter takes the ended request's place at once, and the
+  ended request's reads and writes stop at once, even a write waiting on a client that grants no
+  HTTP/2 window. At most one request is ended per 100 ms, and per second for the waiters of one
+  address. The ended request answers 503 with `Retry-After` if its answer had not started (logged
+  `evicted`, `stalled`, at most once per 10 s; counted `requestsEvicted`). Each forwarded request
+  can hold yamux's smallest receive window, 256 KiB.
+- **What the caps cannot do.** Distinct addresses (IPv4 addresses, or IPv6 /48s) that an attacker
+  needs to hold every place with requests that are not stalled (long polls, for example):
+  - an application with one replica (16 places): 4 addresses (4 each);
+  - an application with N ≥ 2 replicas (its 32 places): 4 addresses (8 each, 4 per session);
+  - the whole host (64 places): 8 IPv4 addresses (8 each); IPv6 /48s hold up to 32 each, at most
+    8 per application, so as few as 2 when 4 or more applications are claimed.
+  Beyond this the answer is DDoS protection upstream of this host, not this host.
 - A service's response headers: at most 64 KiB, else 502; they must arrive within 60 s of the
   request, else 504. (Go's transport alone takes 10 MiB and waits for ever.)
 - Registrations waiting for their certificate: 512; claiming sessions: 128.

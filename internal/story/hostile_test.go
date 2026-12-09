@@ -343,8 +343,9 @@ func (e *env) trickle(t *testing.T, path string) {
 // the window and moving less than 8 times the minimum rate.
 func TestSlowUploadsDoNotHoldEveryPlaceOfAService(t *testing.T) {
 	lines := &logLines{}
+	// One test address for all: the caps per address do not act.
 	e := start(t, options{maxRequests: 4, maxPerSession: 2, maxRequestsPerPrincipal: 2, queueWait: time.Second,
-		evictAfter: 300 * time.Millisecond, log: slog.New(slog.NewJSONHandler(lines, nil))})
+		evictAfter: 300 * time.Millisecond, sharedSources: true, log: slog.New(slog.NewJSONHandler(lines, nil))})
 	svc := e.dial(t, "qits-githost-goservice")
 	mustClaim(t, svc, "/githost/public")
 	var running atomic.Int32
@@ -375,7 +376,7 @@ func TestSlowUploadsDoNotHoldEveryPlaceOfAService(t *testing.T) {
 // stalled request of the application above its share.
 func TestAnApplicationHoldsAtMostItsShare(t *testing.T) {
 	e := start(t, options{maxRequests: 4, maxPerSession: 3, maxRequestsPerPrincipal: 3, queueWait: 2 * time.Second,
-		evictAfter: 300 * time.Millisecond})
+		evictAfter: 300 * time.Millisecond, sharedSources: true})
 	var upA atomic.Int32
 	a := e.dial(t, "qits-githost-goservice")
 	a.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
