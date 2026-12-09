@@ -64,12 +64,18 @@ func TestMissingConfigurationStopsTheStart(t *testing.T) {
 	leaf := ca.Application(t, "dev", "x")
 	leafPEM := "-----BEGIN CERTIFICATE-----\n" + b64(leaf.Certificate[0]) + "-----END CERTIFICATE-----\n"
 	for name, set := range map[string]func(){
-		"no domain":          func() { t.Setenv("QITS_DOMAIN", "") },
-		"no claim table":     func() { t.Setenv("QITS_PUBLIC_CLAIM_TABLE", "") },
-		"broken claim table": func() { t.Setenv("QITS_PUBLIC_CLAIM_TABLE", "{") },
-		"no anchors":         func() { t.Setenv("QITS_TRUST_ANCHORS", "") },
-		"a leaf as anchor":   func() { t.Setenv("QITS_TRUST_ANCHORS", leafPEM) },
-		"a zero burst":       func() { t.Setenv("QITS_PUBLIC_HANDSHAKE_FAILURE_BURST", "0") },
+		"no domain":                   func() { t.Setenv("QITS_DOMAIN", "") },
+		"no claim table":              func() { t.Setenv("QITS_PUBLIC_CLAIM_TABLE", "") },
+		"broken claim table":          func() { t.Setenv("QITS_PUBLIC_CLAIM_TABLE", "{") },
+		"no anchors":                  func() { t.Setenv("QITS_TRUST_ANCHORS", "") },
+		"a leaf as anchor":            func() { t.Setenv("QITS_TRUST_ANCHORS", leafPEM) },
+		"a zero burst":                func() { t.Setenv("QITS_PUBLIC_HANDSHAKE_FAILURE_BURST", "0") },
+		"a public host with a port":   func() { t.Setenv("QITS_PUBLIC_HOST", "public.example.test:443") },
+		"a public host with a dot":    func() { t.Setenv("QITS_PUBLIC_HOST", "public.example.test.") },
+		"a public host with a scheme": func() { t.Setenv("QITS_PUBLIC_HOST", "https://public.example.test") },
+		"a public host with a user":   func() { t.Setenv("QITS_PUBLIC_HOST", "u@public.example.test") },
+		"a public host with a path":   func() { t.Setenv("QITS_PUBLIC_HOST", "public.example.test/x") },
+		"a domain with a port":        func() { t.Setenv("QITS_DOMAIN", "example.test:8443") },
 		"a client certificate window over a workload certificate's": func() {
 			t.Setenv("QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY", "24h11m")
 		},
@@ -195,5 +201,19 @@ func TestTheRemovedClientAddressSettingStopsTheStart(t *testing.T) {
 		if _, err := Load(); err == nil {
 			t.Fatalf("QITS_PUBLIC_CLIENT_ADDRESSES=%q started", v)
 		}
+	}
+}
+
+// QITS_PUBLIC_HOST is kept in lower case: the proxy compares hosts with it
+// as a browser does.
+func TestThePublicHostIsKeptInLowerCase(t *testing.T) {
+	setAll(t, string(testpki.NewCA(t, "anchors").PEM))
+	t.Setenv("QITS_PUBLIC_HOST", "Public.Example.Test")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.PublicHost != "public.example.test" {
+		t.Errorf("PublicHost %q", c.PublicHost)
 	}
 }

@@ -443,7 +443,8 @@ func location(v string, a *answer) string {
 		if host, ok = normalHost(u.Host); !ok {
 			return ""
 		}
-		if name, port, _ := strings.Cut(host, ":"); name == normalName(a.publicHost) {
+		// publicHost is a bare lower-case name, checked at start (config).
+		if name, port, _ := strings.Cut(host, ":"); name == a.publicHost {
 			if port != "" {
 				return ""
 			}

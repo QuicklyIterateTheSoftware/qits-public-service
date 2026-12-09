@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -176,6 +177,12 @@ func Load() (Config, error) {
 	}
 	if c.PublicHost == "" {
 		return c, errors.New("QITS_DOMAIN is empty: set it, or QITS_PUBLIC_HOST")
+	}
+	// A bare DNS name, lower case: the proxy compares a Location's host to
+	// it as a browser would, so it must be in that form already.
+	c.PublicHost = strings.ToLower(c.PublicHost)
+	if !dnsName.MatchString(c.PublicHost) || len(c.PublicHost) > 253 {
+		return c, fmt.Errorf("QITS_PUBLIC_HOST %q is no bare DNS name (no scheme, user, port or trailing dot)", c.PublicHost)
 	}
 	if c.Claims, err = claims.Parse(os.Getenv("QITS_PUBLIC_CLAIM_TABLE")); err != nil {
 		return c, err
@@ -455,6 +462,10 @@ const (
 // The soft limit is 85 % of the container's memory: 272 MiB of the 320 MiB
 // the deployment declares, so the worst case leaves 35 MiB for the
 // collector inside the limit and 48 MiB outside it.
+// dnsName is a bare DNS name in lower case: labels of letters, digits and
+// inner "-", at least two of them.
+var dnsName = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
+
 func (c Config) Budget() int64 {
 	return int64(c.MaxHandshakes)*costHandshake + int64(c.MaxPending)*costPending +
 		int64(c.MaxRegistering)*costCheck + int64(c.MaxConnections)*costConnection +

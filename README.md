@@ -404,7 +404,7 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_PUBLIC_CLAIM_TABLE` | required, set by the deployer | The claim table, JSON of contract C2. |
 | `QITS_TRUST_ANCHORS` | required, set by the deployer | The platform's anchors, PEM CA certificates. |
 | `QITS_PUBLIC_DRAIN_TIMEOUT` | `10s` | How long SIGTERM lets running public requests finish (inside the 15 s `stop_grace_period`; the release is dark meanwhile). |
-| `QITS_PUBLIC_HOST` | `public.qits.<QITS_DOMAIN>` | Sent as `Host` and `X-Forwarded-Host`. |
+| `QITS_PUBLIC_HOST` | `public.qits.<QITS_DOMAIN>` | Sent as `Host` and `X-Forwarded-Host`. A bare DNS name, kept in lower case; with a scheme, user, port, path or trailing dot the start is refused. |
 | `QITS_PUBLIC_HOLD_WINDOW`, `QITS_PUBLIC_HOLD_MAX` | `30s`, `10s` | The hold of a new task. |
 | `QITS_PUBLIC_TASK_ID` | the host name | Names this task in `claimed`. |
 | `QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY` | `24h10m` | The longest window of a registering client certificate. A larger value stops the start. |
