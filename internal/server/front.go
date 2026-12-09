@@ -533,6 +533,8 @@ type registration struct {
 	pending   *list.Element   // in f.pending until the certificate arrives
 	started   bool            // the client asked for the registration protocol
 	arrived   bool            // its certificate arrived
+	waitSince time.Time       // when it began to wait for its certificate
+	reserved  bool            // it holds a place of its source's reserve
 	wrongName bool            // its server name is not PublicHost
 	shed      bool            // closed to make room for a newer one
 }
@@ -540,12 +542,12 @@ type registration struct {
 // await puts r among the registrations waiting for a certificate. Past
 // MaxPendingPerSource the source's own oldest is closed, then past
 // MaxPending the oldest of all.
-func (f *Front) await(r *registration) {
+func (f *Front) await(r *registration) (kept bool) {
 	f.mu.Lock()
 	if f.pending == nil {
 		f.pending, f.pdSources = list.New(), map[string]*list.List{}
 	}
-	r.pending = f.pending.PushBack(r)
+	r.pending, r.waitSince = f.pending.PushBack(r), time.Now()
 	r.pdEls = pushSources(f.pdSources, r.keys, r)
 	max := f.MaxPending
 	if max <= 0 {
@@ -555,32 +557,107 @@ func (f *Front) await(r *registration) {
 	if perSource <= 0 {
 		perSource = 64
 	}
-	var shed []*registration
-	ownShed := 0
-	for {
-		old := oldestOver(f.pdSources, r.keys, perSource, r)
-		if old == nil {
-			break
-		}
-		f.dropPendingLocked(old)
-		shed = append(shed, old)
-		ownShed++
-	}
+	shed := f.sourceRoomLocked(r, perSource)
+	ownShed := len(shed)
 	for f.pending.Len() > max {
 		old := f.pending.Front().Value.(*registration)
 		f.dropPendingLocked(old)
 		shed = append(shed, old)
 	}
 	waiting := f.pending.Len()
+	kept = !r.shed
 	f.mu.Unlock()
 	for _, old := range shed {
 		f.Stats.HandshakeShed()
 		_ = old.raw.Close()
 	}
 	if ownShed > 0 {
-		f.warn("pending-source", "too many registrations from one source wait for their certificate; closed its oldest", "event", "shed",
+		f.warn("pending-source", "too many registrations from one source wait for their certificate; closed its oldest outside its reserve, or one of its reserve that waited 250 ms", "event", "shed",
 			"reason", "too-many-registrations-from-source", "waiting", waiting, "maxPerSource", perSource)
 	}
+	return kept
+}
+
+// waitProtected is how long a place in a source's reserve is kept for
+// the registration that holds it: longer than a client of the region
+// needs from its ClientHello to its certificate.
+const waitProtected = 250 * time.Millisecond
+
+// sourceRoomLocked makes room for r among the waiting registrations of its
+// source keys and returns the ones it closed. The caller holds mu.
+//
+// Every one waiting has sent no certificate yet: one whose certificate
+// arrived has left the list and is never closed for room, so a
+// registration that showed its certificate always comes first. The rest
+// cannot be told apart by what they proved, and all claiming services of
+// one node share its address, so neither by source. What tells them apart
+// is time: a client that answers sends its certificate within its round
+// trip. So a source's places (perSource, twice per /56, four times per
+// /48) are two parts:
+//
+//   - The reserve, half: a place there is kept for waitProtected, and
+//     a new registration takes one only if one is free or its holder waited
+//     that long. A flood gets these places only as fast as they turn over
+//     (32 per 250 ms), so a slow client of the same address gets one with
+//     about its share of the arrivals, and keeps it until its certificate
+//     comes.
+//   - The rest: the oldest goes at once for a new registration. A flood
+//     turns these over fast (32 places at 6000 a second: 5 ms), so they
+//     serve a near client, which answers within that.
+func (f *Front) sourceRoomLocked(r *registration, perSource int) []*registration {
+	reserve := max(perSource/2, 1)
+	rest := perSource - reserve
+	var shed []*registration
+	drop := func(old *registration) {
+		if old.pending != nil {
+			f.dropPendingLocked(old)
+			shed = append(shed, old)
+		}
+	}
+	var stale []*registration
+	inReserve := true
+	for i, k := range r.keys {
+		n, oldest := 0, (*registration)(nil)
+		for el := f.pdSources[k].Front(); el != nil; el = el.Next() {
+			if e := el.Value.(*registration); e.reserved {
+				if n++; oldest == nil {
+					oldest = e
+				}
+			}
+		}
+		if n < reserve<<i {
+			continue
+		}
+		if time.Since(oldest.waitSince) < waitProtected {
+			inReserve = false
+			break
+		}
+		stale = append(stale, oldest)
+	}
+	if inReserve {
+		for _, old := range stale {
+			drop(old)
+		}
+		r.reserved = true
+		return shed
+	}
+	for i, k := range r.keys {
+		for {
+			n, oldest := 0, (*registration)(nil)
+			for el := f.pdSources[k].Front(); el != nil; el = el.Next() {
+				if e := el.Value.(*registration); !e.reserved {
+					if n++; oldest == nil && e != r {
+						oldest = e
+					}
+				}
+			}
+			if n <= max(rest, 1)<<i || oldest == nil {
+				break
+			}
+			drop(oldest)
+		}
+	}
+	return shed
 }
 
 // dropPendingLocked takes old out of the waiting registrations as shed.
@@ -656,7 +733,9 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 			r.started = true
 			_ = r.raw.SetDeadline(time.Now().Add(certTimeout))
 			f.leave(r)
-			f.await(r)
+			if !f.await(r) {
+				return nil, errShed
+			}
 			return register, nil
 		},
 	}
@@ -665,7 +744,10 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 // unrecognizedName is a TLS alert record: fatal (2), unrecognized_name (112).
 var unrecognizedName = []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70}
 
-var errWrongName = errors.New("the server name is not the public host")
+var (
+	errWrongName = errors.New("the server name is not the public host")
+	errShed      = errors.New("too many registrations of this source wait for their certificate")
+)
 
 // NormalName is a DNS name lower-cased with one trailing dot dropped.
 func NormalName(name string) string {

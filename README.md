@@ -173,10 +173,21 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   and its client dials again. At most 512 registrations wait for their certificate at once
   (`QITS_PUBLIC_MAX_PENDING`, default 512); past that the oldest is closed, never the new one. One
   source may hold at most 64 of them (`QITS_PUBLIC_MAX_PENDING_PER_SOURCE`; an IPv4 address or an
-  IPv6 /64, twice per /56, four times per /48); past it that source's own oldest is closed, so a
-  flood from one address cuts only its own (measured: 20 of 20 registrations of a far service went
-  through while one address sent 6000 registration ClientHellos per second; 0 of 20 before). A
-  flood delays a valid registration; it never locks it out. A failure counts only for a certificate that was
+  IPv6 /64, twice per /56, four times per /48), so a flood from one address cuts only that
+  address's own (measured: 20 of 20 registrations from another address went through while one
+  address sent 6000 registration ClientHellos per second). A registration that has sent its
+  certificate has left this count and is never closed for room. Past the cap, half the source's
+  places are a reserve: a place there is kept 250 ms, and a new registration takes one only if one
+  is free or its holder waited that long. In the other half the oldest is closed at once. Every
+  claiming service of a node dials from the node's address, so a workload on the same node can
+  flood its neighbours' registrations, and nothing tells its ClientHellos from theirs before a
+  certificate. Then a registration that answers within a few milliseconds mostly goes through
+  the fast half, and a slower one gets a reserve place with about its share of the arrivals
+  (32 places per 250 ms). Measured at 6000 ClientHellos a second from the same address: 53 to 80 of
+  100 near registrations, 3 to 8 of 100 registrations whose client needs about 100 ms (0 of 20
+  before). The client libraries dial again with backoff (0.5 s doubling to 30 s), so such a flood
+  delays a registration from the same node, possibly for minutes; it does not lock it out for good.
+  A failure counts only for a certificate that was
   checked; a stalled, shed or busy registration is counted apart, as no failure.
 - The log lines of failed registration handshakes are limited per source address: 20, then one more
   every 3 s (`QITS_PUBLIC_HANDSHAKE_FAILURE_BURST`, `QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL`), at most

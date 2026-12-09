@@ -150,3 +150,34 @@ func TestARegistrationFloodFromOneAddressShedsOnlyItsOwn(t *testing.T) {
 		t.Errorf("honest registrations %d of %d", ok, tries)
 	}
 }
+
+// Ninth review, finding 2: the flooder shares the honest services' address
+// (one node). Closing that source's oldest closed every honest
+// registration slower than the flood's turnover (64 places at 6000 a
+// second: 11 ms) before its certificate came: 0 of 20. Now half the
+// source's places are a reserve kept 250 ms each, so a slow registration
+// gets one with about its share of the arrivals (32 places per 250 ms
+// against 6000 a second: about 1 in 50, measured 3 to 5 in 100) and
+// completes; a near one still mostly goes through the other half.
+func TestARegistrationFloodFromTheSameAddressLocksNoneOut(t *testing.T) {
+	e := startLimited(t, 0, func(f *server.Front) {
+		f.HandshakeTimeout, f.MaxHandshakesPerSource, f.MaxPendingPerSource = 10*time.Second, 16, 64
+	})
+	stop := flood(t, e.addr, helloOf("qits-public/1"), 6000)
+	ok, near, tries := 0, 0, 0
+	for end := time.Now().Add(30 * time.Second); time.Now().Before(end) && (tries < 60 || ok == 0); {
+		tries++
+		if registersSlowly(e, "127.0.0.1", 30*time.Millisecond) {
+			ok++
+		}
+		if registersSlowly(e, "127.0.0.1", 0) {
+			near++
+		}
+	}
+	sent := stop()
+	t.Logf("flood of %d registration ClientHellos from the same address: honest registrations %d of %d (30 ms a read), %d of %d (near)",
+		sent, ok, tries, near, tries)
+	if ok == 0 {
+		t.Errorf("honest registrations 0 of %d", tries)
+	}
+}
