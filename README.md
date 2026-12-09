@@ -171,11 +171,17 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   send its certificate within 3 s of its ClientHello (`QITS_PUBLIC_CERT_TIMEOUT`); one whose
   certificate finds every slot in use waits up to 5 s for one (`QITS_PUBLIC_SLOT_WAIT`), then ends
   and its client dials again. At most 512 registrations wait for their certificate at once
-  (`QITS_PUBLIC_MAX_PENDING`, default 512); past that the oldest is closed, never the new one. One
-  source may hold at most 64 of them (`QITS_PUBLIC_MAX_PENDING_PER_SOURCE`; an IPv4 address or an
-  IPv6 /64, twice per /56, four times per /48), so a flood from one address cuts only that
-  address's own (measured: 20 of 20 registrations from another address went through while one
-  address sent 6000 registration ClientHellos per second). A registration counts here until its
+  (`QITS_PUBLIC_MAX_PENDING`, default 512). One source may hold at most 64 of them
+  (`QITS_PUBLIC_MAX_PENDING_PER_SOURCE`; an IPv4 address or an IPv6 /64, twice per /56, four times
+  per /48); past it that source's own are closed (below). Past 512 in all, one of the source that
+  holds the most is closed, so a source holding no more than any other (and so no more than 512
+  divided by the sources waiting) loses none while another holds more. What holds: a flood cuts
+  only the flooding addresses' own registrations as long as another address holds fewer waiting
+  ones than each of them; an honest address waits for one or two at a time. Only when more than
+  512 addresses each hold one is a new registration closed. Measured, 6000 registration
+  ClientHellos per second spread over 1, 8, 9, 10, 50 and 200 addresses, 20 registrations from
+  another address (30 ms per read): 20 of 20 each time (before, when the oldest of all was closed:
+  20, 20, 1, 4, 8 and 11 of 20). A registration counts here until its
   handshake completed (CertificateVerify checked), so one that only sent a certificate (whose
   bytes are public) can still be closed for room. Past the cap, half the source's
   places are a reserve: a place there is kept 250 ms, and a new registration takes one only if one

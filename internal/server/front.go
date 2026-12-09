@@ -67,9 +67,9 @@ type Front struct {
 	// check (default 3 s). Before its certificate a registration costs a
 	// goroutine and a socket.
 	CertTimeout time.Duration
-	// MaxPending caps the registrations waiting for their client's
-	// certificate (default 512). Past it the oldest is closed; a new one is
-	// never refused.
+	// MaxPending caps the registrations whose handshake has not completed
+	// (default 512). Past it one of the source holding the most is closed
+	// (globalVictimLocked).
 	MaxPending int
 	// Stats counts failed and limited registration handshakes; nil counts
 	// nothing.
@@ -561,7 +561,7 @@ func (f *Front) await(r *registration) (kept bool) {
 	shed := f.sourceRoomLocked(r, perSource)
 	ownShed := len(shed)
 	for f.pending.Len() > max {
-		old := f.pending.Front().Value.(*registration)
+		old := f.globalVictimLocked(r)
 		f.dropPendingLocked(old)
 		shed = append(shed, old)
 	}
@@ -659,6 +659,49 @@ func (f *Front) sourceRoomLocked(r *registration, perSource int) []*registration
 		}
 	}
 	return shed
+}
+
+// globalVictimLocked is the waiting registration to close when all of
+// them reach MaxPending: one of the source (IPv4 address or IPv6 /64) that
+// holds the most, so a source at or below its fair share (MaxPending over
+// the sources waiting, at least 1) loses nothing while another holds
+// more. Within that source its oldest outside the reserve goes, else its
+// oldest. When every source holds one, the newcomer r goes. The caller
+// holds mu.
+func (f *Front) globalVictimLocked(r *registration) *registration {
+	var most *list.List
+	for k, l := range f.pdSources {
+		if strings.Contains(k, "/") && !strings.HasSuffix(k, "/64") {
+			continue // a /56 or /48: its /64s are counted
+		}
+		if most == nil || l.Len() > most.Len() {
+			most = l
+		}
+	}
+	if most == nil {
+		// Shared sources (tests): the oldest of all.
+		return f.pending.Front().Value.(*registration)
+	}
+	if most.Len() <= 1 {
+		return r
+	}
+	var oldest, oldestOut *registration
+	for el := most.Front(); el != nil; el = el.Next() {
+		e := el.Value.(*registration)
+		if e == r {
+			continue
+		}
+		if oldest == nil {
+			oldest = e
+		}
+		if oldestOut == nil && !e.reserved {
+			oldestOut = e
+		}
+	}
+	if oldestOut != nil {
+		return oldestOut
+	}
+	return oldest
 }
 
 // dropPendingLocked takes old out of the waiting registrations as shed.
