@@ -126,7 +126,8 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   the anchor cannot be narrowed further, but a chain through an intermediate is refused.
 - The principal must be an application. A certificate with any other principal is closed right
   after the TLS handshake, before yamux starts (logged `refused`, `bad-identity`). An application
-  the claim table does not name holds no session (refused `not-declared`, session ended). A session
+  the claim table does not name holds no session (refused `not-declared`, session ended once the client has read the refusal, at
+  most 1 s later). A session
   claims only prefixes the table gives that application.
 - Sessions are capped: at most 16 per application (`QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL`) and 128
   in all (`QITS_PUBLIC_MAX_SESSIONS`). Each task of a service holds one session, and a start-first

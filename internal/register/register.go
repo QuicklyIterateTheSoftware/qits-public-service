@@ -602,6 +602,13 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		switch m.Op {
 		case "claim":
 			if !s.claim(c, m) {
+				// Let a refusal reach the client before the session ends:
+				// a session closed at once can drop the line it just sent.
+				_ = control.Close()
+				select {
+				case <-ys.CloseChan():
+				case <-time.After(time.Second):
+				}
 				return
 			}
 		case "release":
