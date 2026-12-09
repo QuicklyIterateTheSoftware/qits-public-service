@@ -13,6 +13,5 @@ artifacts:
 # THE CONTRACTS. This service provides no REST API another service calls, so it has no provider
 # and no golden masters. It makes no call of its own either (qits-3523: it is on no network a
 # private service is on), so it has no pacts: the call guard TestEveryCallHasAPact
-# (internal/contracts) runs with none and fails on any call site.
-contracts:
-  application: qits-public
+# (internal/contracts) runs with none and fails on any call site. With nothing to declare there is
+# no `contracts` block: qits-ci refuses one that names none of golden-masters, pacts or routes.
