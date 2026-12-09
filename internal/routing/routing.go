@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // The refusal reasons of the registration API (contract C3).
@@ -104,6 +105,11 @@ type Session struct {
 	warned         atomic.Uint32
 	droppedCookies atomic.Int64
 	droppedHeaders atomic.Int64
+
+	// The forwarding rate's bucket (Reserve).
+	rateMu     sync.Mutex
+	rateTokens float64
+	rateAt     time.Time
 }
 
 // The kinds of a session's first warning.
@@ -351,4 +357,27 @@ func (r *Registry) Prefixes(s *Session) []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string(nil), s.prefixes...)
+}
+
+// Reserve reserves one forwarding turn of the session at rate per second
+// with a burst of burst, and tells how long to wait for it. When that is
+// more than most, it reserves nothing and says false. Turns come in the
+// order they are reserved.
+func (s *Session) Reserve(now time.Time, rate, burst float64, most time.Duration) (time.Duration, bool) {
+	s.rateMu.Lock()
+	defer s.rateMu.Unlock()
+	if s.rateAt.IsZero() {
+		s.rateTokens, s.rateAt = burst, now
+	}
+	s.rateTokens = min(burst, s.rateTokens+now.Sub(s.rateAt).Seconds()*rate)
+	s.rateAt = now
+	delay := time.Duration(0)
+	if s.rateTokens < 1 {
+		delay = time.Duration((1 - s.rateTokens) / rate * float64(time.Second))
+	}
+	if delay > most {
+		return 0, false
+	}
+	s.rateTokens--
+	return delay, true
 }

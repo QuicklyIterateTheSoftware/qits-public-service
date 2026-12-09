@@ -498,7 +498,7 @@ func TestLongestPrefixAndRoundRobin(t *testing.T) {
 // Hand-over with no gap: a new task claims, the old one releases while a
 // request runs on it; the running request finishes and no request fails.
 func TestHandOverBetweenTwoTasksFailsNoRequest(t *testing.T) {
-	e := start(t, options{})
+	e := start(t, options{sharedSources: true}) // one test address: the per-address rate does not act
 	release := make(chan struct{})
 	slow := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/githost/public/slow" {

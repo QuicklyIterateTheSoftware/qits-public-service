@@ -56,10 +56,33 @@ type Handler struct {
 	Limits
 
 	slots slots
+	rates addrRates
+
+	rateMu   sync.Mutex
+	rateLast time.Time
+	rateRest int
 
 	failMu   sync.Mutex
 	failLast time.Time
 	failRest int // failures since the last line
+}
+
+// tooFast counts a request answered 429 and logs at most one line per
+// 10 s with the count.
+func (h *Handler) tooFast(remote string) {
+	h.Stats.RateLimited()
+	h.rateMu.Lock()
+	h.rateRest++
+	now := time.Now()
+	if now.Sub(h.rateLast) < 10*time.Second {
+		h.rateMu.Unlock()
+		return
+	}
+	n := h.rateRest
+	h.rateLast, h.rateRest = now, 0
+	h.rateMu.Unlock()
+	h.log().Warn("answered 429: an address sent more than 50 requests per second past a burst of 100 (at most one line per 10 s)",
+		"event", "refused", "reason", "too-fast", "requests", n, "lastRemote", remote)
 }
 
 // failed counts a forwarded request that broke off; an anonymous client
@@ -106,6 +129,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "405 method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !h.rates.allow(h.sources(r.RemoteAddr), time.Now()) {
+		h.tooFast(r.RemoteAddr)
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "429 too many requests", http.StatusTooManyRequests)
+		return
+	}
 	p := r.URL.Path
 	if !canonical(r.URL) {
 		h.Stats.BadRequest()
@@ -141,6 +170,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// cancel ends the request if it is evicted for another (see take).
 	ctx, cancel := context.WithCancelCause(r.Context())
 	defer cancel(nil)
+	if !turn(r.Context(), sess, orDefault(h.QueueWait, 2*time.Second)) {
+		h.Stats.StreamRefused()
+		w.Header().Set("Retry-After", h.retryAfter())
+		http.Error(w, "503 too many requests at once", http.StatusServiceUnavailable)
+		return
+	}
 	for range 3 {
 		if pl, ok = h.take(r.Context(), sess, sources, cancel); !ok {
 			full = true
