@@ -1,6 +1,7 @@
 package claims
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -108,5 +109,32 @@ func TestParseRefusesReservedPrefixes(t *testing.T) {
 		if _, err := Parse(`{"version":1,"claims":[{"principal":"application:a","prefix":"` + p + `"}]}`); err != nil {
 			t.Errorf("%s: %v", p, err)
 		}
+	}
+}
+
+// The exact body the deployer writes (qits-deployments-service, branch
+// ticket/qits-3523-public-claims, 66702952).
+func TestParseTheDeployersTable(t *testing.T) {
+	tab, err := Parse(`{"version":12,"claims":[{"principal":"application:qits-onboarding-service","application":"qits-onboarding-service","environment":"dev","deployedVersion":"2026.1210.101500","prefix":"/onboarding/api/ping"},{"principal":"application:qits-onboarding-service","application":"qits-onboarding-service","environment":"dev","deployedVersion":"2026.1210.101500","prefix":"/onboarding/api/redeem","cookies":["state","sid"]}],"refused":[]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := &Table{Version: 12, Refused: []Refused{}, Claims: []Claim{
+		{Principal: "application:qits-onboarding-service", Application: "qits-onboarding-service", Environment: "dev",
+			DeployedVersion: "2026.1210.101500", Prefix: "/onboarding/api/ping"},
+		{Principal: "application:qits-onboarding-service", Application: "qits-onboarding-service", Environment: "dev",
+			DeployedVersion: "2026.1210.101500", Prefix: "/onboarding/api/redeem", Cookies: []string{"state", "sid"}},
+	}}
+	if !reflect.DeepEqual(tab, want) {
+		t.Errorf("parsed %+v, want %+v", tab, want)
+	}
+	if c := tab.Cookies("/onboarding/api/redeem"); !reflect.DeepEqual(c, []string{"state", "sid"}) {
+		t.Errorf("cookies of /onboarding/api/redeem: %v", c)
+	}
+	if c := tab.Cookies("/onboarding/api/ping"); len(c) != 0 {
+		t.Errorf("cookies of /onboarding/api/ping: %v", c)
+	}
+	if !tab.Granted("application:qits-onboarding-service", "/onboarding/api/ping") {
+		t.Error("/onboarding/api/ping is not granted")
 	}
 }
