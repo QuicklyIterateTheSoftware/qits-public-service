@@ -316,15 +316,20 @@ Every claimant shares the public host, and any other host of the domain (a priva
 can plant a cookie of any name for it with `Domain=<domain>`. So a cookie never passes because of
 its name.
 
-- **The browser secret.** qits-public sets one cookie of its own: `__Host-qpb=<128 random bits>;
-  Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=30 days`, with every answer that sets a claim
-  cookie (the same value again when the request had one). A browser takes a `__Host-` cookie only
-  from this host itself, so no other host can set or replace it (checked in Chrome). It is never
-  forwarded to a service. Another host can still make a request carry a second pair of that name
-  (a nameless cookie is sent as its bare value; Chrome, as tested, refuses one whose value starts
-  `__Host-qpb=`, but qits-public does not rely on that). So a request with more than one
-  `__Host-qpb` pair, equal or not, has no secret: none of its claim cookies passes, and the answer
-  sets a new secret.
+- **The browser secret.** qits-public sets one cookie of its own: `__Host-qpb=<128 random bits and
+  their MAC>; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=30 days`, with every answer that
+  sets a claim cookie (the same value again when the request had one). A browser takes a `__Host-`
+  cookie only from this host itself, so no other host can set or replace it (checked in Chrome).
+  It is never forwarded to a service. Another host can still make a request carry a pair of that
+  name: a nameless cookie is sent as its bare value. So:
+  - a value qits-public did not make (its MAC, under the cookie key, does not hold) is no secret:
+    none of the request's claim cookies passes, and the answer sets a new one;
+  - a request with more than one `__Host-qpb` pair, equal or not, has no secret either.
+  What stays: a host that holds a valid secret (from its own browser) could plant it, with its
+  own claim cookies, as a nameless cookie in a browser that has no secret yet. That browser would
+  then use the planter's claim cookies. Chrome, as tested, refuses a nameless cookie whose value
+  starts `__Host-` (RFC 6265bis asks every browser to), and qits-public relies on that for this
+  case. In a browser that has its own secret, the planted one makes two, and none passes.
 - **A claim cookie.** A service's `name=value` is written as
   `__Secure-qp<12 hex digits of the prefix's SHA-256>-<name>=<issued>.<MAC>.<value>;
   Path=<prefix>; HttpOnly; Secure; SameSite=Lax` (or `Strict`), with the service's `Max-Age` or

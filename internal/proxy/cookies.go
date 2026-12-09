@@ -55,7 +55,7 @@ const (
 	markerLen  = len("__Secure-qp") + 12 + 1
 	macLen     = 22 // 16 bytes, base64url without padding
 	issuedLen  = 7  // Unix seconds, base 36, padded
-	secretLen  = 22 // 16 bytes, base64url without padding
+	secretLen  = 43 // 16 random bytes and their 16-byte MAC, base64url without padding
 	valueExtra = issuedLen + 1 + macLen + 1
 )
 
@@ -120,14 +120,17 @@ func cookieMAC(key []byte, prefix, name, value, browser, issued string) string {
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil)[:16])
 }
 
-// browserSecret is the request's BrowserCookie, and whether the request
-// holds more than one pair of that name. Another host cannot set a
-// __Host- cookie, but it can make the header carry a second such pair (a
-// nameless cookie whose value is "__Host-qpb=..." is sent as just that
-// value). So a request with more than one, or one of the wrong form, has
-// no secret: none of its claim cookies passes, and the answer sets a new
-// one.
-func browserSecret(lines []string) (secret string, renew bool) {
+// browserSecret is the request's BrowserCookie, and whether the answer
+// must set a new one. Another host cannot set a __Host- cookie, but it can
+// make the header carry a second such pair (a nameless cookie whose value
+// is "__Host-qpb=..." is sent as just that value; Chrome refuses one, a
+// browser may not). So a request with more than one has no secret, and
+// neither has one whose value is not a secret qits-public made: 16 random
+// bytes and their MAC under a key it holds. A host that knows a valid
+// secret (its own browser's) can still plant it; a value it made up never
+// counts. With no secret none of the request's claim cookies passes, and
+// the answer sets a new one.
+func (h *Handler) browserSecret(lines []string) (secret string, renew bool) {
 	n := 0
 	for _, line := range lines {
 		for _, part := range strings.Split(line, ";") {
@@ -138,10 +141,34 @@ func browserSecret(lines []string) (secret string, renew bool) {
 			}
 		}
 	}
-	if n != 1 || len(secret) != secretLen || !base64url(secret) {
+	if n != 1 || !h.secretValid(secret) {
 		return "", n > 0
 	}
 	return secret, false
+}
+
+// secretValid tells whether v is a browser secret made with one of the keys.
+func (h *Handler) secretValid(v string) bool {
+	if len(v) != secretLen || !base64url(v) {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(v)
+	if err != nil || len(raw) != 32 {
+		return false
+	}
+	for _, k := range h.keys() {
+		if hmac.Equal(raw[16:], secretMAC(k, raw[:16])) {
+			return true
+		}
+	}
+	return false
+}
+
+func secretMAC(key, random []byte) []byte {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte("qits-public browser secret v1\x00"))
+	m.Write(random)
+	return m.Sum(nil)[:16]
 }
 
 func base64url(v string) bool {
@@ -188,7 +215,7 @@ func (h *Handler) cookies(lines []string, a *answer, sess *routing.Session) []st
 			continue
 		}
 		if browser == "" {
-			browser = newSecret()
+			browser = h.newSecret()
 		}
 		built := &http.Cookie{Name: cookieMarker(a.prefix) + c.Name,
 			Value: issued + "." + cookieMAC(h.keys()[0], a.prefix, c.Name, c.Value, browser, issued) + "." + c.Value,
@@ -202,8 +229,8 @@ func (h *Handler) cookies(lines []string, a *answer, sess *routing.Session) []st
 		}
 		out = append(out, built.String())
 	}
-	if a.renew && browser == "" {
-		browser = newSecret()
+	if a.renew && browser == "" && len(h.keys()) > 0 {
+		browser = h.newSecret()
 	}
 	if len(out) > 0 || a.renew {
 		// Sent again with every answer that sets a claim cookie, so it
@@ -227,12 +254,13 @@ func (h *Handler) declared(prefix string) []string {
 	return h.Table().Cookies(prefix)
 }
 
-func newSecret() string {
+// newSecret is 16 random bytes and their MAC under the signing key.
+func (h *Handler) newSecret() string {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
 		panic("qits-public: no random bytes for a browser secret: " + err.Error())
 	}
-	return base64.RawURLEncoding.EncodeToString(b)
+	return base64.RawURLEncoding.EncodeToString(append(b, secretMAC(h.keys()[0], b)...))
 }
 
 // issuedAt writes t as Unix seconds in base 36, padded to issuedLen.
@@ -259,7 +287,7 @@ func strictCookie(c *http.Cookie) bool {
 // Pairs are split at ";" and trimmed of SP and HTAB only, as a browser
 // does; the marker is matched on the raw name. "" when none is left.
 func (h *Handler) requestCookies(lines []string, prefix string, now time.Time) string {
-	browser, _ := browserSecret(lines)
+	browser, _ := h.browserSecret(lines)
 	if browser == "" {
 		return ""
 	}

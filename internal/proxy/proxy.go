@@ -427,7 +427,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
-	browser, renew := browserSecret(r.Header.Values("Cookie"))
+	browser, renew := h.browserSecret(r.Header.Values("Cookie"))
 	rp.ServeHTTP(&answerWriter{ResponseWriter: w, h: h, sess: sess,
 		a: answer{prefix: prefix, reqURL: r.URL, publicHost: h.PublicHost, browser: browser, renew: renew}}, r)
 }
