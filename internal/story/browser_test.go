@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -203,26 +204,30 @@ func marker(prefix string) string {
 	return "__Secure-qp" + hex.EncodeToString(sum[:6]) + "-"
 }
 
-// One claim's cookies stay off the others' requests, a cookie bomb of one
-// claim leaves the others working, and a cookie another host of the domain
+// One claim's cookies stay off the others' requests, and a cookie bomb of
+// one claim leaves the others working. A cookie another host of the domain
 // plants under the claim's marker (Domain=<parent>) never reaches the
-// claimant: it lacks the MAC.
+// claimant, also when it is a valid one the attacker got from qits-public
+// in their own browser: it is bound to that browser's secret, which no
+// other host can set (checked here too).
 func TestOneClaimsCookiesStayWithIt(t *testing.T) {
-	chrome := chromeAt(t, "--host-resolver-rules=MAP *.example.test 127.0.0.1")
+	victim := chromeAt(t, "--host-resolver-rules=MAP *.example.test 127.0.0.1")
+	fresh := chromeAt(t, "--host-resolver-rules=MAP *.example.test 127.0.0.1")
 	e := start(t, options{})
 	_, port, _ := net.SplitHostPort(e.addr)
 	base := "https://public.qits.example.test:" + port
 	leak := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "received Cookie: "+r.Header.Get("Cookie"))
 	})
+	var sets atomic.Int32
 	b := e.dial(t, "qits-onboarding-service")
 	b.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch strings.TrimPrefix(r.URL.Path, "/onboarding/api/redeem") {
 		case "/set":
-			w.Header().Add("Set-Cookie", "own=1; Max-Age=600")
+			w.Header().Add("Set-Cookie", fmt.Sprintf("own=%d; Max-Age=600", sets.Add(1)))
 		case "/bomb":
 			for i := range 16 {
-				w.Header().Add("Set-Cookie", fmt.Sprintf("b%s%d=%s; Max-Age=600", r.URL.RawQuery, i, strings.Repeat("x", 3800)))
+				w.Header().Add("Set-Cookie", fmt.Sprintf("b%s%d=%s; Max-Age=600", r.URL.RawQuery, i, strings.Repeat("x", 3700)))
 			}
 		}
 		leak(w, r)
@@ -232,40 +237,69 @@ func TestOneClaimsCookiesStayWithIt(t *testing.T) {
 	c.Serve(leak)
 	mustClaim(t, c, "/githost/public")
 
+	// The attacker's own browser gets own=1, valid, and its secret.
+	res, _ := e.get(t, "/onboarding/api/redeem/set", nil)
+	var claim, secret string
+	for _, ck := range res.Cookies() {
+		if ck.Name == "__Host-qpb" {
+			secret = ck.Value
+		} else {
+			claim = ck.Name + "=" + ck.Value
+		}
+	}
+	if claim == "" || secret == "" {
+		t.Fatalf("the attacker got no cookies: %q", res.Header.Values("Set-Cookie"))
+	}
+	m := marker("/onboarding/api/redeem")
+	plant := []string{
+		claim + "; Domain=example.test; Path=/onboarding/api/redeem; Secure; Max-Age=600",
+		m + "sid=0000000.AAAAAAAAAAAAAAAAAAAAAA.forged; Domain=example.test; Path=/onboarding/api/redeem; Secure; Max-Age=600",
+		"__Host-qpb=" + secret + "; Domain=example.test; Path=/; Secure; Max-Age=600",
+		"__Host-qpb=" + secret + "; Path=/; Secure; Max-Age=600",
+	}
 	sibling := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			fmt.Fprint(w, "sibling got Cookie: "+r.Header.Get("Cookie"))
 			return
 		}
 		w.Header().Set("Content-Type", "text/html")
-		m := marker("/onboarding/api/redeem")
-		fmt.Fprintf(w, `<html><body>wait<script>
-document.cookie = %q + "AAAAAAAAAAAAAAAAAAAAAA.forged; Domain=example.test; Path=/onboarding/api/redeem; Secure; Max-Age=600";
-document.cookie = %q + "forged; Domain=example.test; Path=/onboarding/api/redeem; Secure; Max-Age=600";
-document.body.textContent = "planted: " + document.cookie;
-</script></body></html>`, m+"own=", m+"sid=")
+		fmt.Fprint(w, "<html><body>wait<script>\n")
+		for _, p := range plant {
+			fmt.Fprintf(w, "document.cookie = %q;\n", p)
+		}
+		fmt.Fprint(w, `document.body.textContent = "planted";</script></body></html>`)
 	}))
 	defer sibling.Close()
 	_, sport, _ := net.SplitHostPort(sibling.Listener.Addr().String())
+	siblingURL := "https://idp.qits.example.test:" + sport
 
-	t.Logf("b sets its cookie: %s", chrome(base+"/onboarding/api/redeem/set"))
-	t.Logf("a sibling host plants cookies under b's marker: %s", chrome("https://idp.qits.example.test:"+sport+"/"))
-	// The planted cookies exist: the browser sends them to any host of the
-	// domain on that path, the sibling included.
-	if got := chrome("https://idp.qits.example.test:" + sport + "/onboarding/api/redeem/x"); strings.Count(got, "forged") != 2 {
-		t.Fatalf("the planted cookies are not in the browser: %q", got)
+	t.Logf("the victim gets its own cookie at b: %s", victim(base+"/onboarding/api/redeem/set"))
+	for name, chrome := range map[string]func(string) string{"victim": victim, "fresh": fresh} {
+		chrome(siblingURL + "/")
+		// The planted claim cookies exist: the browser sends them to any
+		// host of the domain on that path, the sibling included. The
+		// __Host- one for the domain was refused; the sibling's own
+		// host-only __Host-qpb is the sibling's.
+		got := chrome(siblingURL + "/onboarding/api/redeem/x")
+		t.Logf("%s: the sibling sees %s", name, got)
+		if !strings.Contains(got, claim) || !strings.Contains(got, m+"sid=") || strings.Count(got, "__Host-qpb=") != 1 {
+			t.Fatalf("%s: the planted cookies are not as expected: %q", name, got)
+		}
 	}
-	if got := chrome(base + "/onboarding/api/redeem/x"); got != "received Cookie: own=1" {
-		t.Errorf("b received %q, want its own cookie alone", got)
+	if got := victim(base + "/onboarding/api/redeem/x"); got != "received Cookie: own=2" {
+		t.Errorf("victim: b received %q, want its own cookie alone", got)
 	}
-	if got := chrome(base + "/githost/public/x"); got != "received Cookie:" {
+	if got := fresh(base + "/onboarding/api/redeem/x"); got != "received Cookie:" {
+		t.Errorf("fresh browser: b received %q, want nothing of the planted ones", got)
+	}
+	if got := victim(base + "/githost/public/x"); got != "received Cookie:" {
 		t.Errorf("c received %q, want no cookie", got)
 	}
 	for i := range 6 {
-		chrome(fmt.Sprintf("%s/onboarding/api/redeem/bomb?%d", base, i))
+		victim(fmt.Sprintf("%s/onboarding/api/redeem/bomb?%d", base, i))
 	}
-	t.Logf("b after its own cookie bomb: %.120s", chrome(base+"/onboarding/api/redeem/x"))
-	if got := chrome(base + "/githost/public/x"); got != "received Cookie:" {
+	t.Logf("b after its own cookie bomb: %.120s", victim(base+"/onboarding/api/redeem/x"))
+	if got := victim(base + "/githost/public/x"); got != "received Cookie:" {
 		t.Errorf("after b's cookie bomb c answered %.200q", got)
 	}
 }

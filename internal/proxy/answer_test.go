@@ -2,6 +2,10 @@ package proxy
 
 import (
 	"bufio"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -9,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/textproto"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -19,12 +24,21 @@ import (
 	"qits.wohlben.eu/qits-public-service/internal/server"
 )
 
-// testKey is the cookie MAC key of answerProxy; signed writes a cookie
-// value as that handler does.
-var testKey = []byte("0123456789abcdef0123456789abcdef")
+// testKey is the cookie MAC key of answerProxy; testBrowser a browser
+// secret. signed writes a claim cookie's value as that handler does, for
+// testBrowser, issued now.
+var (
+	testKey     = []byte("0123456789abcdef0123456789abcdef")
+	testBrowser = "AAAAAAAAAAAAAAAAAAAAAA"
+)
 
 func signed(prefix, name, value string) string {
-	return (&Handler{CookieKey: testKey}).cookieMAC(prefix, name, value) + "." + value
+	return signedAt(testKey, prefix, name, value, testBrowser, time.Now())
+}
+
+func signedAt(key []byte, prefix, name, value, browser string, at time.Time) string {
+	issued := issuedAt(at)
+	return issued + "." + cookieMAC(key, prefix, name, value, browser, issued) + "." + value
 }
 
 // answerProxy puts one service (application:b) at /b behind the real
@@ -43,8 +57,9 @@ func answerProxy(t *testing.T, service http.HandlerFunc) *httptest.Server {
 	if _, _, ok := reg.Claim(sess, []string{"/b"}); !ok {
 		t.Fatal("claim")
 	}
-	h := &Handler{Registry: reg, Table: func() *claims.Table { return table }, PublicHost: "public.qits.example", CookieKey: testKey,
-		Started: time.Now().Add(-time.Hour)}
+	h := &Handler{Registry: reg, Table: func() *claims.Table { return table }, PublicHost: "public.qits.example",
+		CookieKeys: func() [][]byte { return [][]byte{testKey} },
+		Started:    time.Now().Add(-time.Hour)}
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	return srv
@@ -110,27 +125,38 @@ func TestCookiesAreWrittenAnew(t *testing.T) {
 	res := getB(t, srv, "/b/x", nil)
 	got := res.Header.Values("Set-Cookie")
 	m := cookieMarker("/b")
+	// The value is <issued>.<MAC>.<value>: the MAC changes with the browser
+	// secret, which this request had none of, so a new one is set last.
+	value := regexp.MustCompile(`=[0-9a-z]{7}\.[A-Za-z0-9_-]{22}\.`)
+	for i := range got {
+		got[i] = value.ReplaceAllString(got[i], "=V.")
+	}
+	secret := regexp.MustCompile(`^__Host-qpb=[A-Za-z0-9_-]{22};`)
+	if len(got) > 0 {
+		got[len(got)-1] = secret.ReplaceAllString(got[len(got)-1], "__Host-qpb=S;")
+	}
 	want := []string{
-		m + "plain=" + signed("/b", "plain", "1") + "; Path=/b; HttpOnly; Secure; SameSite=Lax",
-		m + "deep=" + signed("/b", "deep", "2") + "; Path=/b; Max-Age=60; HttpOnly; Secure; SameSite=Strict",
-		m + "gone=" + signed("/b", "gone", "") + "; Path=/b; Max-Age=0; HttpOnly; Secure; SameSite=Lax",
-		m + "lax=" + signed("/b", "lax", "3") + "; Path=/b; Expires=Wed, 21 Oct 2037 07:28:00 GMT; HttpOnly; Secure; SameSite=Lax",
-		m + "partitioned=" + signed("/b", "partitioned", "8") + "; Path=/b; HttpOnly; Secure; SameSite=Lax",
+		m + "plain=V.1; Path=/b; HttpOnly; Secure; SameSite=Lax",
+		m + "deep=V.2; Path=/b; Max-Age=60; HttpOnly; Secure; SameSite=Strict",
+		m + "gone=V.; Path=/b; Max-Age=0; HttpOnly; Secure; SameSite=Lax",
+		m + "lax=V.3; Path=/b; Max-Age=2592000; HttpOnly; Secure; SameSite=Lax",
+		m + "partitioned=V.8; Path=/b; HttpOnly; Secure; SameSite=Lax",
+		"__Host-qpb=S; Path=/; Max-Age=2592000; HttpOnly; Secure; SameSite=Lax",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("Set-Cookie:\n got %q\nwant %q", got, want)
 	}
 }
 
-// At most 16 cookies per answer.
+// At most 16 cookies per answer, and the browser secret.
 func TestCookiesPerAnswerAreCapped(t *testing.T) {
 	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
 		for i := range 40 {
 			w.Header().Add("Set-Cookie", "c"+strings.Repeat("x", i)+"=1")
 		}
 	})
-	if n := len(getB(t, srv, "/b/x", nil).Header.Values("Set-Cookie")); n != 16 {
-		t.Errorf("%d cookies passed, want 16", n)
+	if n := len(getB(t, srv, "/b/x", nil).Header.Values("Set-Cookie")); n != 17 {
+		t.Errorf("%d cookies passed, want 16 and the browser secret", n)
 	}
 }
 
@@ -358,22 +384,30 @@ func TestOnlyTheClaimsOwnCookiesReachTheService(t *testing.T) {
 		return string(body)
 	}
 	ok := func(name, value string) string { return m + name + "=" + signed("/b", name, value) }
+	qpb := "__Host-qpb=" + testBrowser
 	cases := []struct {
 		name  string
 		lines []string
 		want  string
 	}{
-		{"platform cookies", []string{"qits-session=REAL; qits-device=D"}, ""},
-		{"own among others", []string{"qits-session=REAL; " + ok("sid", "1") + "; " + other + "x=" + signed("/c", "x", "2") + "; sid=tossed; " + ok("tok", "q")}, "sid=1; tok=q"},
-		{"broken pairs", []string{"bad name=1; " + ok("sid", "1") + "; " + m + "=" + signed("/b", "", "e") + "; " + m + "v=" + signed("/b", "v", "a,b") + "; =x; " + ok("ok", "2")}, "sid=1; ok=2"},
-		{"two lines", []string{ok("a", "1"), "qits-session=REAL; " + ok("b", "2")}, "a=1; b=2"},
-		{"case of the marker", []string{strings.ToLower(m) + "sid=" + signed("/b", "sid", "1")}, ""},
-		{"forged MAC", []string{m + "sid=AAAAAAAAAAAAAAAAAAAAAA.1; " + m + "sid=1"}, ""},
-		{"value changed", []string{m + "sid=" + strings.TrimSuffix(signed("/b", "sid", "1"), "1") + "2"}, ""},
-		{"another claim's MAC", []string{m + "x=" + signed("/c", "x", "2")}, ""},
-		{"renamed", []string{m + "other=" + signed("/b", "sid", "1")}, ""},
-		{"Unicode space before the name", []string{"\u00a0" + ok("sid", "1") + ";\u3000" + ok("t", "2")}, ""},
-		{"tab and space", []string{" \t" + ok("sid", "1") + "\t;  " + ok("t", "2")}, "sid=1; t=2"},
+		{"platform cookies", []string{qpb + "; qits-session=REAL; qits-device=D"}, ""},
+		{"own among others", []string{qpb + "; qits-session=REAL; " + ok("sid", "1") + "; " + other + "x=" + signed("/c", "x", "2") + "; sid=tossed; " + ok("tok", "q")}, "sid=1; tok=q"},
+		{"broken pairs", []string{qpb + "; bad name=1; " + ok("sid", "1") + "; " + m + "=" + signed("/b", "", "e") + "; " + m + "v=" + signed("/b", "v", "a,b") + "; =x; " + ok("ok", "2")}, "sid=1; ok=2"},
+		{"two lines", []string{ok("a", "1"), qpb + "; qits-session=REAL; " + ok("b", "2")}, "a=1; b=2"},
+		{"no browser secret", []string{ok("sid", "1")}, ""},
+		{"another browser", []string{"__Host-qpb=BBBBBBBBBBBBBBBBBBBBBB; " + ok("sid", "1")}, ""},
+		{"a browser secret of another form", []string{"__Host-qpb=" + testBrowser + "x; " + ok("sid", "1")}, ""},
+		{"tossed first, own second", []string{qpb + "; " + m + "sid=" + signedAt(testKey, "/b", "sid", "evil", "BBBBBBBBBBBBBBBBBBBBBB", time.Now()) + "; " + ok("sid", "1")}, "sid=1"},
+		{"two that verify", []string{qpb + "; " + ok("sid", "1") + "; " + ok("sid", "2")}, "sid=1"},
+		{"older than the maximum age", []string{qpb + "; " + m + "sid=" + signedAt(testKey, "/b", "sid", "1", testBrowser, time.Now().Add(-CookieMaxAge-time.Hour))}, ""},
+		{"issued in the future", []string{qpb + "; " + m + "sid=" + signedAt(testKey, "/b", "sid", "1", testBrowser, time.Now().Add(time.Hour))}, ""},
+		{"case of the marker", []string{qpb + "; " + strings.ToLower(m) + "sid=" + signed("/b", "sid", "1")}, ""},
+		{"forged MAC", []string{qpb + "; " + m + "sid=0000000.AAAAAAAAAAAAAAAAAAAAAA.1; " + m + "sid=1"}, ""},
+		{"value changed", []string{qpb + "; " + m + "sid=" + strings.TrimSuffix(signed("/b", "sid", "1"), "1") + "2"}, ""},
+		{"another claim's MAC", []string{qpb + "; " + m + "x=" + signed("/c", "x", "2")}, ""},
+		{"renamed", []string{qpb + "; " + m + "other=" + signed("/b", "sid", "1")}, ""},
+		{"Unicode space before the name", []string{qpb + "; \u00a0" + ok("sid", "1") + ";\u3000" + ok("t", "2")}, ""},
+		{"tab and space", []string{qpb + "; \t" + ok("sid", "1") + "\t;  " + ok("t", "2")}, "sid=1; t=2"},
 	}
 	for _, c := range cases {
 		if got := ask(c.lines...); got != c.want {
@@ -381,19 +415,19 @@ func TestOnlyTheClaimsOwnCookiesReachTheService(t *testing.T) {
 		}
 	}
 	// Another key, as after a restart: nothing passes.
-	other2 := (&Handler{CookieKey: []byte("another key of thirty-two bytes!")}).cookieMAC("/b", "sid", "1")
-	if got := ask(m + "sid=" + other2 + ".1"); got != "" {
+	other2 := signedAt([]byte("another key of thirty-two bytes!"), "/b", "sid", "1", testBrowser, time.Now())
+	if got := ask(qpb + "; " + m + "sid=" + other2); got != "" {
 		t.Errorf("a cookie of another key reached the service as %q", got)
 	}
 	var many []string
 	for i := range 40 {
 		many = append(many, ok(fmt.Sprintf("c%d", i), strings.Repeat("v", 100)))
 	}
-	if got := ask(strings.Join(many, "; ")); strings.Count(got, "=") != 16 {
+	if got := ask(qpb + "; " + strings.Join(many, "; ")); strings.Count(got, "=") != 16 {
 		t.Errorf("%d cookies reached the service, want 16", strings.Count(got, "="))
 	}
 	big := ok("a", strings.Repeat("v", 4000)) + "; " + ok("b", strings.Repeat("v", 4000)) + "; " + ok("c", strings.Repeat("v", 4000)) + "; " + ok("d", "small")
-	if got := ask(big); len(got) > 8<<10 || !strings.HasPrefix(got, "a=") || !strings.HasSuffix(got, "; d=small") {
+	if got := ask(qpb + "; " + big); len(got) > 8<<10 || !strings.HasPrefix(got, "a=") || !strings.HasSuffix(got, "; d=small") {
 		t.Errorf("%d bytes of cookies reached the service (%.20q...), want at most 8 KiB with the small one", len(got), got)
 	}
 }
@@ -414,5 +448,64 @@ func TestEveryAnswerIsSandboxed(t *testing.T) {
 				t.Errorf("%s: the service's sandbox passed: %q", path, p)
 			}
 		}
+	}
+}
+
+// An answer to a browser that has its secret keeps it, and the claim
+// cookie it sets verifies with it.
+func TestAnAnswerKeepsTheBrowsersSecret(t *testing.T) {
+	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Set-Cookie", "sid=1")
+	})
+	res := getB(t, srv, "/b/x", http.Header{"Cookie": {"__Host-qpb=" + testBrowser}})
+	var claim, secret string
+	for _, c := range res.Cookies() {
+		switch c.Name {
+		case BrowserCookie:
+			secret = c.Value
+		case cookieMarker("/b") + "sid":
+			claim = c.Name + "=" + c.Value
+		}
+	}
+	if secret != testBrowser {
+		t.Errorf("the browser secret became %q", secret)
+	}
+	h := &Handler{CookieKeys: func() [][]byte { return [][]byte{testKey} }}
+	if got := h.requestCookies([]string{"__Host-qpb=" + testBrowser + "; " + claim}, "/b", time.Now()); got != "sid=1" {
+		t.Errorf("the cookie set does not verify: %q", got)
+	}
+}
+
+type fixedCert struct{ c *tls.Certificate }
+
+func (f *fixedCert) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) { return f.c, nil }
+
+// The MAC key comes from the public certificate's private key: the same
+// after a restart; after a renewal with a new key the key before still
+// verifies.
+func TestTheCookieKeyComesFromTheCertificate(t *testing.T) {
+	newKey := func() *tls.Certificate {
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &tls.Certificate{PrivateKey: k}
+	}
+	first := newKey()
+	src := &fixedCert{first}
+	a, b := KeysFromCertificate(src)(), KeysFromCertificate(src)()
+	if len(a) != 1 || !slices.Equal(a[0], b[0]) {
+		t.Fatalf("two starts derived %x and %x", a, b)
+	}
+	keys := KeysFromCertificate(src)
+	keys()
+	src.c = &tls.Certificate{PrivateKey: first.PrivateKey} // reloaded, same key
+	if k := keys(); len(k) != 1 {
+		t.Errorf("a reload with the same key gave %d keys", len(k))
+	}
+	src.c = newKey() // renewed with a new key
+	k := keys()
+	if len(k) != 2 || !slices.Equal(k[1], a[0]) || slices.Equal(k[0], a[0]) {
+		t.Errorf("after a renewal: %d keys, the old one second: %v", len(k), len(k) == 2 && slices.Equal(k[1], a[0]))
 	}
 }

@@ -115,6 +115,7 @@ func run(log *slog.Logger) error {
 	probes.AddReadiness("egress lock", egressWatch.Ready)
 
 	handler := &proxy.Handler{
+		CookieKeys: proxy.KeysFromCertificate(certs),
 		Registry:   registry,
 		Table:      func() *claims.Table { return cfg.Claims },
 		PublicHost: cfg.PublicHost,

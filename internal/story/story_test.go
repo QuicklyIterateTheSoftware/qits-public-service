@@ -629,7 +629,7 @@ func TestCookiesAreWrittenForThePrefix(t *testing.T) {
 		got = append(got, ck.Name+" "+ck.Path+" "+ck.Domain)
 	}
 	m, p := "__Secure-qp73d45d7dde67-", "/onboarding/api/redeem" // the claim's marker: SHA-256 of the prefix
-	if strings.Join(got, ",") != m+"inside "+p+" ,"+m+"root "+p+" ,"+m+"domain "+p+" " {
+	if strings.Join(got, ",") != m+"inside "+p+" ,"+m+"root "+p+" ,"+m+"domain "+p+" ,__Host-qpb / " {
 		t.Errorf("cookies: %q", got)
 	}
 	if csp := res.Header.Values("Content-Security-Policy"); len(csp) != 2 {

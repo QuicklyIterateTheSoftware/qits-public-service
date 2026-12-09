@@ -216,13 +216,9 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   Added: `X-Forwarded-Proto: https`, `X-Forwarded-Host: <QITS_PUBLIC_HOST>`,
   `X-Qits-Public-Prefix: <prefix>`, `Forwarded: for="_hidden";proto=https`: the client's
   address is not passed on.
-- `Cookie` is built anew: only the cookies qits-public set for this claim (see `Set-Cookie`
-  below), as `<name>=<value>`; at most 16 and 8 KiB (the rest is dropped, the request still goes).
-  A cookie passes only if its raw name starts with the claim's marker and its MAC holds (pairs are
-  split at `;` and trimmed of SP and HTAB only, as a browser does). So every other cookie stays
-  behind, whatever its name: the platform's login session (`qits-session`, `qits-device`, set by
-  qits-idp for the whole domain), another claim's cookies, and a cookie another host of the domain
-  planted under the claim's marker name (checked in Chrome).
+- `Cookie` is built anew: only the claim cookies qits-public set for this claim in this browser
+  (see "Cookies" below), as `<name>=<value>`, at most one per name, at most 16 and 8 KiB (the rest
+  is dropped, the request still goes). Every other cookie stays behind, whatever its name.
 - qits-public never passes a service's header line on. It parses each value and writes a new line
   from what it parsed, for the allowlist below only; every other header is dropped. (A browser
   parses more leniently than Go, so a line Go reads as harmless can mean more to a browser.)
@@ -250,18 +246,9 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
     `Reporting-Endpoints`, `NEL`, `Report-To`, every `Sec-*`, `Service-Worker-Allowed`,
     `Permissions-Policy`, `X-Frame-Options`, `Content-Security-Policy-Report-Only`, `Accept-CH`,
     and trailers. A value with a byte outside visible ASCII is dropped; at most 16 lines per header.
-- `Set-Cookie` is written anew: `__Secure-qp<12 hex digits of the prefix's SHA-256>-<name>=<MAC>.<value>;
-  Path=<prefix>; HttpOnly; Secure; SameSite=Lax` (or `Strict` if the service said so), with the
-  parsed `Max-Age` and `Expires`. The service cannot choose the name's start, the Path or a Domain;
-  it sees the cookie under its own name and value again. The MAC (HMAC-SHA-256, 16 bytes) covers the
-  claim, the name and the value, with a random key held in memory only: no other host can make a
-  cookie that passes, and no claim can make one for another. A qits-public restart makes a new key,
-  so services see their cookies again only once they set them anew. `Path=<prefix>`: one claim's
-  cookies are never sent with another's requests, so a claim that floods the browser with cookies
-  breaks only its own paths (past 16 KiB of request headers the server answers 431 before
-  qits-public can drop anything). Refused: a line with anything Go leaves unparsed, a name or value
-  outside RFC 6265's grammar, a quoted value, `SameSite=None`, the `__Host-` and `__Secure-` names,
-  a cookie of more than 4 KiB; at most 16 cookies per answer.
+- `Set-Cookie` is written anew, see "Cookies" below. Refused: a line with anything Go leaves
+  unparsed, a name or value outside RFC 6265's grammar, a quoted value, `SameSite=None`, the
+  `__Host-` and `__Secure-` names, a cookie of more than 4 KiB; at most 16 cookies per answer.
 - A service worker's scope stays inside the prefix: `Service-Worker-Allowed` is never sent, and a
   service worker script (the browser's `Service-Worker: script` request) at the prefix itself
   answers 403, since the directory of `/b` is `/`. (Under the sandbox below a page cannot register
@@ -277,6 +264,41 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   without a count. Nothing is kept per name a service chose.
 - No protocol upgrades: the `Upgrade` header never reaches a service, and a service that answers
   101 anyway gets a 502. Server-sent events pass (see "What works end to end").
+
+## Cookies
+
+Every claimant shares the public host, and any other host of the domain (a private host, the idp)
+can plant a cookie of any name for it with `Domain=<domain>`. So a cookie never passes because of
+its name.
+
+- **The browser secret.** qits-public sets one cookie of its own: `__Host-qpb=<128 random bits>;
+  Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=30 days`, with every answer that sets a claim
+  cookie (the same value again when the request had one). A browser takes a `__Host-` cookie only
+  from this host itself, so no other host can set or replace it (checked in Chrome). It is never
+  forwarded to a service.
+- **A claim cookie.** A service's `name=value` is written as
+  `__Secure-qp<12 hex digits of the prefix's SHA-256>-<name>=<issued>.<MAC>.<value>;
+  Path=<prefix>; HttpOnly; Secure; SameSite=Lax` (or `Strict`), with the service's `Max-Age` or
+  `Expires`, cut to 30 days. `Path=<prefix>`: one claim's cookies never go with another's
+  requests, so a claim that floods the browser with cookies breaks only its own paths (past 16 KiB
+  of request headers the server answers 431 before qits-public can drop anything).
+- **The MAC** (HMAC-SHA-256, 16 bytes) covers the claim, the name, the value, the browser secret
+  and the issue time. A request's claim cookie is forwarded only when the browser secret is
+  present, the MAC holds with it, and the cookie is at most 30 days old.
+- **What this gives a service:** a cookie it receives was set by qits-public for this claim, in
+  this browser, within 30 days, with this value. A cookie another host planted, one copied from
+  another browser (the attacker's own valid one), another claim's, or one of another name does
+  not pass. Among cookies of one name only one that verifies passes.
+- **The key** is derived from the private key of the public certificate (an HMAC over it), so it
+  is the same after a restart: users stay signed in across a qits-public release. When the
+  certificate is renewed with a new key, the key before keeps verifying until the process ends;
+  after the next restart cookies made with it no longer pass, and services see none until they
+  set them anew. So does deleting `__Host-qpb` in the browser.
+- **Limits:** the guarantee holds against other hosts of the domain and other claimants, not
+  against the browser's own user, who can copy cookies between their own browsers. A holder of the
+  certificate's private key can make cookies that pass (today the wildcard certificate, which the
+  edge holds too). Code running in qits-public could too, as
+  it could read every request anyway.
 
 ## What works end to end
 
@@ -452,12 +474,9 @@ So public pages are forms and plain scripts:
   typed address) carries them. State a form needs goes into the form.
 - No popups, no downloads started from a page (no `allow-downloads`), no service workers.
 
-What stays: a script on another host of the domain (a private host, not a claimant's page) can
-still plant cookies for the public host. A planted cookie without a valid MAC never reaches a
-service. But one this qits-public task issued, for example the attacker's own session at a claim,
-passes when planted in a victim's browser (session fixation), since the MAC binds claim, name and
-value, not the browser; the planted one may also come first among cookies of one name. A service
-that keeps sessions in cookies should renew the session at login.
+What stays: another host of the domain can still plant cookies and send requests to the public
+host; a planted claim cookie does not pass (see "Cookies"). A visitor's own cookies of other hosts
+(the platform session among them) still travel to the public host, where qits-public drops them.
 
 The class goes away only with a registrable domain of its own for the public host, which shares
 no site and no cookie scope with the platform. That is an owner decision, recorded on qits-3262.

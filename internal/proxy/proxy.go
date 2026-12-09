@@ -38,10 +38,13 @@ type Handler struct {
 	// PublicHost is the forwarded Host and X-Forwarded-Host:
 	// public.qits.<domain>.
 	PublicHost string
-	// CookieKey is the key of the cookies' MAC (see cookies); nil makes a
-	// random one at the first use. Tests set it.
-	CookieKey []byte
-	keyOnce   sync.Once
+	// CookieKeys are the keys of the claim cookies' MAC (cookies.go): the
+	// first signs, every one verifies. main derives them from the public
+	// certificate's key (KeysFromCertificate); nil makes one random key
+	// at the first use (tests).
+	CookieKeys func() [][]byte
+	keyOnce    sync.Once
+	randomKey  []byte
 	// Started is when this task started; HoldWindow after it, a request for
 	// a granted prefix with no session yet waits up to HoldMax for one.
 	Started    time.Time
@@ -375,7 +378,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 			pr.Out.Host = h.PublicHost
 			strip(pr.Out.Header)
 			// Only the claim's own cookies, renamed back (requestCookies).
-			if c := h.requestCookies(pr.In.Header.Values("Cookie"), prefix); c != "" {
+			if c := h.requestCookies(pr.In.Header.Values("Cookie"), prefix, time.Now()); c != "" {
 				pr.Out.Header["Cookie"] = []string{c}
 			} else {
 				pr.Out.Header.Del("Cookie")
@@ -425,7 +428,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 		},
 	}
 	rp.ServeHTTP(&answerWriter{ResponseWriter: w, h: h, sess: sess,
-		a: answer{prefix: prefix, reqURL: r.URL, publicHost: h.PublicHost}}, r)
+		a: answer{prefix: prefix, reqURL: r.URL, publicHost: h.PublicHost, browser: browserSecret(r.Header.Values("Cookie"))}}, r)
 }
 
 // errUpgrade ends an answer that switches protocols although the request
