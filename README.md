@@ -143,8 +143,12 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   send its certificate within 3 s of its ClientHello (`QITS_PUBLIC_CERT_TIMEOUT`); one whose
   certificate finds every slot in use waits up to 5 s for one (`QITS_PUBLIC_SLOT_WAIT`), then ends
   and its client dials again. At most 512 registrations wait for their certificate at once
-  (`QITS_PUBLIC_MAX_PENDING`, default 512); past that the oldest is closed, never the new one. A flood delays a
-  valid registration; it never locks it out. A failure counts only for a certificate that was
+  (`QITS_PUBLIC_MAX_PENDING`, default 512); past that the oldest is closed, never the new one. One
+  source may hold at most 64 of them (`QITS_PUBLIC_MAX_PENDING_PER_SOURCE`; an IPv4 address or an
+  IPv6 /64, twice per /56, four times per /48); past it that source's own oldest is closed, so a
+  flood from one address cuts only its own (measured: 20 of 20 registrations of a far service went
+  through while one address sent 6000 registration ClientHellos per second; 0 of 20 before). A
+  flood delays a valid registration; it never locks it out. A failure counts only for a certificate that was
   checked; a stalled, shed or busy registration is counted apart, as no failure.
 - The log lines of failed registration handshakes are limited per source address: 20, then one more
   every 3 s (`QITS_PUBLIC_HANDSHAKE_FAILURE_BURST`, `QITS_PUBLIC_HANDSHAKE_FAILURE_REFILL`), at most
@@ -286,7 +290,13 @@ worst case fits it:
 - TLS handshakes at once: 256; past it one is closed, never the new one: the oldest that has not
   sent its whole ClientHello, else the oldest that has. So a flood of empty connections does not cut
   running handshakes, and stalled handshakes (each ends 10 s after its accept) lock out no new
-  client. A new connection must send its first byte within 2 s.
+  client. A new connection must send its first byte within 2 s. One source may run at most 16
+  handshakes (`QITS_PUBLIC_MAX_HANDSHAKES_PER_SOURCE`; an IPv4 address or an IPv6 /64, twice per
+  /56, four times per /48); past it that source's own oldest is closed (logged `shed`,
+  `too-many-handshakes-from-source`). So one address sending ClientHellos fast cuts only its own
+  handshakes (measured: 20 of 20 handshakes of another client with 30 ms per read at 6000
+  ClientHellos per second; 12 of 20 before). The cap of all stays as a backstop against many
+  sources.
 - A client may send at most 16 KiB of ClientHello and then 16 KiB more until its handshake ends (a
   registration's certificate is one leaf of about 1 KiB). Past that the connection is closed at once
   (logged `refused`, `handshake-too-large`, at most once per 10 s; counted `handshakesTooLarge`).
@@ -404,6 +414,8 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_PUBLIC_CERT_TIMEOUT` | `3s`, at most `30s` | From a registration's ClientHello to its certificate, and again for the rest of its handshake. |
 | `QITS_PUBLIC_MAX_PENDING` | `512`, at most `4096` | Registrations waiting for their certificate; past it the oldest is closed. |
 | `QITS_PUBLIC_MAX_HANDSHAKES` | `256`, at most `4096` | TLS handshakes at once; past it the oldest is closed. |
+| `QITS_PUBLIC_MAX_HANDSHAKES_PER_SOURCE` | `16`, at most a sixteenth of `QITS_PUBLIC_MAX_HANDSHAKES` | TLS handshakes of one IPv4 address or IPv6 /64 (twice per /56, four times per /48); past it that source's own oldest is closed. |
+| `QITS_PUBLIC_MAX_PENDING_PER_SOURCE` | `64`, at most an eighth of `QITS_PUBLIC_MAX_PENDING` | Registrations of one source waiting for their certificate (scopes as above); past it that source's own oldest is closed. |
 | `QITS_PUBLIC_MAX_CONNECTIONS` | `256`, at most `4096` | Public connections after their handshake; past it the one idle the longest is closed, or the new one when none is idle. |
 | `QITS_PUBLIC_MAX_REQUESTS` | `64`, at most `1024` | Public requests forwarded at once; past it a request waits up to 2 s, then 503. |
 | `QITS_PUBLIC_MAX_REQUESTS_PER_SESSION` | `16`, at most `16` | Forwarded requests on one claiming session; past it 503. Not above the cap per application. At most 16: a session holds up to twice its requests in streams of 256 KiB, and the Go client library holds at most 8 MiB (32 windows) of unread data per session. |

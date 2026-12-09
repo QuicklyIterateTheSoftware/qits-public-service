@@ -292,6 +292,9 @@ func startLimited(t *testing.T, maxRegistering int, tune ...func(*server.Front))
 		MaxClientValidity: 24*time.Hour + 10*time.Minute,
 		LogLimiter:        &server.Limiter{Burst: 3, Refill: time.Hour},
 		MaxRegistering:    maxRegistering, HandshakeTimeout: 5 * time.Second,
+		// Every test client dials from 127.0.0.1: the per-source caps
+		// would act first. flood_test sets them to the defaults.
+		MaxHandshakesPerSource: 4096, MaxPendingPerSource: 4096,
 		Stats: e.counts, Log: slog.New(slog.NewJSONHandler(e.logged, nil))}
 	for _, f := range tune {
 		f(e.front)
@@ -403,7 +406,10 @@ func totals(e *limitedEnv, want func(stats.Summary) bool) stats.Summary {
 // registration passes at once, well inside the certificate deadline, and the
 // stalled ones are closed when their deadline ends, counted as stalled.
 func TestStalledHellosHoldNoVerificationSlot(t *testing.T) {
-	e := startLimited(t, 64, func(f *server.Front) { f.CertTimeout = 500 * time.Millisecond })
+	// All from one address: the per-source cap is not what this test is about.
+	e := startLimited(t, 64, func(f *server.Front) {
+		f.CertTimeout, f.MaxPendingPerSource, f.MaxHandshakesPerSource = 500*time.Millisecond, 512, 256
+	})
 	stall(t, e, 100)
 	time.Sleep(100 * time.Millisecond)
 	began := time.Now()

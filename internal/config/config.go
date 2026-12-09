@@ -91,6 +91,14 @@ type Config struct {
 	// MaxConnectionsPerSource caps the public connections of one client
 	// address (QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE, default 32).
 	MaxConnectionsPerSource int
+	// MaxHandshakesPerSource and MaxPendingPerSource cap the running TLS
+	// handshakes and the registrations waiting for their certificate of one
+	// source (an IPv4 address or IPv6 /64; twice per /56, four times per
+	// /48); past them that source's own oldest is closed
+	// (QITS_PUBLIC_MAX_HANDSHAKES_PER_SOURCE, default 16;
+	// QITS_PUBLIC_MAX_PENDING_PER_SOURCE, default 64).
+	MaxHandshakesPerSource int
+	MaxPendingPerSource    int
 	// MaxRequests caps the public requests forwarded at once, and
 	// MaxRequestsPerSession those on one claiming session; past a cap a
 	// request answers 503 (QITS_PUBLIC_MAX_REQUESTS, default 64;
@@ -227,6 +235,14 @@ func Load() (Config, error) {
 		return c, err
 	}
 	if c.MaxConnections, err = positiveAtMost("QITS_PUBLIC_MAX_CONNECTIONS", 256, 4096); err != nil {
+		return c, err
+	}
+	// A /48 holds four times the per-source cap: so it holds at most a
+	// quarter of all handshakes and half of all waiting registrations.
+	if c.MaxHandshakesPerSource, err = positiveAtMost("QITS_PUBLIC_MAX_HANDSHAKES_PER_SOURCE", 16, max(c.MaxHandshakes/16, 1)); err != nil {
+		return c, err
+	}
+	if c.MaxPendingPerSource, err = positiveAtMost("QITS_PUBLIC_MAX_PENDING_PER_SOURCE", 64, max(c.MaxPending/8, 1)); err != nil {
 		return c, err
 	}
 	if c.MaxRequests, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS", 64, 1024); err != nil {

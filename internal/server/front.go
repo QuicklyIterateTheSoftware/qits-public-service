@@ -78,6 +78,16 @@ type Front struct {
 	// flood of stalled handshakes (each ends at HandshakeTimeout anyway)
 	// delays the others but locks none out.
 	MaxHandshakes int
+	// MaxHandshakesPerSource caps the running public handshakes of one
+	// source (default 16): an IPv4 address, or an IPv6 /64, with twice as
+	// many per /56 and four times per /48. Past it that source's own oldest
+	// handshake is closed, so one address sending ClientHellos fast cuts
+	// only its own. MaxHandshakes stays as the backstop for many sources.
+	MaxHandshakesPerSource int
+	// MaxPendingPerSource caps one source's registrations waiting for their
+	// certificate (default 64; /56 and /48 as above). Past it that source's
+	// own oldest is closed.
+	MaxPendingPerSource int
 	// MaxConns caps the public connections after their handshake (default
 	// 256), MaxConnsPerSource those from one source address (default 32).
 	// Past a cap the connection idle the longest is closed; when none is
@@ -96,9 +106,11 @@ type Front struct {
 	closing     bool
 	registering chan struct{}
 	pending     *list.List
-	silent      *list.List         // handshakes before their whole ClientHello
-	handshaking *list.List         // public handshakes after it
-	conns       map[net.Conn]*conn // public connections after their handshake
+	silent      *list.List            // handshakes before their whole ClientHello
+	handshaking *list.List            // public handshakes after it
+	hsSources   map[string]*list.List // the handshakes of silent and handshaking, per source key, oldest first
+	pdSources   map[string]*list.List // the registrations of pending, per source key, oldest first
+	conns       map[net.Conn]*conn    // public connections after their handshake
 	perSource   map[string]int
 	warned      map[string]time.Time
 	hold        func() // tests: runs inside a verification slot
@@ -121,18 +133,34 @@ func (f *Front) warn(key, msg string, args ...any) {
 }
 
 // enter counts r among the running handshakes, as one that has not sent its
-// ClientHello; past MaxHandshakes one is closed (see MaxHandshakes).
+// ClientHello. Past MaxHandshakesPerSource the source's own oldest is
+// closed, then past MaxHandshakes one of all (see MaxHandshakes).
 func (f *Front) enter(r *registration) {
 	f.mu.Lock()
 	if f.handshaking == nil {
-		f.handshaking, f.silent = list.New(), list.New()
+		f.handshaking, f.silent, f.hsSources = list.New(), list.New(), map[string]*list.List{}
 	}
 	r.handshake, r.in = f.silent.PushBack(r), f.silent
+	r.hsEls = pushSources(f.hsSources, r.keys, r)
 	max := f.MaxHandshakes
 	if max <= 0 {
 		max = 256
 	}
+	perSource := f.MaxHandshakesPerSource
+	if perSource <= 0 {
+		perSource = 16
+	}
 	var shed []*registration
+	ownShed := 0
+	for {
+		old := oldestOver(f.hsSources, r.keys, perSource, r)
+		if old == nil {
+			break
+		}
+		f.dropHandshakeLocked(old)
+		shed = append(shed, old)
+		ownShed++
+	}
 	for f.silent.Len()+f.handshaking.Len() > max {
 		// Never the connection just added: an attacker holding max
 		// stalled handshakes would lock out every new client.
@@ -143,8 +171,8 @@ func (f *Front) enter(r *registration) {
 		if from.Len() == 0 {
 			break
 		}
-		old := from.Remove(from.Front()).(*registration)
-		old.handshake, old.in, old.shed = nil, nil, true
+		old := from.Front().Value.(*registration)
+		f.dropHandshakeLocked(old)
 		shed = append(shed, old)
 	}
 	running := f.silent.Len() + f.handshaking.Len()
@@ -153,10 +181,86 @@ func (f *Front) enter(r *registration) {
 		f.Stats.PublicHandshakeShed()
 		_ = old.raw.Close()
 	}
-	if len(shed) > 0 {
+	if ownShed > 0 {
+		f.warn("handshakes-source", "too many TLS handshakes from one source; closed its oldest", "event", "shed",
+			"reason", "too-many-handshakes-from-source", "handshakes", running, "maxPerSource", perSource)
+	}
+	if len(shed) > ownShed {
 		f.warn("handshakes", "too many TLS handshakes at once; closed the oldest", "event", "shed",
 			"handshakes", running, "max", max)
 	}
+}
+
+// dropHandshakeLocked takes old out of the running handshakes as shed. The
+// caller holds mu.
+func (f *Front) dropHandshakeLocked(old *registration) {
+	old.in.Remove(old.handshake)
+	removeSources(f.hsSources, old.keys, old.hsEls)
+	old.handshake, old.in, old.hsEls, old.shed = nil, nil, nil, true
+}
+
+// sourceKeys are the per-source keys of addr: an IPv4 address alone, an
+// IPv6 address's /64, /56 and /48. None when sources are shared (tests).
+func (f *Front) sourceKeys(addr string) []string {
+	if f.SharedSources {
+		return nil
+	}
+	ip, err := netip.ParseAddr(addr)
+	if err != nil {
+		return []string{addr}
+	}
+	if ip = ip.Unmap(); ip.Is4() {
+		return []string{ip.String()}
+	}
+	keys := make([]string, 0, 3)
+	for _, bits := range []int{64, 56, 48} {
+		p, _ := ip.Prefix(bits)
+		keys = append(keys, p.String())
+	}
+	return keys
+}
+
+// pushSources adds r at the end of each of its keys' lists.
+func pushSources(m map[string]*list.List, keys []string, r *registration) []*list.Element {
+	els := make([]*list.Element, len(keys))
+	for i, k := range keys {
+		l := m[k]
+		if l == nil {
+			l = list.New()
+			m[k] = l
+		}
+		els[i] = l.PushBack(r)
+	}
+	return els
+}
+
+func removeSources(m map[string]*list.List, keys []string, els []*list.Element) {
+	for i, el := range els {
+		if l := m[keys[i]]; l != nil {
+			l.Remove(el)
+			if l.Len() == 0 {
+				delete(m, keys[i])
+			}
+		}
+	}
+}
+
+// oldestOver is the oldest entry other than r of the first of keys that
+// holds more than its cap (perSource for the first key, then twice, four
+// times), or nil.
+func oldestOver(m map[string]*list.List, keys []string, perSource int, r *registration) *registration {
+	for i, k := range keys {
+		l := m[k]
+		if l == nil || l.Len() <= perSource<<i {
+			continue
+		}
+		for el := l.Front(); el != nil; el = el.Next() {
+			if old := el.Value.(*registration); old != r {
+				return old
+			}
+		}
+	}
+	return nil
 }
 
 // leave takes r out of the running handshakes.
@@ -165,7 +269,8 @@ func (f *Front) leave(r *registration) {
 	defer f.mu.Unlock()
 	if r.handshake != nil {
 		r.in.Remove(r.handshake)
-		r.handshake, r.in = nil, nil
+		removeSources(f.hsSources, r.keys, r.hsEls)
+		r.handshake, r.in, r.hsEls = nil, nil, nil
 	}
 }
 
@@ -412,37 +517,69 @@ func orDefault(d, def time.Duration) time.Duration {
 type registration struct {
 	raw       net.Conn
 	limit     *handshakeConn
-	handshake *list.Element // in f.silent or f.handshaking until it is known as a registration, or done
-	in        *list.List    // the list handshake is in
-	pending   *list.Element // in f.pending until the certificate arrives
-	started   bool          // the client asked for the registration protocol
-	arrived   bool          // its certificate arrived
-	shed      bool          // closed to make room for a newer one
+	keys      []string        // its source keys (sourceKeys)
+	hsEls     []*list.Element // in f.hsSources, beside handshake
+	pdEls     []*list.Element // in f.pdSources, beside pending
+	handshake *list.Element   // in f.silent or f.handshaking until it is known as a registration, or done
+	in        *list.List      // the list handshake is in
+	pending   *list.Element   // in f.pending until the certificate arrives
+	started   bool            // the client asked for the registration protocol
+	arrived   bool            // its certificate arrived
+	shed      bool            // closed to make room for a newer one
 }
 
-// await puts r among the registrations waiting for a certificate; past
-// MaxPending the oldest is closed.
+// await puts r among the registrations waiting for a certificate. Past
+// MaxPendingPerSource the source's own oldest is closed, then past
+// MaxPending the oldest of all.
 func (f *Front) await(r *registration) {
 	f.mu.Lock()
 	if f.pending == nil {
-		f.pending = list.New()
+		f.pending, f.pdSources = list.New(), map[string]*list.List{}
 	}
 	r.pending = f.pending.PushBack(r)
+	r.pdEls = pushSources(f.pdSources, r.keys, r)
 	max := f.MaxPending
 	if max <= 0 {
 		max = 512
 	}
+	perSource := f.MaxPendingPerSource
+	if perSource <= 0 {
+		perSource = 64
+	}
 	var shed []*registration
+	ownShed := 0
+	for {
+		old := oldestOver(f.pdSources, r.keys, perSource, r)
+		if old == nil {
+			break
+		}
+		f.dropPendingLocked(old)
+		shed = append(shed, old)
+		ownShed++
+	}
 	for f.pending.Len() > max {
-		old := f.pending.Remove(f.pending.Front()).(*registration)
-		old.pending, old.shed = nil, true
+		old := f.pending.Front().Value.(*registration)
+		f.dropPendingLocked(old)
 		shed = append(shed, old)
 	}
+	waiting := f.pending.Len()
 	f.mu.Unlock()
 	for _, old := range shed {
 		f.Stats.HandshakeShed()
 		_ = old.raw.Close()
 	}
+	if ownShed > 0 {
+		f.warn("pending-source", "too many registrations from one source wait for their certificate; closed its oldest", "event", "shed",
+			"reason", "too-many-registrations-from-source", "waiting", waiting, "maxPerSource", perSource)
+	}
+}
+
+// dropPendingLocked takes old out of the waiting registrations as shed.
+// The caller holds mu.
+func (f *Front) dropPendingLocked(old *registration) {
+	f.pending.Remove(old.pending)
+	removeSources(f.pdSources, old.keys, old.pdEls)
+	old.pending, old.pdEls, old.shed = nil, nil, true
 }
 
 // settle takes r out of the waiting registrations.
@@ -451,7 +588,8 @@ func (f *Front) settle(r *registration) {
 	defer f.mu.Unlock()
 	if r.pending != nil {
 		f.pending.Remove(r.pending)
-		r.pending = nil
+		removeSources(f.pdSources, r.keys, r.pdEls)
+		r.pending, r.pdEls = nil, nil
 	}
 }
 
@@ -598,7 +736,7 @@ func (f *Front) handle(accepted net.Conn, public *chanListener) {
 	end := time.Now().Add(orDefault(f.HandshakeTimeout, 10*time.Second))
 	_ = raw.SetDeadline(time.Now().Add(min(orDefault(f.FirstByteTimeout, 2*time.Second), time.Until(end))))
 	limit := &handshakeConn{Conn: raw, left: MaxClientHello, onFirst: func() { _ = raw.SetDeadline(end) }}
-	r := &registration{raw: raw, limit: limit}
+	r := &registration{raw: raw, limit: limit, keys: f.sourceKeys(addr)}
 	f.enter(r)
 	tc := tls.Server(limit, f.TLSConfig(r))
 	err := tc.HandshakeContext(context.Background())

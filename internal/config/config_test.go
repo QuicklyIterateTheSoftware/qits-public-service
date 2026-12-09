@@ -20,7 +20,8 @@ func setAll(t *testing.T, anchors string) {
 		"QITS_PUBLIC_FIRST_CLAIM_TIMEOUT", "QITS_PUBLIC_MAX_SESSIONS", "QITS_PUBLIC_MAX_SESSIONS_PER_PRINCIPAL",
 		"QITS_PUBLIC_MAX_HANDSHAKES", "QITS_PUBLIC_MAX_CONNECTIONS", "QITS_PUBLIC_MAX_REQUESTS", "QITS_PUBLIC_MAX_REQUESTS_PER_SESSION", "QITS_PUBLIC_MAX_REQUESTS_PER_PRINCIPAL",
 		"QITS_PUBLIC_BODY_TIMEOUT", "QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", "QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE",
-		"QITS_PUBLIC_MAX_REQUEST_DURATION", "QITS_PUBLIC_MIN_TRANSFER_RATE"} {
+		"QITS_PUBLIC_MAX_REQUEST_DURATION", "QITS_PUBLIC_MIN_TRANSFER_RATE",
+		"QITS_PUBLIC_MAX_HANDSHAKES_PER_SOURCE", "QITS_PUBLIC_MAX_PENDING_PER_SOURCE"} {
 		t.Setenv(name, "")
 	}
 	// Removed: set at all, even empty, it stops the start.
@@ -46,7 +47,8 @@ func TestDefaults(t *testing.T) {
 		c.MaxHandshakes != 256 || c.MaxConnections != 256 || c.MaxRequests != 64 || c.MaxRequestsPerSession != 16 || c.MaxRequestsPerPrincipal != 32 ||
 		c.BodyTimeout != 30*time.Second || c.MaxConnectionsPerSource != 32 || c.MaxRequestsPerSource != 8 ||
 		c.MaxRequestDuration != 5*time.Minute || c.MinTransferRate != 1024 ||
-		c.FirstClaimTimeout != 10*time.Second || c.MaxSessions != 128 || c.MaxSessionsPerPrincipal != 16 {
+		c.FirstClaimTimeout != 10*time.Second || c.MaxSessions != 128 || c.MaxSessionsPerPrincipal != 16 ||
+		c.MaxHandshakesPerSource != 16 || c.MaxPendingPerSource != 64 {
 		t.Fatalf("defaults: %+v", c)
 	}
 	if c.Claims.Holder("/onboarding/api/redeem") != "application:qits-onboarding-service" || c.Anchors == nil {
@@ -98,6 +100,10 @@ func TestMissingConfigurationStopsTheStart(t *testing.T) {
 		"no per-source connection cap":          func() { t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", "0") },
 		"a huge per-source connection cap":      func() { t.Setenv("QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", "5000") },
 		"no per-source request cap":             func() { t.Setenv("QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE", "-1") },
+		"no per-source handshake cap":           func() { t.Setenv("QITS_PUBLIC_MAX_HANDSHAKES_PER_SOURCE", "0") },
+		"a /48 holding over a quarter":          func() { t.Setenv("QITS_PUBLIC_MAX_HANDSHAKES_PER_SOURCE", "17") },
+		"no per-source pending cap":             func() { t.Setenv("QITS_PUBLIC_MAX_PENDING_PER_SOURCE", "0") },
+		"a /48 holding over half the pending":   func() { t.Setenv("QITS_PUBLIC_MAX_PENDING_PER_SOURCE", "65") },
 		"no request duration":                   func() { t.Setenv("QITS_PUBLIC_MAX_REQUEST_DURATION", "0s") },
 		"a day's request duration":              func() { t.Setenv("QITS_PUBLIC_MAX_REQUEST_DURATION", "24h") },
 		"no transfer rate":                      func() { t.Setenv("QITS_PUBLIC_MIN_TRANSFER_RATE", "0") },

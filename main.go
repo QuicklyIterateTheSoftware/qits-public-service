@@ -139,17 +139,19 @@ func run(log *slog.Logger) error {
 	public := server.Public(cfg.PublicAddr, handler, certs)
 	front := &server.Front{
 		Certs: certs, Anchors: cfg.Anchors, RegisterALPN: register.ALPN, Register: reg.ServeConn,
-		MaxClientValidity: cfg.MaxClientValidity,
-		LogLimiter:        &server.Limiter{Burst: cfg.FailureBurst, Refill: cfg.FailureRefill},
-		MaxRegistering:    cfg.MaxRegistering,
-		SlotWait:          cfg.SlotWait,
-		CertTimeout:       cfg.CertTimeout,
-		MaxPending:        cfg.MaxPending,
-		HandshakeTimeout:  cfg.HandshakeTimeout,
-		MaxHandshakes:     cfg.MaxHandshakes,
-		MaxConns:          cfg.MaxConnections,
-		MaxConnsPerSource: cfg.MaxConnectionsPerSource,
-		Stats:             counts, Log: log,
+		MaxClientValidity:      cfg.MaxClientValidity,
+		LogLimiter:             &server.Limiter{Burst: cfg.FailureBurst, Refill: cfg.FailureRefill},
+		MaxRegistering:         cfg.MaxRegistering,
+		SlotWait:               cfg.SlotWait,
+		CertTimeout:            cfg.CertTimeout,
+		MaxPending:             cfg.MaxPending,
+		HandshakeTimeout:       cfg.HandshakeTimeout,
+		MaxHandshakes:          cfg.MaxHandshakes,
+		MaxConns:               cfg.MaxConnections,
+		MaxConnsPerSource:      cfg.MaxConnectionsPerSource,
+		MaxHandshakesPerSource: cfg.MaxHandshakesPerSource,
+		MaxPendingPerSource:    cfg.MaxPendingPerSource,
+		Stats:                  counts, Log: log,
 	}
 	publicLn, err := net.Listen("tcp", cfg.PublicAddr)
 	if err != nil {
