@@ -123,10 +123,10 @@ func TestARegistrationStalledAfterItsCertificateStaysCounted(t *testing.T) {
 	if ok < 9 {
 		t.Errorf("honest registrations from another address %d of 10", ok)
 	}
-	// At most MaxPending waiting, MaxPending/4 certified and
+	// At most MaxPending waiting, MaxPending/2 certified and
 	// MaxHandshakes running, each one goroutine, and some slack.
-	if goroutines > 512+128+256+100 {
-		t.Errorf("%d goroutines more, want at most %d", goroutines, 512+128+256+100)
+	if goroutines > 512+256+256+100 {
+		t.Errorf("%d goroutines more, want at most %d", goroutines, 512+256+256+100)
 	}
 	if grew > 80 {
 		t.Errorf("heap in use grew %d MiB", grew)

@@ -100,10 +100,12 @@ func TestTheGlobalCapShedsTheOldestWhenEverySourceHoldsOne(t *testing.T) {
 }
 
 // Review note on finding 1: a registration whose certificate arrived is
-// in its own bounded set. Past its caps only one whose check returned
-// waitProtected ago is closed for room, else the newcomer is refused.
+// in its own bounded set (half of MaxPending, half of MaxPendingPerSource
+// per source), which waiting registrations never close. At the per-source
+// cap a source evicts only its own: half its places are a reserve kept
+// checkedGrace after the check, in the rest the oldest goes.
 func TestTheCertifiedSetIsBounded(t *testing.T) {
-	f := &Front{MaxPendingPerSource: 8, MaxPending: 32} // certified: 4 per source, 8 in all
+	f := &Front{MaxPendingPerSource: 8, MaxPending: 16} // certified: 4 per source, 8 in all
 	add := func(addr string) (*registration, bool) {
 		a, _ := net.Pipe()
 		r := &registration{keys: f.sourceKeys(addr), raw: a}
@@ -118,42 +120,39 @@ func TestTheCertifiedSetIsBounded(t *testing.T) {
 		}
 		own = append(own, r)
 	}
-	// All four are fresh: a fifth of the source is refused.
-	if _, ok := add("192.0.2.1"); ok {
-		t.Error("past the per-source cap with no stale one, the newcomer was let in")
+	if !own[0].ctReserve || !own[1].ctReserve || own[2].ctReserve || own[3].ctReserve {
+		t.Fatal("the first two did not take the reserve")
 	}
-	// One checked long ago goes for the newcomer.
-	own[1].checkedAt = time.Now().Add(-waitProtected)
-	if _, ok := add("192.0.2.1"); !ok || !own[1].shed || own[0].shed {
-		t.Errorf("a stale one: newcomer in %v, stale shed %v, fresh shed %v", ok, own[1].shed, own[0].shed)
+	// A fifth of the source: the reserve holds, the oldest of the rest goes.
+	fifth, ok := add("192.0.2.1")
+	if !ok || !own[2].shed || own[0].shed || own[1].shed || fifth.ctReserve {
+		t.Errorf("past the per-source cap: in %v, rest shed %v, reserve shed %v %v", ok, own[2].shed, own[0].shed, own[1].shed)
 	}
-	// Fill the cap of all from other sources, freshly checked.
+	// A reserve place whose holder stalled checkedGrace goes to a newcomer.
+	own[0].checkedAt = time.Now().Add(-checkedGrace)
+	own[1].checkedAt = time.Now().Add(-50 * time.Millisecond)
+	taker, ok := add("192.0.2.1")
+	if !ok || !own[0].shed || !taker.ctReserve || own[1].shed {
+		t.Errorf("a stalled reserve place: in %v, stalled shed %v, taker reserve %v, fresh shed %v", ok, own[0].shed, taker.ctReserve, own[1].shed)
+	}
+	// Fill the cap of all from other sources.
 	for i := range 4 {
-		r, ok := add(fmt.Sprintf("192.0.2.%d", 10+i))
-		if !ok {
+		if _, ok := add(fmt.Sprintf("192.0.2.%d", 10+i)); !ok {
 			t.Fatal("refused below the cap of all")
 		}
-		r.checkedAt = time.Now()
 	}
-	for _, r := range own {
-		if !r.shed {
-			r.checkedAt = time.Now()
-		}
-	}
-	// At the cap of all, a newcomer of a fresh source closes a checked one
-	// of the source with the highest load (192.0.2.1, 4).
+	// At the cap of all, a newcomer of a source holding none closes one of
+	// the source with the highest load (192.0.2.1 with 4).
 	r, ok := add("192.0.2.99")
 	if !ok {
 		t.Fatal("a newcomer of a less loaded source was refused")
 	}
-	shedOwn := 0
-	for _, o := range own {
-		if o.shed {
-			shedOwn++
-		}
+	n := 0
+	for el := f.ctSources["192.0.2.1"].Front(); el != nil; el = el.Next() {
+		n++
 	}
-	if shedOwn != 2 {
-		t.Errorf("%d of the loaded source shed, want 2", shedOwn)
+	if n != 3 {
+		t.Errorf("the loaded source holds %d, want 3", n)
 	}
 	// Waiting registrations without a certificate never close a certified
 	// one.
@@ -187,5 +186,84 @@ func TestTheHandshakeCapShedsTheMostLoadedSource(t *testing.T) {
 	}
 	if n := f.silent.Len() + f.handshaking.Len(); n != 8 {
 		t.Errorf("%d handshakes, want 8", n)
+	}
+}
+
+// Review note on 65f2fd9: a checked registration of a source within its
+// share is kept checkedGrace (250 ms, more than a round trip) for the rest
+// of its flight; a newcomer holding as many is refused rather than close
+// it. A source holding more than the newcomer's loses one, of any age.
+func TestACheckedRegistrationWithinItsShareIsKept(t *testing.T) {
+	f := &Front{MaxPendingPerSource: 8, MaxPending: 16}
+	all, _ := f.certifiedCaps()
+	add := func(addr string) (*registration, bool) {
+		a, _ := net.Pipe()
+		r := &registration{keys: f.sourceKeys(addr), raw: a}
+		f.await(r)
+		return r, f.certify(r)
+	}
+	// A far client: checked 50 ms ago, its CertificateVerify a round trip
+	// away.
+	far, _ := add("192.0.2.1")
+	far.checkedAt = time.Now().Add(-50 * time.Millisecond)
+	for i := range all - 1 {
+		r, ok := add(fmt.Sprintf("198.51.100.%d", 1+i))
+		if !ok {
+			t.Fatal("refused below the cap of all")
+		}
+		r.checkedAt = time.Now()
+	}
+	if _, ok := add("198.51.100.99"); ok || far.shed {
+		t.Errorf("every source holding one: newcomer in %v, the far client closed %v", ok, far.shed)
+	}
+	// Past checkedGrace it may go.
+	far.checkedAt = time.Now().Add(-checkedGrace)
+	if _, ok := add("198.51.100.99"); !ok || !far.shed {
+		t.Errorf("past the grace: newcomer in %v, the stalled one closed %v", ok, far.shed)
+	}
+	// A source holding two loses its longest-stalled to a newcomer of a
+	// source holding none, even a fresh one.
+	g := &Front{MaxPendingPerSource: 8, MaxPending: 16}
+	addG := func(addr string) (*registration, bool) {
+		a, _ := net.Pipe()
+		r := &registration{keys: g.sourceKeys(addr), raw: a}
+		g.await(r)
+		return r, g.certify(r)
+	}
+	two, _ := addG("203.0.113.1")
+	addG("203.0.113.1")
+	two.checkedAt = time.Now().Add(-5 * time.Millisecond)
+	for i := range all - 2 {
+		addG(fmt.Sprintf("198.51.100.%d", 1+i))
+	}
+	if _, ok := addG("198.51.100.99"); !ok || !two.shed {
+		t.Errorf("a source holding two: newcomer in %v, its longest-stalled closed %v", ok, two.shed)
+	}
+}
+
+// Review note on 65f2fd9: at the handshake cap the most loaded key loses
+// one only when it holds more than its fair share (the cap over the
+// sources, at least 2); else a silent handshake of any source goes before
+// a running one.
+func TestTheHandshakeCapSparesASourceWithinItsShare(t *testing.T) {
+	f := &Front{MaxHandshakes: 7, MaxHandshakesPerSource: 16}
+	add := func(addr string, hello bool) *registration {
+		a, _ := net.Pipe()
+		r := &registration{keys: f.sourceKeys(addr), raw: a}
+		f.enter(r)
+		if hello {
+			f.helloArrived(r)
+		}
+		return r
+	}
+	h1, h2 := add("192.0.2.1", true), add("192.0.2.1", true)
+	silent := add("198.51.100.1", false)
+	for i := range 3 {
+		add(fmt.Sprintf("198.51.100.%d", 2+i), true)
+	}
+	add("198.51.100.9", true) // 7: the cap
+	add("198.51.100.10", false)
+	if h1.shed || h2.shed || !silent.shed {
+		t.Errorf("a source with 2 of a share of 2: shed %v %v; the silent one shed %v", h1.shed, h2.shed, silent.shed)
 	}
 }

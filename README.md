@@ -443,9 +443,10 @@ The deployment declares `memory: 320m`. Everything an anonymous client can fill 
 worst case fits it:
 
 - TLS handshakes at once: 256; past it one is closed, never the new one: one of the key with the
-  highest load (as for waiting registrations, below) when a key holds more than its weight, its
-  oldest that has not sent its whole ClientHello first; else the oldest that has not sent its
-  whole ClientHello, else the oldest that has. So a flood of empty connections does not cut
+  highest load (as for waiting registrations, below) when that key holds more than its fair share
+  (256 over the sources running any, at least 2), its oldest that has not sent its whole
+  ClientHello first; else the oldest that has not sent its whole ClientHello, of any source, else
+  the oldest that has. So a flood of empty connections does not cut
   running handshakes, and stalled handshakes (each ends 10 s after its accept) lock out no new
   client. A new connection must send its first byte within 2 s. One source may run at most 16
   handshakes (`QITS_PUBLIC_MAX_HANDSHAKES_PER_SOURCE`; an IPv4 address or an IPv6 /64, twice per
@@ -459,18 +460,30 @@ worst case fits it:
   (logged `refused`, `handshake-too-large`, at most once per 10 s; counted `handshakesTooLarge`).
   Go alone would hold a 64 KiB ClientHello or a 256 KiB certificate message in memory.
 - Registrations waiting for their certificate: 512 in all, 64 per source (see "Registration").
-- Registrations whose certificate arrived, until their handshake ends: 128 in all (a quarter of
+- Registrations whose certificate arrived, until their handshake ends: 256 in all (half of
   `QITS_PUBLIC_MAX_PENDING`), 32 per source (half of `QITS_PUBLIC_MAX_PENDING_PER_SOURCE`; twice
   per /56, four times per /48). The certificate proves nothing until CertificateVerify, and
   certificate bytes are public, so this state is capped too. After its check a registration has
-  1 s for the rest of its flight, which a client that answers sends with its certificate. Past a
-  cap, one whose check returned 10 ms ago is closed (at the cap of all: of the key with the
-  highest load), else a checked one of a key with a higher load than the new one's, else the new
-  one ends as busy and its client dials again. A registration without a certificate never closes
-  one here. Measured: 15 000 connections from 200 addresses that sent a valid certificate and
-  withheld CertificateVerify held 128 goroutines and 13 MiB of heap, and 10 of 10 registrations
-  from another address went through (before: 9 591 goroutines, 210 MiB, 468 MiB from the system
-  against the 320 MiB limit). The test does the same with 4000 connections.
+  1 s for the rest of its flight. A registration without a certificate never closes one here.
+  Room is made like this:
+  - At a source's cap it evicts only its own: half its places are a reserve, kept until the holder
+    has waited 250 ms after its check; in the other half the oldest goes at once.
+  - At the cap of all, a source holding more than its fair share (256 over the sources holding
+    any), or more than the new one's source would, loses its longest-stalled one, of any age.
+  - Else one that has waited 250 ms after its check goes, else the new one ends as busy and its
+    client dials again.
+
+  So a registration whose flight is a round trip late (a far client) is never closed while its
+  source holds no more than any other. Measured, a registration 100 ms away (the certificate one
+  round trip after the ClientHello, CertificateVerify one more round trip later) under 600
+  connections at once that send a valid certificate and stall, dialing again when closed: from
+  200 other addresses, 10 of 10; from its own address, 0 to 1 of about 100 tries against some
+  9000 such certificates a second. A flood from a client's own address cannot be told apart from
+  it before CertificateVerify, so it delays the client by the flood's rate; a flood from more
+  sources than 256 holding one each would delay it too. 4000 connections from 200 addresses that
+  send a valid certificate and stall held about 300 goroutines and 19 MiB of heap, and 10 of 10
+  registrations from another address went through (the review measured, before: 15 000
+  connections, 9 591 goroutines, 210 MiB, 468 MiB from the system against the 320 MiB limit).
 - Public connections after their handshake: 256 in all, 32 per client address. Past a cap the
   connection idle the longest (in all, or of that address) is closed to make room. A connection is
   busy only while one of its requests holds a forwarding place; one that forwards nothing (an
@@ -550,7 +563,7 @@ the caps would then not tell clients apart. `deployment_test.go` requires host m
 refuses the removed `QITS_PUBLIC_CLIENT_ADDRESSES`. The service cannot see from inside whether a
 mesh stands in front of it.
 
-`internal/config` `Budget` adds up the worst case of every limit (~247 MiB with the defaults). At
+`internal/config` `Budget` adds up the worst case of every limit (~257 MiB with the defaults). At
 start the service reads the container's memory from its cgroup, sets the Go heap's soft limit to
 85 % of it, and refuses to start if the worst case does not fit under that. A limit past its cap
 logs one WARN line per 10 s with the counts, and the summary line counts every refusal.

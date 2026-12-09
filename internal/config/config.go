@@ -449,7 +449,7 @@ const (
 //
 //	256 handshakes  × 80 KiB    20 MiB
 //	512 pending     × 80 KiB    40 MiB
-//	128 certified   × 80 KiB    10 MiB  (MaxPending/4: certificate sent,
+//	256 certified   × 80 KiB    20 MiB  (MaxPending/2: certificate sent,
 //	                                     handshake not ended)
 //	 64 checks      × 100 KiB    6.3 MiB
 //	256 connections × 150 KiB   37.5 MiB
@@ -459,17 +459,17 @@ const (
 //	 64 held        ×  64 KiB    4 MiB
 //	base                        24 MiB
 //	request rates                6 MiB
-//	total                      ~247 MiB
+//	total                      ~257 MiB
 //
 // The soft limit is 85 % of the container's memory: 272 MiB of the 320 MiB
-// the deployment declares, so the worst case leaves 25 MiB for the
+// the deployment declares, so the worst case leaves 15 MiB for the
 // collector inside the limit and 48 MiB outside it.
 // dnsName is a bare DNS name in lower case: labels of letters, digits and
 // inner "-", at least two of them.
 var dnsName = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
 
 func (c Config) Budget() int64 {
-	return int64(c.MaxHandshakes)*costHandshake + int64(c.MaxPending)*costPending + int64(max(c.MaxPending/4, 1))*costPending +
+	return int64(c.MaxHandshakes)*costHandshake + int64(c.MaxPending)*costPending + int64(max(c.MaxPending/2, 1))*costPending +
 		int64(c.MaxRegistering)*costCheck + int64(c.MaxConnections)*costConnection +
 		int64(c.MaxSessions)*costSession + int64(c.MaxRequests)*(costRequest+costLeftOpen+costHeld) + costBase + costRates
 }

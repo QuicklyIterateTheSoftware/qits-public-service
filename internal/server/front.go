@@ -69,7 +69,7 @@ type Front struct {
 	CertTimeout time.Duration
 	// MaxPending caps the registrations waiting for their certificate
 	// (default 512). Past it one of the source holding the most is closed
-	// (globalVictimLocked). A quarter as many may hold a certificate and
+	// (globalVictimLocked). Half as many may hold a certificate and
 	// wait for their handshake to end, half of MaxPendingPerSource per
 	// source (certify).
 	MaxPending int
@@ -175,10 +175,12 @@ func (f *Front) enter(r *registration) {
 		ownShed++
 	}
 	for f.silent.Len()+f.handshaking.Len() > max {
-		// First one of the key with the highest load (as for the waiting
-		// registrations: globalVictimLocked), its oldest still silent,
-		// else its oldest, so a flood from a few sources cuts only theirs.
-		if most, load := mostLoaded(f.hsSources); most != nil && load > 1 {
+		// First, if the key with the highest load (as for the waiting
+		// registrations) holds more than its fair share (the cap over the
+		// sources running any, at least 2), its oldest still silent, else
+		// its oldest: a flood from a few sources cuts only theirs. Else
+		// the rule below: the oldest silent of all, then the oldest.
+		if most := overShareLocked(f.hsSources, nil, max, 2); most != nil {
 			var old, oldSilent *registration
 			for el := most.Front(); el != nil; el = el.Next() {
 				if e := el.Value.(*registration); e != r {
@@ -561,6 +563,7 @@ type registration struct {
 	certEl    *list.Element   // in f.certified from its certificate until the handshake ends
 	ctEls     []*list.Element // in f.ctSources, beside certEl
 	checkedAt time.Time       // when its certificate check returned; zero before
+	ctReserve bool            // it holds a place of its source's certified reserve
 	started   bool            // the client asked for the registration protocol
 	arrived   bool            // its certificate arrived
 	waitSince time.Time       // when it began to wait for its certificate
@@ -761,15 +764,34 @@ func mostLoaded(m map[string]*list.List) (*list.List, float64) {
 // registrations into the certified ones, where no registration without a
 // certificate can close it. A certificate proves nothing until
 // CertificateVerify (certificate bytes are public), so this set is
-// bounded too: a quarter of MaxPending in all and half of
+// bounded too: half of MaxPending in all and half of
 // MaxPendingPerSource per source (twice per /56, four times per /48).
-// Only a registration whose check returned at least checkedGrace ago is
-// closed for room, as a client that answers sends CertificateVerify in the
-// same flight as its certificate: at the per-source cap one of the same
-// source, at the cap of all one of the key with the highest load, or one
-// whose check returned that long ago. Past that, an entry already checked
-// of a key with a higher load than r's goes. Otherwise r is refused (false):
-// its client dials again.
+//
+// A registration whose check returned (checked) waits for the rest of its
+// flight, which a remote client sends a round trip later at most. Room is
+// made like this:
+//
+//   - At the per-source cap a source evicts only its own, as the waiting
+//     registrations do (sourceRoomLocked): half its places are a reserve,
+//     where a place is kept until its holder stalled checkedGrace after
+//     its check; in the other half the oldest goes at once. So a flood
+//     from a client's own address delays it (it gets a reserve place
+//     about as often as they turn over), but does not lock it out.
+//     (For a /56 or /48 at its cap: its longest-stalled of checkedGrace,
+//     else its oldest outside the reserve, else r is refused.)
+//   - At the cap of all, if the key with the highest load (weighted as for
+//     the waiting ones) holds more than its fair share (the cap over the
+//     sources holding any, at least 1), its longest-stalled checked
+//     registration goes, of any age, else its oldest outside its reserve,
+//     else its oldest.
+//     So does the key with the highest load when it holds more than r's
+//     source would with r: a source loses a place only to one holding
+//     fewer.
+//   - Else (every source holds as many as r's) the longest-stalled checked
+//     registration of all goes if it stalled checkedGrace, else r is
+//     refused.
+//
+// A refused r ends as busy; its client dials again.
 func (f *Front) certify(r *registration) bool {
 	f.mu.Lock()
 	if r.shed {
@@ -788,8 +810,45 @@ func (f *Front) certify(r *registration) bool {
 	var shed []*registration
 	ok := true
 	for i, k := range r.keys {
-		if l := f.ctSources[k]; l != nil && l.Len() >= perSource<<i {
-			v := oldestWhere(l, stale)
+		l := f.ctSources[k]
+		if i == 0 {
+			// The narrowest key: the reserve.
+			reserve := max(perSource/2, 1)
+			n := 0
+			if l != nil {
+				for el := l.Front(); el != nil; el = el.Next() {
+					if el.Value.(*registration).ctReserve {
+						n++
+					}
+				}
+			}
+			var v *registration
+			switch {
+			case n < reserve:
+				r.ctReserve = true
+			default:
+				if v = longestStalledWhere(l, checkedGrace, func(e *registration) bool { return e.ctReserve }); v != nil {
+					r.ctReserve = true
+				}
+			}
+			if l != nil && l.Len() >= perSource && v == nil {
+				v = oldestWhere(l, func(e *registration) bool { return !e.ctReserve })
+				if v == nil {
+					ok = false
+					break
+				}
+			}
+			if v != nil {
+				f.dropCertifiedLocked(v)
+				shed = append(shed, v)
+			}
+			continue
+		}
+		if l != nil && l.Len() >= perSource<<i {
+			v := longestStalled(l, checkedGrace)
+			if v == nil {
+				v = oldestWhere(l, func(e *registration) bool { return !e.ctReserve })
+			}
 			if v == nil {
 				ok = false
 				break
@@ -799,12 +858,15 @@ func (f *Front) certify(r *registration) bool {
 		}
 	}
 	if ok && f.certified.Len() >= all {
-		if v := f.certifiedVictimLocked(r); v != nil {
+		if v := f.certifiedVictimLocked(r, all); v != nil {
 			f.dropCertifiedLocked(v)
 			shed = append(shed, v)
 		} else {
 			ok = false
 		}
+	}
+	if !ok {
+		r.ctReserve = false
 	}
 	if ok {
 		r.certEl = f.certified.PushBack(r)
@@ -828,25 +890,44 @@ func (f *Front) certifiedCaps() (all, perSource int) {
 	if per <= 0 {
 		per = 64
 	}
-	return max(pending/4, 1), max(per/2, 1)
+	return max(pending/2, 1), max(per/2, 1)
 }
 
-// checkedGrace is how long a certified registration whose check returned
-// is kept for the rest of its flight. A client that answers sent
-// CertificateVerify and Finished right after its certificate, so they are
-// in (or a round trip behind) when the check returns.
-const checkedGrace = 10 * time.Millisecond
+// checkedGrace is how long a checked registration of a source within its
+// share is kept for the rest of its flight: more than a round trip of a
+// client far away.
+const checkedGrace = 250 * time.Millisecond
 
-// stale is a certified registration whose check returned checkedGrace ago
-// and whose handshake still did not end.
-func stale(e *registration) bool {
-	return !e.checkedAt.IsZero() && time.Since(e.checkedAt) >= checkedGrace
+// longestStalled is the registration of l whose check returned first, at
+// least grace ago, or nil.
+func longestStalled(l *list.List, grace time.Duration) *registration {
+	return longestStalledWhere(l, grace, func(*registration) bool { return true })
 }
 
-// checked is a certified registration whose check returned.
-func checked(e *registration) bool { return !e.checkedAt.IsZero() }
+// longestStalledWhere is longestStalled among the registrations ok
+// accepts.
+func longestStalledWhere(l *list.List, grace time.Duration, ok func(*registration) bool) *registration {
+	if l == nil {
+		return nil
+	}
+	var v *registration
+	for el := l.Front(); el != nil; el = el.Next() {
+		e := el.Value.(*registration)
+		if !ok(e) || e.checkedAt.IsZero() || time.Since(e.checkedAt) < grace {
+			continue
+		}
+		if v == nil || e.checkedAt.Before(v.checkedAt) {
+			v = e
+		}
+	}
+	return v
+}
 
+// oldestWhere is the first registration of l that ok accepts, or nil.
 func oldestWhere(l *list.List, ok func(*registration) bool) *registration {
+	if l == nil {
+		return nil
+	}
 	for el := l.Front(); el != nil; el = el.Next() {
 		if e := el.Value.(*registration); ok(e) {
 			return e
@@ -855,32 +936,79 @@ func oldestWhere(l *list.List, ok func(*registration) bool) *registration {
 	return nil
 }
 
+// aggregateKey is the widest of a registration's source keys: its IPv4
+// address or its IPv6 /48.
+func aggregateKey(keys []string) string {
+	if len(keys) == 0 {
+		return ""
+	}
+	return keys[len(keys)-1]
+}
+
+// overShareLocked is the list of m's key with the highest load, if that
+// load is above share = cap over the sources in m and extra's (aggregate
+// keys), at least floor; else nil. extra, the keys of one not yet in m,
+// counts as one more of each.
+func overShareLocked(m map[string]*list.List, extra []string, cap int, floor float64) *list.List {
+	sources := map[string]bool{}
+	if len(extra) > 0 {
+		sources[aggregateKey(extra)] = true
+	}
+	var most *list.List
+	load := 0.0
+	for k, l := range m {
+		if !strings.Contains(k, "/") || strings.HasSuffix(k, "/48") {
+			sources[k] = true
+		}
+		n := l.Len()
+		for _, rk := range extra {
+			if rk == k {
+				n++
+			}
+		}
+		if v := float64(n) / keyWeight(k); most == nil || v > load {
+			most, load = l, v
+		}
+	}
+	share := max(float64(cap)/float64(max(len(sources), 1)), floor)
+	if most == nil || load <= share {
+		return nil
+	}
+	return most
+}
+
 // certifiedVictimLocked is the certified registration to close for r at
 // the cap of all, or nil (certify). The caller holds mu.
-func (f *Front) certifiedVictimLocked(r *registration) *registration {
-	rLoad := 0.0
-	for _, k := range r.keys {
-		n := 1
-		if l := f.ctSources[k]; l != nil {
-			n += l.Len()
+func (f *Front) certifiedVictimLocked(r *registration, all int) *registration {
+	most := overShareLocked(f.ctSources, r.keys, all, 1)
+	if most == nil {
+		// No key above its share: one that holds more than r's would
+		// after r came in still gives way, so a source within its share
+		// loses a place only to one holding fewer.
+		rLoad := 0.0
+		for _, k := range r.keys {
+			n := 1
+			if l := f.ctSources[k]; l != nil {
+				n += l.Len()
+			}
+			rLoad = max(rLoad, float64(n)/keyWeight(k))
 		}
-		rLoad = max(rLoad, float64(n)/keyWeight(k))
-	}
-	var best *registration
-	bestLoad := 0.0
-	for k, l := range f.ctSources {
-		load := float64(l.Len()) / keyWeight(k)
-		if best != nil && load <= bestLoad {
-			continue
-		}
-		if e := oldestWhere(l, checked); e != nil {
-			best, bestLoad = e, load
+		if l, load := mostLoaded(f.ctSources); l != nil && load > rLoad {
+			most = l
 		}
 	}
-	if best != nil && (bestLoad > rLoad || stale(best)) {
-		return best
+	if most != nil {
+		if v := longestStalled(most, 0); v != nil {
+			return v
+		}
+		if v := oldestWhere(most, func(e *registration) bool { return !e.ctReserve && e != r }); v != nil {
+			return v
+		}
+		if v := oldestWhere(most, func(e *registration) bool { return e != r }); v != nil {
+			return v
+		}
 	}
-	return oldestWhere(f.certified, stale)
+	return longestStalled(f.certified, checkedGrace)
 }
 
 // dropCertifiedLocked takes old out of the certified registrations as
