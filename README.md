@@ -142,6 +142,14 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   a deploy; the WARN line of a refusal says so. A registration past a cap is closed before yamux starts
   (logged `refused`, `too-many-sessions-of-principal` or `too-many-sessions`). A session that has no
   granted claim 10 s after it opened (`QITS_PUBLIC_FIRST_CLAIM_TIMEOUT`) ends (`no-claim`).
+- A session lives no longer than its certificate, so a stolen key serves only until its
+  certificate ends. Measured over the certificate's life (NotBefore to NotAfter): at 5/6 of it
+  qits-public says `goaway` on the session, and the client dials a new session with its renewed
+  certificate (the Go and Java client libraries renew at 2/3 of the life, the Java one with up to
+  10 % jitter, and answer `goaway` this way) while the old session serves on. 1/12 of the life
+  before NotAfter (at most 1 min) the old session gets no new request and a claim on it ends it;
+  requests running on it have until NotAfter. At NotAfter the session ends (logged `refused`,
+  `certificate-expired`). A session that starts after its 5/6 point gets no `goaway`.
 - Bad registrations cannot lock out valid ones. Nothing is refused for a source address or a count
   of failures: the claiming services of one node all dial from that node's address, so such a
   limit would let anyone on the internet stop every registration. What bounds the CPU instead: at most
@@ -205,7 +213,7 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
 - `release`: qits-public sends no new request to the session; running ones finish. The service then
   drains and closes the session. Note: closing a yamux session resets its streams, so a service
   must not let `http.Server.Shutdown` close the session before the drain.
-- `goaway`: this task stops. The service dials the public name again; a claim on the stopping
+- `goaway`: this task stops, or the session's certificate nears its end (see "Registration"). The service dials the public name again; a claim on the stopping
   task is refused as `draining`, and the client library dials again with backoff (0.5 s doubling to
   30 s) until the task that replaces this one answers (the release is stop-first). The old session keeps carrying the requests that run on it until the task ends it.
 

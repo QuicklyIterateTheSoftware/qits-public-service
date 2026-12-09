@@ -91,6 +91,8 @@ type Spec struct {
 	// Validity is the window from NotBefore to NotAfter; default 24 h 5 min,
 	// a workload certificate's (qits-certificates: P1D, back-dated 5 min).
 	Validity time.Duration
+	// NotBefore overrides the start; default 5 min ago.
+	NotBefore time.Time
 }
 
 // Issue signs a certificate for spec.
@@ -110,6 +112,9 @@ func (ca *CA) Issue(t testing.TB, spec Spec) tls.Certificate {
 		validity = 24*time.Hour + 5*time.Minute
 	}
 	notBefore := time.Now().Add(-5 * time.Minute)
+	if !spec.NotBefore.IsZero() {
+		notBefore = spec.NotBefore
+	}
 	if spec.Expired {
 		notBefore = time.Now().Add(-validity - time.Minute)
 	}

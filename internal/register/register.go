@@ -325,7 +325,28 @@ const (
 	// maxStrikes refused, unknown or release lines.
 	BadLabel     = "bad-label"
 	ControlFlood = "control-flood"
+	// CertificateExpired ends a session at its certificate's NotAfter.
+	CertificateExpired = "certificate-expired"
 )
+
+// The life of a session against its certificate's (from NotBefore to
+// NotAfter, at most 24 h):
+//
+//   - at 5/6 of it qits-public says goaway on the session: the client
+//     dials a new session with its renewed certificate (the Go and Java
+//     libraries renew at 2/3, the Java one with up to 10 % jitter, so by
+//     5/6 both hold a new one) and keeps serving on the old one;
+//   - drainLead before NotAfter (1/12 of the life, at most 1 min) the old
+//     session gets no new request, and a claim on it is refused: the
+//     requests running on it have that long to finish;
+//   - at NotAfter the session ends.
+//
+// A session that starts after its 5/6 point gets no goaway: its client
+// holds no newer certificate.
+func certificateTimes(leaf *x509.Certificate) (handover, drain, end time.Time) {
+	life := leaf.NotAfter.Sub(leaf.NotBefore)
+	return leaf.NotBefore.Add(life / 6 * 5), leaf.NotAfter.Add(-min(life/12, time.Minute)), leaf.NotAfter
+}
 
 // A claim's instance, service and version: at most 128 bytes of
 // [A-Za-z0-9._:-], so a log line about a session stays short.
@@ -591,6 +612,27 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		_ = ys.Close()
 	})
 	defer firstClaim.Stop()
+	handover, drain, end := certificateTimes(leaf)
+	if wait := time.Until(handover); wait > 0 {
+		t := time.AfterFunc(wait, func() {
+			s.log().Info("said goaway to a session whose certificate nears its end; its client dials again with its renewed one",
+				"event", "certificate-handover", "session", sess.ID, "principal", sess.Principal,
+				"instance", sess.Label().Instance, "serial", sess.Serial, "notAfter", end.UTC().Format(time.RFC3339))
+			_ = c.send(Message{Op: "goaway"})
+		})
+		defer t.Stop()
+	}
+	drainTimer := time.AfterFunc(time.Until(drain), func() {
+		s.Registry.Release(sess)
+	})
+	defer drainTimer.Stop()
+	endTimer := time.AfterFunc(time.Until(end), func() {
+		s.log().Warn("ended a session at its certificate's NotAfter", "event", "refused", "reason", CertificateExpired,
+			"session", sess.ID, "principal", sess.Principal, "instance", sess.Label().Instance, "serial", sess.Serial,
+			"notAfter", end.UTC().Format(time.RFC3339))
+		_ = ys.Close()
+	})
+	defer endTimer.Stop()
 	scanner := bufio.NewScanner(control)
 	scanner.Buffer(make([]byte, 4096), 64<<10)
 	for scanner.Scan() {
@@ -601,6 +643,14 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		}
 		switch m.Op {
 		case "claim":
+			if !time.Now().Before(drain) {
+				// Checked again on every claim: a timer runs on the
+				// monotonic clock, NotAfter is wall time.
+				s.log().Warn("ended a session that claimed with a certificate at or near its NotAfter", "event", "refused",
+					"reason", CertificateExpired, "session", sess.ID, "principal", sess.Principal,
+					"serial", sess.Serial, "notAfter", end.UTC().Format(time.RFC3339))
+				return
+			}
 			if !s.claim(c, m) {
 				// Let a refusal reach the client before the session ends:
 				// a session closed at once can drop the line it just sent.
