@@ -1,13 +1,17 @@
 package server_test
 
 import (
+	"bufio"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,16 +33,27 @@ func TestStallClientChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var cut atomic.Int64
+	var flights sync.WaitGroup
 	for i := range n {
+		flights.Add(1)
 		go func() {
 			d := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0." + strconv.Itoa(20+i%200))}}
 			raw, err := d.Dial("tcp", addr)
 			if err != nil {
+				flights.Done()
 				return
 			}
-			c := tls.Client(&cutConn{Conn: raw}, &tls.Config{InsecureSkipVerify: true, ServerName: "public.qits.example.test",
+			cc := &cutConn{Conn: raw}
+			c := tls.Client(cc, &tls.Config{InsecureSkipVerify: true, ServerName: "public.qits.example.test",
 				NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{cert}})
+			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 			_ = c.Handshake()
+			if cc.cut {
+				cut.Add(1)
+			}
+			flights.Done()
+			_ = raw.SetReadDeadline(time.Now().Add(5 * time.Second))
 			_, _ = raw.Read(make([]byte, 1))
 			raw.Close()
 		}()
@@ -46,14 +61,18 @@ func TestStallClientChild(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
+	flights.Wait()
+	// The parent measures now.
+	fmt.Printf("STALL-READY %d\n", cut.Load())
 	time.Sleep(4 * time.Second)
 }
 
 // Tenth review, finding 1: a registration left the waiting list when its
 // certificate arrived, and then waited up to 3 s for CertificateVerify in
 // no count. 15 000 such connections from 200 addresses held 9 591
-// goroutines and 468 MiB from the OS (the limit is 320 MiB). A
-// registration now stays counted until its handshake completed.
+// goroutines and 468 MiB from the OS (the limit is 320 MiB). It is now
+// counted among the certified registrations (certify). 4000 connections
+// here, so the test fits the 4 GB a test run may use.
 func TestARegistrationStalledAfterItsCertificateStaysCounted(t *testing.T) {
 	e := startLimited(t, 0, func(f *server.Front) {
 		f.MaxHandshakesPerSource, f.MaxPendingPerSource, f.MaxPending, f.MaxHandshakes = 16, 64, 512, 256
@@ -64,12 +83,30 @@ func TestARegistrationStalledAfterItsCertificateStaysCounted(t *testing.T) {
 	runtime.ReadMemStats(&before)
 	g0 := runtime.NumGoroutine()
 	cmd := exec.Command(os.Args[0], "-test.run=TestStallClientChild$")
-	cmd.Env = append(os.Environ(), "STALL_ADDR="+e.addr, "STALL_N=15000", "STALL_CERT="+certFile, "STALL_KEY="+keyFile)
+	cmd.Env = append(os.Environ(), "STALL_ADDR="+e.addr, "STALL_N=4000", "STALL_CERT="+certFile, "STALL_KEY="+keyFile)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = cmd.Wait() }()
-	time.Sleep(2500 * time.Millisecond)
+	// Wait until every connection of the child sent its certificate (or
+	// ended), so the measurement sees the stalled ones.
+	cut := -1
+	for sc := bufio.NewScanner(out); sc.Scan(); {
+		if _, err := fmt.Sscanf(sc.Text(), "STALL-READY %d", &cut); err == nil {
+			go func() { _, _ = io.Copy(io.Discard, out) }()
+			break
+		}
+	}
+	// Many are closed while they wait for their certificate (the waiting
+	// caps); twice the certified cap (128) must have sent it, or the test
+	// measures nothing.
+	if cut < 256 {
+		t.Errorf("only %d of 4000 child connections sent their certificate: the test measures nothing", cut)
+	}
 	goroutines := runtime.NumGoroutine() - g0
 	runtime.GC()
 	var during runtime.MemStats
@@ -81,8 +118,8 @@ func TestARegistrationStalledAfterItsCertificateStaysCounted(t *testing.T) {
 			ok++
 		}
 	}
-	t.Logf("15 000 registrations stalled after their certificate: %d goroutines more, heap in use +%d MiB, %d MiB from the OS; honest registrations from another address %d of 10",
-		goroutines, grew, during.Sys>>20, ok)
+	t.Logf("%d registrations stalled after their certificate: %d goroutines more, heap in use +%d MiB, %d MiB from the OS; honest registrations from another address %d of 10",
+		cut, goroutines, grew, during.Sys>>20, ok)
 	if ok < 9 {
 		t.Errorf("honest registrations from another address %d of 10", ok)
 	}

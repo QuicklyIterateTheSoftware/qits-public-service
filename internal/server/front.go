@@ -175,6 +175,28 @@ func (f *Front) enter(r *registration) {
 		ownShed++
 	}
 	for f.silent.Len()+f.handshaking.Len() > max {
+		// First one of the key with the highest load (as for the waiting
+		// registrations: globalVictimLocked), its oldest still silent,
+		// else its oldest, so a flood from a few sources cuts only theirs.
+		if most, load := mostLoaded(f.hsSources); most != nil && load > 1 {
+			var old, oldSilent *registration
+			for el := most.Front(); el != nil; el = el.Next() {
+				if e := el.Value.(*registration); e != r {
+					if old == nil {
+						old = e
+					}
+					if oldSilent == nil && e.in == f.silent {
+						oldSilent = e
+					}
+				}
+			}
+			if oldSilent != nil {
+				old = oldSilent
+			}
+			f.dropHandshakeLocked(old)
+			shed = append(shed, old)
+			continue
+		}
 		// Never the connection just added: an attacker holding max
 		// stalled handshakes would lock out every new client.
 		from := f.silent
@@ -741,7 +763,7 @@ func mostLoaded(m map[string]*list.List) (*list.List, float64) {
 // CertificateVerify (certificate bytes are public), so this set is
 // bounded too: a quarter of MaxPending in all and half of
 // MaxPendingPerSource per source (twice per /56, four times per /48).
-// Only a registration whose check returned at least waitProtected ago is
+// Only a registration whose check returned at least checkedGrace ago is
 // closed for room, as a client that answers sends CertificateVerify in the
 // same flight as its certificate: at the per-source cap one of the same
 // source, at the cap of all one of the key with the highest load, or one
@@ -809,10 +831,16 @@ func (f *Front) certifiedCaps() (all, perSource int) {
 	return max(pending/4, 1), max(per/2, 1)
 }
 
-// stale is a certified registration whose check returned waitProtected
-// ago and whose handshake still did not end.
+// checkedGrace is how long a certified registration whose check returned
+// is kept for the rest of its flight. A client that answers sent
+// CertificateVerify and Finished right after its certificate, so they are
+// in (or a round trip behind) when the check returns.
+const checkedGrace = 10 * time.Millisecond
+
+// stale is a certified registration whose check returned checkedGrace ago
+// and whose handshake still did not end.
 func stale(e *registration) bool {
-	return !e.checkedAt.IsZero() && time.Since(e.checkedAt) >= waitProtected
+	return !e.checkedAt.IsZero() && time.Since(e.checkedAt) >= checkedGrace
 }
 
 // checked is a certified registration whose check returned.

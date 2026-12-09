@@ -165,3 +165,27 @@ func TestTheCertifiedSetIsBounded(t *testing.T) {
 		t.Errorf("waiting registrations closed a certified one: shed %v, %d certified", r.shed, f.certified.Len())
 	}
 }
+
+// The same for the running handshakes: past MaxHandshakes one of the key
+// with the highest load goes, not the oldest of all. Found while sizing the
+// tenth review's flood tests: a burst from a few addresses closed another
+// address's handshake before its ClientHello was read.
+func TestTheHandshakeCapShedsTheMostLoadedSource(t *testing.T) {
+	f := &Front{MaxHandshakes: 8, MaxHandshakesPerSource: 16}
+	add := func(addr string) *registration {
+		a, _ := net.Pipe()
+		r := &registration{keys: f.sourceKeys(addr), raw: a}
+		f.enter(r)
+		return r
+	}
+	honest := add("192.0.2.1")
+	for i := range 40 {
+		add(fmt.Sprintf("198.51.100.%d", 1+i%2))
+	}
+	if honest.shed {
+		t.Error("a burst from two addresses closed another address's handshake")
+	}
+	if n := f.silent.Len() + f.handshaking.Len(); n != 8 {
+		t.Errorf("%d handshakes, want 8", n)
+	}
+}

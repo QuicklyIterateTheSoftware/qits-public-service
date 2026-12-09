@@ -187,8 +187,10 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   read): 6000 registration ClientHellos per second spread over 1, 8, 9, 10, 50 and 200 addresses,
   20 of 20 each time (before, when the oldest of all was closed: 20, 20, 1, 4, 8 and 11 of 20);
   one waiting registration held from each of 200 addresses, 20 of 20; from each of 2000 addresses
-  (about 27 000 new ones per second), 1 of 20 (0 of 20 when the oldest went at once). A flood
-  from more than 512 sources therefore does delay registrations; a claiming service dials again.
+  dialing again at about 6000 per second in all, 12 to 14 of 20 (at 2000 per second 16 of 20; unthrottled,
+  about 27 000 per second, 1 of 20, and 0 of 20 when the oldest went at once). A flood from more
+  than 512 sources therefore does delay registrations, the more the faster it dials; a claiming
+  service dials again.
   Registrations whose certificate arrived are counted apart (below) and never closed for one
   without a certificate. Past the cap, half the source's
   places are a reserve: a place there is kept 250 ms, and a new registration takes one only if one
@@ -440,8 +442,10 @@ the shape of qits-integrations-golib `tlsserve.CertSource`.
 The deployment declares `memory: 320m`. Everything an anonymous client can fill is capped, so the
 worst case fits it:
 
-- TLS handshakes at once: 256; past it one is closed, never the new one: the oldest that has not
-  sent its whole ClientHello, else the oldest that has. So a flood of empty connections does not cut
+- TLS handshakes at once: 256; past it one is closed, never the new one: one of the key with the
+  highest load (as for waiting registrations, below) when a key holds more than its weight, its
+  oldest that has not sent its whole ClientHello first; else the oldest that has not sent its
+  whole ClientHello, else the oldest that has. So a flood of empty connections does not cut
   running handshakes, and stalled handshakes (each ends 10 s after its accept) lock out no new
   client. A new connection must send its first byte within 2 s. One source may run at most 16
   handshakes (`QITS_PUBLIC_MAX_HANDSHAKES_PER_SOURCE`; an IPv4 address or an IPv6 /64, twice per
@@ -460,13 +464,13 @@ worst case fits it:
   per /56, four times per /48). The certificate proves nothing until CertificateVerify, and
   certificate bytes are public, so this state is capped too. After its check a registration has
   1 s for the rest of its flight, which a client that answers sends with its certificate. Past a
-  cap, one whose check returned 250 ms ago is closed (at the cap of all: of the key with the
+  cap, one whose check returned 10 ms ago is closed (at the cap of all: of the key with the
   highest load), else a checked one of a key with a higher load than the new one's, else the new
   one ends as busy and its client dials again. A registration without a certificate never closes
   one here. Measured: 15 000 connections from 200 addresses that sent a valid certificate and
   withheld CertificateVerify held 128 goroutines and 13 MiB of heap, and 10 of 10 registrations
   from another address went through (before: 9 591 goroutines, 210 MiB, 468 MiB from the system
-  against the 320 MiB limit).
+  against the 320 MiB limit). The test does the same with 4000 connections.
 - Public connections after their handshake: 256 in all, 32 per client address. Past a cap the
   connection idle the longest (in all, or of that address) is closed to make room. A connection is
   busy only while one of its requests holds a forwarding place; one that forwards nothing (an
