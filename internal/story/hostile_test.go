@@ -207,9 +207,11 @@ func (e *env) halfCloser(t *testing.T, name, prefix string) {
 }
 
 // A service that never closes its side of a stream leaves the stream open
-// in yamux, with its buffer, after the request ended. The request keeps its
-// place until StreamCloseTimeout ends the stream: past the cap a request
-// answers 503, the route stays, and later requests pass.
+// in yamux, with its buffer, after the request ended. The request gives its
+// place back when it ends, but the stream counts against the session's
+// stream cap (twice its request cap) until StreamCloseTimeout ends it: past
+// that cap a request answers 503, the route stays, and later requests
+// pass.
 func TestStreamsAServiceLeavesOpenAreCapped(t *testing.T) {
 	e := start(t, options{maxRequests: 4, maxPerSession: 2, maxRequestsPerPrincipal: 2, queueWait: 100 * time.Millisecond,
 		streamCloseTimeout: 500 * time.Millisecond})
@@ -219,8 +221,8 @@ func TestStreamsAServiceLeavesOpenAreCapped(t *testing.T) {
 		res, _ := e.get(t, "/githost/public/x", nil)
 		codes = append(codes, res.StatusCode)
 	}
-	// Each answered request keeps its place while its stream stays open.
-	want := []int{200, 200, 503, 503, 503, 503}
+	// Each answered request's stream counts while it stays open: 2 × 2.
+	want := []int{200, 200, 200, 200, 503, 503}
 	if fmt.Sprint(codes) != fmt.Sprint(want) {
 		t.Fatalf("codes %v, want %v: streams the service left open are not capped by the request places", codes, want)
 	}
@@ -714,9 +716,8 @@ func TestClaimNamesAreShortTokens(t *testing.T) {
 }
 
 // An application whose service never closes its side of a stream cannot
-// hold the streams every application shares: a request keeps its place
-// until its stream is fully closed, so the application's own request cap
-// bounds its open streams, and the others keep theirs.
+// hold the streams every application shares: its open streams are capped
+// at twice its request cap (64 of 128), and the others keep theirs.
 func TestStreamsLeftOpenByOneApplicationDoNotLockOutOthers(t *testing.T) {
 	e := start(t, options{maxRequests: 64, maxPerSession: 16, maxRequestsPerPrincipal: 32, sharedSources: true,
 		queueWait: 50 * time.Millisecond, streamCloseTimeout: 30 * time.Second})
@@ -731,7 +732,7 @@ func TestStreamsLeftOpenByOneApplicationDoNotLockOutOthers(t *testing.T) {
 		res, _ := e.get(t, "/githost/public/x", nil)
 		codes[res.StatusCode]++
 	}
-	if codes[200] > 32 {
+	if codes[200] > 64 {
 		t.Fatalf("the application held %d requests whose streams stay open: %v", codes[200], codes)
 	}
 	for i := range 20 {

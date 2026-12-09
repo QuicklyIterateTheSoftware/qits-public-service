@@ -146,3 +146,22 @@ func TestAWriteAfterTheEndFailsAtOnce(t *testing.T) {
 		t.Fatal("a flush after the end succeeded")
 	}
 }
+
+// The backstop gives a place back after the longest a request can run,
+// even when the request never ends; a later give does nothing.
+func TestTheBackstopGivesThePlaceBack(t *testing.T) {
+	h := &Handler{Limits: Limits{MaxDuration: 50 * time.Millisecond, BodyTimeout: 10 * time.Millisecond, StreamLinger: 10 * time.Millisecond}}
+	pl, ok := h.take(context.Background(), &routing.Session{Principal: "application:a"}, nil, func(error) {})
+	if !ok {
+		t.Fatal("no place")
+	}
+	h.backstop(pl)
+	time.Sleep(150 * time.Millisecond)
+	if n := h.InUse(); n != 0 {
+		t.Fatalf("%d places in use after the backstop", n)
+	}
+	h.give(pl)
+	if n := h.InUse(); n != 0 {
+		t.Fatalf("a second give changed the count to %d", n)
+	}
+}

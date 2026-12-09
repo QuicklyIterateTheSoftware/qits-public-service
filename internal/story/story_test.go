@@ -52,6 +52,7 @@ type env struct {
 	publicURL string
 	addr      string
 	public    *http.Client
+	handler   *proxy.Handler
 }
 
 type options struct {
@@ -130,7 +131,7 @@ func start(t *testing.T, o options) *env {
 	srv := server.Public("", handler, certs)
 	go front.Serve(ln, srv)
 	e := &env{
-		publicCA: o.publicCA, anchors: o.anchors, registry: registry, reg: reg, front: front, srv: srv,
+		publicCA: o.publicCA, anchors: o.anchors, registry: registry, reg: reg, front: front, srv: srv, handler: handler,
 		publicURL: "https://" + ln.Addr().String(),
 		addr:      ln.Addr().String(),
 		public: &http.Client{Transport: &http.Transport{

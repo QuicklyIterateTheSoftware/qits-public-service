@@ -65,9 +65,9 @@ type Limits struct {
 	// for a waiting one and the window its stall is measured over (default
 	// 10 s). See stalled.
 	EvictAfter time.Duration
-	// StreamLinger is how long a request keeps its place after it ended,
-	// waiting for the service to close its side of the stream (default
-	// 5 s, register's StreamCloseTimeout).
+	// StreamLinger is added to the backstop that gives a place back after
+	// the longest a request can run (default 5 s, register's
+	// StreamCloseTimeout).
 	StreamLinger time.Duration
 }
 
@@ -626,18 +626,29 @@ func (h *Handler) streamsFull(sess *routing.Session) {
 	}
 }
 
-// release frees the place of an ended request once its stream is fully
-// closed: the service closed its side, or StreamLinger passed (when yamux
-// drops the stream too). Until then the stream holds memory in yamux, so
-// it holds the place. What the service still sends is read and dropped.
+// release ends the stream of an ended request and gives its place back.
+// It never reads the stream: the http.Transport may still be inside a read
+// of it, and two reads of one yamux stream at once deadlock inside yamux
+// (v0.1.2: Read takes stateLock then recvLock, its window update recvLock
+// then stateLock). It only moves the stream's deadlines into the past,
+// which wakes such a read and never extends one, and closes the stream.
+// What the service still sends is no reader's: yamux holds it within the
+// stream's receive window (256 KiB, never updated now) until the service's
+// FIN or StreamCloseTimeout drops the stream. Such a stream still counts
+// against register's stream caps (twice the request caps), which bound
+// the memory; the budget counts them as "left open".
 func (h *Handler) release(p *place, stream net.Conn) {
-	defer h.give(p)
-	h.slots.mu.Lock()
-	p.done = true
-	h.slots.mu.Unlock()
+	_ = stream.SetDeadline(time.Unix(1, 0))
 	_ = stream.Close()
-	_ = stream.SetReadDeadline(time.Now().Add(orDefault(h.StreamLinger, 5*time.Second)))
-	_, _ = io.Copy(io.Discard, stream)
+	h.give(p)
+}
+
+// backstop gives p back after the longest a request can run, whatever
+// happens to it: a request that never returns loses no place for good.
+// give is idempotent.
+func (h *Handler) backstop(p *place) *time.Timer {
+	most := h.maxDuration() + orDefault(h.BodyTimeout, 30*time.Second) + orDefault(h.StreamLinger, 5*time.Second)
+	return time.AfterFunc(most, func() { h.give(p) })
 }
 
 func (h *Handler) give(p *place) {
@@ -840,4 +851,11 @@ func (h *Handler) log() *slog.Logger {
 		return h.Log
 	}
 	return slog.Default()
+}
+
+// InUse is the number of forwarding places taken now.
+func (h *Handler) InUse() int {
+	h.slots.mu.Lock()
+	defer h.slots.mu.Unlock()
+	return h.slots.running
 }
