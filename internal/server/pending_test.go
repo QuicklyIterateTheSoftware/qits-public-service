@@ -1,17 +1,8 @@
 package server
 
 import (
-	"crypto/ecdsa"
-	"crypto/ed25519"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/tls"
-	"crypto/x509"
 	"fmt"
-	"math/big"
 	"net"
-	"strings"
 	"testing"
 	"time"
 )
@@ -277,150 +268,51 @@ func TestTheHandshakeCapSparesASourceWithinItsShare(t *testing.T) {
 	}
 }
 
-// record is a TLS record of type typ with n bytes of body.
-func record(typ byte, n int) []byte {
-	return append([]byte{typ, 3, 3, byte(n >> 8), byte(n)}, make([]byte, n)...)
-}
-
-// flightTo is a handshakeConn over c that read a client's flight up to its
-// certificate's record, then rest.
-func flightTo(c net.Conn, rest []byte) *handshakeConn {
-	h := &handshakeConn{Conn: c}
-	var flight []byte
-	flight = append(flight, record(22, 300)...) // ClientHello
-	flight = append(flight, record(20, 1)...)   // ChangeCipherSpec
-	flight = append(flight, record(23, 900)...) // Certificate
-	flight = append(flight, rest...)
-	// In pieces that split a header and a body.
-	for _, piece := range [][]byte{flight[:3], flight[3:310], flight[310:1215], flight[1215:]} {
-		h.mu.Lock()
-		h.track(piece)
-		h.mu.Unlock()
+// Reviews of 6ad1c7b and 8c314a6: a registration whose handshake has not
+// ended flightGap after its check (its flight stalled, whatever it sent)
+// goes first at any cap, of its own source first, before one checked less
+// than flightGap ago or not checked yet.
+func TestAStalledFlightGoesFirst(t *testing.T) {
+	f := &Front{MaxPendingPerSource: 8, MaxPending: 16}
+	all, _ := f.certifiedCaps()
+	add := func(addr string, checkedAgo time.Duration) *registration {
+		a, _ := net.Pipe()
+		r := &registration{keys: f.sourceKeys(addr), raw: a, limit: &handshakeConn{Conn: a}}
+		f.await(r)
+		if !f.certify(r) {
+			t.Fatalf("%s refused below the caps", addr)
+		}
+		if checkedAgo >= 0 {
+			r.checkedAt = time.Now().Add(-checkedAgo)
+		}
+		return r
 	}
-	return h
-}
-
-// The record framing: only complete records past the first encrypted one
-// (the one with the certificate) count as the rest of the flight, read or
-// waiting in the socket.
-func TestTheFlightIsTracked(t *testing.T) {
+	// One source at its per-source cap (4): two just checked, two whose
+	// handshake did not end 200 and 150 ms after their check.
+	freshA := add("192.0.2.1", 0)
+	freshB := add("192.0.2.1", 50*time.Millisecond)
+	stallA := add("192.0.2.1", 200*time.Millisecond)
+	stallB := add("192.0.2.1", 150*time.Millisecond)
 	a, _ := net.Pipe()
-	if n := flightTo(a, nil).restArrived(); n != 0 {
-		t.Errorf("nothing after the certificate's record, but %d bytes of the rest", n)
+	r := &registration{keys: f.sourceKeys("192.0.2.1"), raw: a, limit: &handshakeConn{Conn: a}}
+	f.await(r)
+	if !f.certify(r) || !stallA.shed || stallB.shed || freshA.shed || freshB.shed {
+		t.Errorf("per-source cap: shed fresh %v %v, stalled %v %v", freshA.shed, freshB.shed, stallA.shed, stallB.shed)
 	}
-	if n := flightTo(a, record(23, 80)[:40]).restArrived(); n != 0 {
-		t.Errorf("half a record after the certificate's, but %d bytes of the rest", n)
+	// Fill the cap of all with registrations of other sources, one still
+	// waiting for its check.
+	unchecked := add("198.51.100.1", -1)
+	for i := range all - 6 {
+		add(fmt.Sprintf("198.51.100.%d", 2+i), 0)
 	}
-	if n := flightTo(a, append(record(23, 80), record(23, 10)...)).restArrived(); n != 85+15 {
-		t.Errorf("two records of 85 and 15 bytes, but %d bytes of the rest", n)
-	}
-	// Bytes in the socket, not read yet.
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	client, err := net.Dial("tcp", l.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	server, err := l.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close()
-	h := flightTo(server, nil)
-	_, _ = client.Write(append(record(23, 80), record(23, 10)[:7]...))
-	deadline := time.Now().Add(2 * time.Second)
-	for h.restArrived() != 85 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if n := h.restArrived(); n != 85 {
-		t.Errorf("a record of 85 bytes and part of one in the socket, but %d bytes of the rest", n)
-	}
-}
-
-// Review note on fa38f2d: a byte, or a complete record too short for
-// CertificateVerify and Finished, is not the rest of the flight; nor is
-// any flight spared once afterCheck passed.
-func TestAByteOrAShortRecordIsNotTheRestOfTheFlight(t *testing.T) {
-	a, _ := net.Pipe()
-	stalled := func(rest []byte, ago time.Duration) bool {
-		r := &registration{limit: flightTo(a, rest), flightMin: minRestOfFlight, checkedAt: time.Now().Add(-ago)}
-		return flightStalled(r, flightGap)
-	}
-	whole := record(23, minRestOfFlight-5)
-	for _, c := range []struct {
-		name string
-		rest []byte
-		ago  time.Duration
-		want bool
-	}{
-		{"the certificate and one byte", []byte{23}, 150 * time.Millisecond, true},
-		{"the certificate and a complete short record", record(23, 20), 150 * time.Millisecond, true},
-		{"the certificate and many short records", append(append(record(23, 20), record(23, 20)...), record(23, 20)[:10]...), 150 * time.Millisecond, true},
-		{"the whole flight", whole, 150 * time.Millisecond, false},
-		{"the whole flight, too young to tell", nil, 50 * time.Millisecond, false},
-		{"the whole flight, past afterCheck", whole, afterCheck, true},
-	} {
-		if got := stalled(c.rest, c.ago); got != c.want {
-			t.Errorf("%s: stalled %v, want %v", c.name, got, c.want)
-		}
-	}
-}
-
-// restOfFlight is never more than a real TLS 1.3 client sends after its
-// certificate, for each key type (ECDSA signatures vary in length: many
-// tries).
-func TestRestOfFlightIsWhatARealClientSends(t *testing.T) {
-	keys := map[string]func() (any, any){
-		"ed25519": func() (any, any) { pub, priv, _ := ed25519.GenerateKey(rand.Reader); return pub, priv },
-		"ecdsa p256": func() (any, any) {
-			k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-			return &k.PublicKey, k
-		},
-		"ecdsa p384": func() (any, any) {
-			k, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
-			return &k.PublicKey, k
-		},
-		"rsa 2048": func() (any, any) { k, _ := rsa.GenerateKey(rand.Reader, 2048); return &k.PublicKey, k },
-	}
-	for name, gen := range keys {
-		pub, priv := gen()
-		tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
-		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
-		need := restOfFlight(cert.Certificate)
-		tries := 1
-		if strings.HasPrefix(name, "ecdsa") {
-			tries = 200
-		}
-		least := int64(1 << 30)
-		for range tries {
-			cc, sc := net.Pipe()
-			h := &handshakeConn{Conn: sc, left: -1}
-			srv := tls.Server(h, &tls.Config{Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequireAnyClientCert, MinVersion: tls.VersionTLS13, SessionTicketsDisabled: true})
-			cli := tls.Client(cc, &tls.Config{InsecureSkipVerify: true, Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13})
-			done := make(chan error, 1)
-			go func() { done <- cli.Handshake() }()
-			if err := srv.Handshake(); err != nil {
-				t.Fatal(name, err)
-			}
-			<-done
-			h.mu.Lock()
-			least = min(least, h.frame.rest)
-			h.mu.Unlock()
-			cc.Close() // not cli.Close: its close_notify would block on the pipe
-			sc.Close()
-		}
-		if least < int64(need) {
-			t.Errorf("%s: a real client sent %d bytes after its certificate's record, restOfFlight wants %d", name, least, need)
-		}
-		t.Logf("%s: real client at least %d bytes, restOfFlight %d", name, least, need)
+	other := add("203.0.113.1", 120*time.Millisecond)
+	// At the cap of all, a newcomer of a fresh source: a stalled one goes,
+	// the one certified first (192.0.2.1's stallB).
+	a2, _ := net.Pipe()
+	n := &registration{keys: f.sourceKeys("198.51.100.200"), raw: a2, limit: &handshakeConn{Conn: a2}}
+	f.await(n)
+	if !f.certify(n) || !stallB.shed || unchecked.shed || other.shed {
+		t.Errorf("cap of all: newcomer shed %v; stalled %v, unchecked %v, other stalled %v", n.shed, stallB.shed, unchecked.shed, other.shed)
 	}
 }
 

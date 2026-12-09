@@ -3,8 +3,6 @@ package server
 import (
 	"container/list"
 	"context"
-	"crypto/ecdsa"
-	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -567,7 +565,6 @@ type registration struct {
 	certEl    *list.Element   // in f.certified from its certificate until the handshake ends
 	ctEls     []*list.Element // in f.ctSources, beside certEl
 	checkedAt time.Time       // when its certificate check returned; zero before
-	flightMin int             // the least bytes of complete records the rest of its flight takes (restOfFlight)
 	ctReserve bool            // it holds a place of its source's certified reserve
 	started   bool            // the client asked for the registration protocol
 	arrived   bool            // its certificate arrived
@@ -778,11 +775,9 @@ func mostLoaded(m map[string]*list.List) (*list.List, float64) {
 // bounded too: half of MaxPending in all and half of MaxPendingPerSource
 // per source (twice per /56, four times per /48). Room is made like this:
 //
-//   - First goes a registration whose flight stalled: flightGap after its
-//     check, not enough complete records past the certificate's came for
-//     CertificateVerify and Finished, or afterCheck passed whatever came
-//     (flightStalledIn), of r's own source first, then the longest stalled
-//     of all.
+//   - First goes a registration whose flight stalled: its handshake has
+//     not ended flightGap after its check (flightStalledIn), of r's own
+//     source first, then the longest stalled of all.
 //   - At the per-source cap a source evicts only its own: half its places
 //     are a reserve, kept until the holder waited checkedGrace after its
 //     check; in the other half the oldest goes at once. (A /56 or /48 at
@@ -922,82 +917,29 @@ func (f *Front) certifiedCaps() (all, perSource int) {
 }
 
 // flightGap is how long after its certificate was checked a registration
-// may go without the rest of its flight (below; read, or waiting in the
-// socket) before its flight counts as stalled. A TLS 1.3 client
-// sends Certificate, CertificateVerify and Finished in one flight, in one
-// write: whatever its distance, the rest arrives with the certificate.
-// Only a client that holds it back (or a lost segment: that client dials
-// again) leaves a gap. The time counts from the check's end, so waiting
-// for the server's own check slot never counts against the client; a
-// client that packs the whole flight in one record has nothing past it,
-// but its handshake ends at once after the check.
-//
-// "The rest" is complete records past the certificate's, totalling at
-// least what CertificateVerify and Finished take for the certificate's key
-// (restOfFlight): a byte, or a short record, is not the rest. And no flight
-// is spared past afterCheck: a registration whose handshake has not ended
-// then counts as stalled whatever arrived (its deadline closes it too).
+// may go without its handshake ending before it counts as stalled. A TLS
+// 1.3 client sends Certificate, CertificateVerify and Finished in one
+// flight, in one write: whatever its distance, the rest is in the socket
+// when the check returns. What is left then is the server's own work, all
+// of it CPU: verifying CertificateVerify's signature and Finished. No
+// server resource is waited for between the check's end and the end of the
+// handshake (the check slot is given back before checkedAt is set). Only a
+// client that holds back or splits its flight leaves a gap (a lost segment
+// too: that client dials again). Whatever the client sent counts for
+// nothing: a fragment of CertificateVerify is no progress.
 const flightGap = 100 * time.Millisecond
 
-// flightStalled tells whether e's flight stalled for at least gap after
-// its check.
+// flightStalled tells whether e's handshake has not ended gap after its
+// check. A registration leaves the certified set when its handshake ends,
+// so one still in it has not ended.
 func flightStalled(e *registration, gap time.Duration) bool {
-	if e.checkedAt.IsZero() {
-		return false
-	}
-	age := time.Since(e.checkedAt)
-	switch {
-	case age < gap:
-		return false
-	case age >= afterCheck || e.limit == nil:
-		return true
-	}
-	return e.limit.restArrived() < max(e.flightMin, minRestOfFlight)
-}
-
-// Sizes of the rest of a TLS 1.3 client's flight, in bytes on the wire.
-const (
-	// recordOverhead is a protected record's header (5), inner content
-	// type (1) and AEAD tag (16).
-	recordOverhead = 5 + 1 + 16
-	// finishedMin is a Finished message: its header (4) and the verify
-	// data, 32 bytes for SHA-256, the shortest hash TLS 1.3 uses.
-	finishedMin = 4 + 32
-	// verifyHeader is CertificateVerify without its signature: the
-	// message header (4), the algorithm (2) and the signature length (2).
-	verifyHeader = 4 + 2 + 2
-	// minRestOfFlight is the least of all: an Ed25519 signature (64) in
-	// one record with Finished.
-	minRestOfFlight = recordOverhead + verifyHeader + 64 + finishedMin
-)
-
-// restOfFlight is the least the rest of the flight of the client whose
-// certificate chain is raw takes: CertificateVerify, with the shortest
-// signature its key makes, and Finished, in one record.
-func restOfFlight(raw [][]byte) int {
-	sig := 64
-	if len(raw) > 0 {
-		if leaf, err := x509.ParseCertificate(raw[0]); err == nil {
-			switch k := leaf.PublicKey.(type) {
-			case *rsa.PublicKey:
-				sig = k.Size()
-			case *ecdsa.PublicKey:
-				// A DER sequence of two integers of the curve's size;
-				// either may be a byte shorter (a leading zero), rarely
-				// more: allow two bytes less than the usual shortest.
-				n := (k.Curve.Params().BitSize + 7) / 8
-				sig = 2 + 2*(2+n) - 2
-			}
-		}
-	}
-	return recordOverhead + verifyHeader + sig + finishedMin
+	return !e.checkedAt.IsZero() && time.Since(e.checkedAt) >= gap
 }
 
 // flightStalledIn is a registration of l whose flight stalled flightGap,
 // the one certified first, or nil.
 func flightStalledIn(l *list.List) *registration {
-	// l is in the order of certify, about that of the checks: the first
-	// match, so the scan costs one look at the socket in the common case.
+	// l is in the order of certify, about that of the checks.
 	if l == nil {
 		return nil
 	}
@@ -1016,7 +958,6 @@ const checkedGrace = 250 * time.Millisecond
 
 // longestStalled is the registration of l whose check returned first
 // among those whose flight stalled at least grace (flightStalled), or nil.
-// One whose flight came whole is not taken for stalled before afterCheck.
 func longestStalled(l *list.List, grace time.Duration) *registration {
 	return longestStalledWhere(l, grace, func(*registration) bool { return true })
 }
@@ -1215,9 +1156,8 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 			}
 			err := f.verifyWorkload(raw)
 			<-f.slots()
-			need := restOfFlight(raw)
 			f.mu.Lock()
-			r.checkedAt, r.flightMin = time.Now(), need
+			r.checkedAt = time.Now()
 			f.mu.Unlock()
 			// CertificateVerify and Finished come in the same flight as
 			// the certificate.
@@ -1500,85 +1440,6 @@ type handshakeConn struct {
 	left  int // bytes the client may still send; -1: no limit
 	first bool
 	over  bool
-	frame framing
-}
-
-// framing follows the record framing of what the client sent, to tell
-// how much of the rest of its flight came after its first encrypted record
-// (the one with its certificate): off bytes so far, the next record's
-// header at next, hdr the header read so far, firstEnd the end of the first
-// record of type 23 (0 until known), rest the bytes of the complete records
-// after it.
-type framing struct {
-	off, next, firstEnd, rest int64
-	hdr                       [5]byte
-	hn                        int
-}
-
-// track follows the record framing over b, the next bytes the client sent.
-func (f *framing) track(b []byte) {
-	for len(b) > 0 {
-		if f.off < f.next {
-			skip := min(f.next-f.off, int64(len(b)))
-			f.off += skip
-			b = b[skip:]
-			if f.off == f.next {
-				f.recordDone()
-			}
-			continue
-		}
-		take := copy(f.hdr[f.hn:], b)
-		f.hn += take
-		f.off += int64(take)
-		b = b[take:]
-		if f.hn == len(f.hdr) {
-			f.next = f.off + (int64(f.hdr[3])<<8 | int64(f.hdr[4]))
-			if f.hdr[0] == 23 && f.firstEnd == 0 {
-				f.firstEnd = f.next
-			}
-			f.hn = 0
-			if f.off == f.next {
-				f.recordDone()
-			}
-		}
-	}
-}
-
-// recordDone counts the record that ends at off.
-func (f *framing) recordDone() {
-	if f.firstEnd > 0 && f.next > f.firstEnd {
-		f.rest += 5 + (int64(f.hdr[3])<<8 | int64(f.hdr[4]))
-	}
-}
-
-// track follows the record framing over b. The caller holds mu.
-func (c *handshakeConn) track(b []byte) { c.frame.track(b) }
-
-// restArrived is the bytes of complete records after the client's first
-// encrypted record: read already, or waiting in the socket.
-func (c *handshakeConn) restArrived() int {
-	var buf [4096]byte
-	for range 3 {
-		c.mu.Lock()
-		f := c.frame
-		c.mu.Unlock()
-		if f.firstEnd == 0 {
-			return 0
-		}
-		off := f.off
-		f.track(buf[:peek(c.Conn, buf[:])])
-		// A read between the copy and the peek would hide its bytes
-		// from both: look again.
-		c.mu.Lock()
-		moved := c.frame.off != off
-		c.mu.Unlock()
-		if !moved {
-			return int(f.rest)
-		}
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return int(c.frame.rest)
 }
 
 func (c *handshakeConn) Read(p []byte) (int, error) {
@@ -1595,7 +1456,6 @@ func (c *handshakeConn) Read(p []byte) (int, error) {
 	}
 	n, err := c.Conn.Read(p)
 	c.mu.Lock()
-	c.track(p[:n])
 	if c.left > 0 {
 		c.left = max(c.left-n, 0)
 	}

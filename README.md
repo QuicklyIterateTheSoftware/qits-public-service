@@ -112,7 +112,8 @@ Each claim also lists the cookie names its service may set under that prefix (`"
 an application declares more than 4 names over all its prefixes, where all claims together declare
 more than 31, or where a name is not 1 to 32 of `A-Z a-z 0-9 _ -` starting with a letter or digit
 (the names the client libraries forward), is a platform login cookie's (`qits-session`,
-`qits-device`, in any case and with `_` for `-`), or comes twice on one prefix.
+`qits-device`, `qits-sid` (the prepared new name of `qits-session`), in any case and with `_` for
+`-`), or comes twice on one prefix.
 
 ## Registration (contract C3)
 
@@ -468,22 +469,21 @@ worst case fits it:
   Registrations are TLS 1.3 only, so a client sends Certificate, CertificateVerify and Finished in
   one flight, in one write: whatever its distance, the rest arrives with the certificate. Room is
   made like this:
-  - First goes a registration whose flight stalled: 100 ms after its certificate was checked, the
-    complete records past the certificate's (read, or waiting in the socket) are still fewer bytes
-    than CertificateVerify and Finished take for the certificate's key (Ed25519 130, ECDSA P-256
-    134, RSA 2048 322; a real client sends 22 more). A byte, or a short record, does not count.
-    Its own source's first, then the longest stalled of all. The time counts from the end of the check, so waiting
-    for the server's own check slot never counts against a client. 100 ms: an honest flight has no
-    gap at all, whatever the distance; only a lost segment makes one (a retransmit takes 200 ms or
-    more), and that client dials again.
+  - First goes a registration whose flight stalled: its handshake has not ended 100 ms after its
+    certificate check ended, whatever it sent (a fragment of CertificateVerify is no progress). Its
+    own source's first, then the longest stalled of all. An honest flight is already in the socket
+    when the check ends, and what is left is the server's own CPU work (one signature): measured
+    under a flood with the check slots full, at most 2.7 ms (11 ms with the race detector). No
+    server resource is waited for after the check, and the wait for a check slot comes before it,
+    so neither counts against a client. Only a client that holds back or splits its flight leaves
+    a gap (a lost segment too: that client dials again).
   - At a source's cap it evicts only its own: half its places are a reserve, where only a stalled
     flight gives way; in the other half the oldest goes at once.
   - At the cap of all, a source holding more than its fair share (256 over the sources holding
     any), or more than the new one's source would, loses its longest-stalled one, else its oldest
     outside its reserve.
-  - Else the new one ends as busy and its client dials again. A registration whose flight came
-    whole is not closed for being slow, but only until 1 s after its check: then its handshake
-    must have ended, or it counts as stalled and its deadline closes it.
+  - Else the new one ends as busy and its client dials again. Without pressure a stalled
+    registration is closed by its deadline, 1 s after its check.
 
   Measured with a real TLS 1.3 client 100 ms away each way (behind a proxy that delays every
   flight, and with 1 % of the chunks split as by a lost segment) under 600 connections at once that
@@ -584,7 +584,7 @@ logs one WARN line per 10 s with the counts, and the summary line counts every r
 ## Known limit: one site with the platform
 
 `public.qits.<domain>` is one origin for every claimant, and the same site as every private host
-(`*.qits.<domain>`, the idp included). The platform's login cookies (`qits-session`, `qits-device`)
+(`*.qits.<domain>`, the idp included). The platform's login cookies (`qits-session`, `qits-device`; `qits-sid` once renamed)
 are set by qits-idp for the whole domain, and private services admit every https origin under it.
 qits-public closes what this would give a claimant, with two rules (checked in headless Chrome,
 `internal/story/browser_test.go`):
