@@ -84,12 +84,13 @@ func revision(bin string) int {
 //   - --disable-gpu: there is none.
 //   - no network of its own (component updates, safe browsing, metrics,
 //     GCM): Chrome tried to reach Google from the CI step.
+//   - --enable-logging=stderr: a failed load names its net::ERR_ code.
 //   - its own profile per chromeAt (--user-data-dir), so cookies persist
 //     between that chromeAt's pages and nowhere else.
 var chromeFlags = []string{"--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
 	"--disable-background-networking", "--disable-component-update", "--disable-default-apps",
 	"--disable-sync", "--no-first-run", "--metrics-recording-only", "--disable-breakpad",
-	"--ignore-certificate-errors"}
+	"--ignore-certificate-errors", "--enable-logging=stderr"}
 
 // pageTimeout is how long one page may take. The shell answers in about a
 // second; a CI node runs several steps at once.
@@ -97,8 +98,9 @@ const pageTimeout = 30 * time.Second
 
 // chromeAt runs headless Chrome with one profile (cookies persist from one
 // call to the next) and returns the page's body text after scripts ran.
-// A run that hits pageTimeout is tried once more; a run that ends with a
-// wrong page is not (the caller sees the page).
+// A run that hits pageTimeout, or whose load failed with
+// ERR_NETWORK_CHANGED, is tried once more; a run that ends with a wrong
+// page or another load error is not (the caller sees it).
 func chromeAt(t *testing.T, extra ...string) func(url string) string {
 	t.Helper()
 	bin := browserBinary(t)
@@ -108,8 +110,8 @@ func chromeAt(t *testing.T, extra ...string) func(url string) string {
 		args := append(append(append([]string{}, chromeFlags...), "--user-data-dir="+dir,
 			"--virtual-time-budget=4000", "--dump-dom"), extra...)
 		out, timedOut, err := runChrome(bin, append(args, url))
-		if timedOut {
-			t.Logf("chrome %s: no answer in %s, trying once more", url, pageTimeout)
+		if timedOut || networkChanged(err) {
+			t.Logf("chrome %s: no answer in %s or the machine's network changed, trying once more: %v", url, pageTimeout, err)
 			out, timedOut, err = runChrome(bin, append(args, url))
 		}
 		if err != nil {
@@ -125,6 +127,13 @@ func chromeAt(t *testing.T, extra ...string) func(url string) string {
 	}
 }
 
+// networkChanged says whether Chrome's page load failed because the
+// machine's network interfaces changed (Docker creating a network on a
+// workstation): not a result of the page.
+func networkChanged(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "net::ERR_NETWORK_CHANGED")
+}
+
 // reaper makes the test process the subreaper of its descendants once:
 // Chrome's children left behind when Chrome ends are then the test's to
 // reap (runChrome), not the container's first process's, which in a CI
@@ -138,6 +147,7 @@ func runChrome(bin string, args []string) (string, bool, error) {
 	var out strings.Builder
 	cmd := exec.Command(bin, args...)
 	cmd.Stdout = &out
+	cmd.Stderr = &lastBytes{n: 2048}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		return "", false, err
@@ -152,8 +162,27 @@ func runChrome(bin string, args []string) (string, bool, error) {
 	timer.Stop()
 	_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	reapGroup(pgid)
+	if err != nil {
+		err = fmt.Errorf("%w; stderr ends: %s", err, cmd.Stderr)
+	}
 	return out.String(), timedOut.Load(), err
 }
+
+// lastBytes keeps the last n bytes written to it.
+type lastBytes struct {
+	n int
+	b []byte
+}
+
+func (l *lastBytes) Write(p []byte) (int, error) {
+	l.b = append(l.b, p...)
+	if len(l.b) > l.n {
+		l.b = l.b[len(l.b)-l.n:]
+	}
+	return len(p), nil
+}
+
+func (l *lastBytes) String() string { return string(l.b) }
 
 // requests records what a test server saw.
 type requests struct {
