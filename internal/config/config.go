@@ -448,7 +448,9 @@ const (
 // Budget is the worst case the limits allow, in bytes. With the defaults:
 //
 //	256 handshakes  × 80 KiB    20 MiB
-//	512 pending     × 80 KiB    40 MiB
+//	512 pending     × 80 KiB    40 MiB  (until the handshake completed; 512
+//	                                     stalled after their certificate
+//	                                     measured 24 MiB of heap)
 //	 64 checks      × 100 KiB    6.3 MiB
 //	256 connections × 150 KiB   37.5 MiB
 //	128 sessions    × 430 KiB   53.8 MiB

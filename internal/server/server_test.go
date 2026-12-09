@@ -254,6 +254,8 @@ type limitedEnv struct {
 	public *testpki.CA
 	good   tls.Certificate
 	bad    tls.Certificate
+	// user is signed by the anchors for a user principal.
+	user   tls.Certificate
 	counts *stats.Stats
 	logged *lockedLog
 	front  *server.Front
@@ -286,7 +288,8 @@ func startLimited(t *testing.T, maxRegistering int, tune ...func(*server.Front))
 	}
 	e := &limitedEnv{addr: ln.Addr().String(), public: public, counts: &stats.Stats{}, logged: &lockedLog{},
 		good: anchors.Application(t, "dev", "qits-onboarding-service"),
-		bad:  public.Application(t, "dev", "qits-onboarding-service")}
+		bad:  public.Application(t, "dev", "qits-onboarding-service"),
+		user: anchors.Issue(t, testpki.Spec{URIs: []string{"urn:qits:principal:user:alice"}, EKU: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})}
 	e.front = &server.Front{PublicHost: "public.qits.example.test", Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "qits-public/1",
 		Register:          func(c *tls.Conn) { _, _ = c.Write([]byte("registered\n")) },
 		MaxClientValidity: 24*time.Hour + 10*time.Minute,

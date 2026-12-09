@@ -91,7 +91,7 @@ ruling of 2026-12-08). Every line has `event` where an operator needs to find it
 | `release` | INFO | a service releases its prefixes | `principal`, `instance`, `serial` |
 | `evicted` | WARN, at most once per 10 s | a request stalled on its client is ended to make room (see Memory limits) | `reason: stalled`, `principal`, `session`, `age`, `for`, `running` |
 | `session-end` | INFO | a session ends | `principal`, `instance`, `serial`, `service` |
-| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one), `handshakesShed`, `handshakesTooLarge`, `requestsEvicted`, `rateLimited` (429), `forwardsFailed` (502 or 504: a client or service broke off; logged at most once per 10 s with the count), `connectionsEvicted`, `connectionsRefused`, `requestsRefusedFull` (the memory limits below) |
+| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one), `handshakesShed`, `handshakesWrongName` (another or no server name), `misdirected` (421), `handshakesTooLarge`, `requestsEvicted`, `rateLimited` (429), `forwardsFailed` (502 or 504: a client or service broke off; logged at most once per 10 s with the count), `connectionsEvicted`, `connectionsRefused`, `requestsRefusedFull` (the memory limits below) |
 
 `instance` is what the client sent; `serial` is its workload certificate's serial (hex), which the
 client cannot choose. A line about a session carries both.
@@ -110,8 +110,7 @@ Each claim also lists the cookie names its service may set under that prefix (`"
 an application declares more than 4 names over all its prefixes, where all claims together declare
 more than 31, or where a name is not 1 to 32 of `A-Z a-z 0-9 _ -` starting with a letter or digit
 (the names the client libraries forward), is a platform login cookie's (`qits-session`,
-`qits-device`, in any case and with `_` for `-`), or comes twice on one prefix. The deployer does not write `cookies` yet, so today
-no claim may set a cookie.
+`qits-device`, in any case and with `_` for `-`), or comes twice on one prefix.
 
 ## Registration (contract C3)
 
@@ -167,7 +166,8 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   limit would let anyone on the internet stop every registration. What bounds the CPU instead: at most
   64 certificate checks run at once (`QITS_PUBLIC_MAX_REGISTERING`). A check takes its slot only
   once the client's certificate has arrived and frees it when the check returns, so a client that
-  stalls after its ClientHello holds no slot: it costs a goroutine and a socket. A registration must
+  stalls after its ClientHello holds no slot: it costs a goroutine and a socket. The check admits
+  only an application principal; a certificate of any other kind ends the handshake there. A registration must
   send its certificate within 3 s of its ClientHello (`QITS_PUBLIC_CERT_TIMEOUT`); one whose
   certificate finds every slot in use waits up to 5 s for one (`QITS_PUBLIC_SLOT_WAIT`), then ends
   and its client dials again. At most 512 registrations wait for their certificate at once
@@ -175,8 +175,9 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   source may hold at most 64 of them (`QITS_PUBLIC_MAX_PENDING_PER_SOURCE`; an IPv4 address or an
   IPv6 /64, twice per /56, four times per /48), so a flood from one address cuts only that
   address's own (measured: 20 of 20 registrations from another address went through while one
-  address sent 6000 registration ClientHellos per second). A registration that has sent its
-  certificate has left this count and is never closed for room. Past the cap, half the source's
+  address sent 6000 registration ClientHellos per second). A registration counts here until its
+  handshake completed (CertificateVerify checked), so one that only sent a certificate (whose
+  bytes are public) can still be closed for room. Past the cap, half the source's
   places are a reserve: a place there is kept 250 ms, and a new registration takes one only if one
   is free or its holder waited that long. In the other half the oldest is closed at once. Every
   claiming service of a node dials from the node's address, so a workload on the same node can
@@ -434,6 +435,12 @@ worst case fits it:
   registration's certificate is one leaf of about 1 KiB). Past that the connection is closed at once
   (logged `refused`, `handshake-too-large`, at most once per 10 s; counted `handshakesTooLarge`).
   Go alone would hold a 64 KiB ClientHello or a 256 KiB certificate message in memory.
+- Registrations waiting: 512 in all, 64 per source (see "Registration"). A registration counts
+  until its handshake completed, also after its certificate arrived: the certificate proves
+  nothing until CertificateVerify, and certificate bytes are public. After the certificate was
+  checked it has 1 s for the rest of its flight. Measured: 15 000 connections from 200 addresses
+  that sent a valid certificate and withheld CertificateVerify held 512 goroutines and 24 MiB of
+  heap (before: 9 591 goroutines, 210 MiB, 468 MiB from the system against the 320 MiB limit).
 - Public connections after their handshake: 256 in all, 32 per client address. Past a cap the
   connection idle the longest (in all, or of that address) is closed to make room. A connection is
   busy only while one of its requests holds a forwarding place; one that forwards nothing (an

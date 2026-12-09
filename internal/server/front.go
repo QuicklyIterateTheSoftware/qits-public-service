@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"qits.wohlben.eu/qits-public-service/internal/certsource"
+	"qits.wohlben.eu/qits-public-service/internal/register"
 	"qits.wohlben.eu/qits-public-service/internal/stats"
 )
 
@@ -586,11 +587,11 @@ const waitProtected = 250 * time.Millisecond
 // sourceRoomLocked makes room for r among the waiting registrations of its
 // source keys and returns the ones it closed. The caller holds mu.
 //
-// Every one waiting has sent no certificate yet: one whose certificate
-// arrived has left the list and is never closed for room, so a
-// registration that showed its certificate always comes first. The rest
-// cannot be told apart by what they proved, and all claiming services of
-// one node share its address, so neither by source. What tells them apart
+// None of the waiting ones has proved anything yet: a registration leaves
+// the list only when its handshake completed (CertificateVerify checked);
+// a certificate alone proves nothing, as certificate bytes are public. So
+// they cannot be told apart by what they sent, and all claiming services
+// of one node share its address, so neither by source. What tells them apart
 // is time: a client that answers sends its certificate within its round
 // trip. So a source's places (perSource, twice per /56, four times per
 // /48) are two parts:
@@ -691,9 +692,11 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 		// slot, so the chain check is what the slots bound.
 		ClientAuth:     tls.RequireAnyClientCert,
 		GetCertificate: f.Certs.GetCertificate,
+		// The registration stays among the waiting ones, counted and
+		// sheddable, until its handshake completed: the certificate is no
+		// proof (certificate bytes are public), CertificateVerify is.
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
 			r.arrived = true
-			f.settle(r)
 			_ = r.raw.SetDeadline(time.Now().Add(orDefault(f.SlotWait, 5*time.Second) + certTimeout))
 			wait := time.NewTimer(orDefault(f.SlotWait, 5*time.Second))
 			defer wait.Stop()
@@ -708,7 +711,9 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 			}
 			err := f.verifyWorkload(raw)
 			<-f.slots()
-			_ = r.raw.SetDeadline(time.Now().Add(certTimeout))
+			// CertificateVerify and Finished come in the same flight as
+			// the certificate.
+			_ = r.raw.SetDeadline(time.Now().Add(min(certTimeout, afterCheck)))
 			return err
 		},
 	}
@@ -742,6 +747,10 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 }
 
 // unrecognizedName is a TLS alert record: fatal (2), unrecognized_name (112).
+// afterCheck is how long a registration has, after its certificate was
+// checked, for the rest of its flight (CertificateVerify, Finished).
+const afterCheck = time.Second
+
 var unrecognizedName = []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70}
 
 var (
@@ -777,6 +786,11 @@ func (f *Front) verifyWorkload(raw [][]byte) error {
 	}
 	if _, err := leaf.Verify(x509.VerifyOptions{Roots: f.Anchors, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
 		return fmt.Errorf("the client certificate is not signed by an anchor itself: %w", err)
+	}
+	// Only an application holds a claim: any other principal ends here,
+	// before CertificateVerify.
+	if _, err := register.Principal(leaf); err != nil {
+		return err
 	}
 	return nil
 }
@@ -853,6 +867,9 @@ func (f *Front) handle(accepted net.Conn, public *chanListener) {
 	f.settle(r)
 	if err != nil {
 		_ = raw.Close()
+		f.mu.Lock()
+		shed := r.shed
+		f.mu.Unlock()
 		switch {
 		case limit.tooLarge():
 			f.Stats.HandshakeTooLarge()
@@ -867,12 +884,12 @@ func (f *Front) handle(accepted net.Conn, public *chanListener) {
 			// Scanners and broken clients: not worth more than a debug line.
 			f.log().Debug("a TLS handshake failed", "remote", addr, "error", err)
 			return
+		case shed && r.arrived:
+			f.log().Debug("a registration was closed to make room after its certificate", "remote", addr, "error", err)
+			return
 		case !r.arrived:
 			// Stalled before its certificate, or shed for a newer one:
 			// counted in the summary, no failure of a certificate.
-			f.mu.Lock()
-			shed := r.shed
-			f.mu.Unlock()
 			if !shed {
 				f.Stats.HandshakeStalled()
 			}
