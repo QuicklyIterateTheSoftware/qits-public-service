@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"crypto/tls"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -74,12 +75,21 @@ func TestARegistrationStalledAfterItsCertificateStaysCounted(t *testing.T) {
 	var during runtime.MemStats
 	runtime.ReadMemStats(&during)
 	grew := (int64(during.HeapInuse) - int64(before.HeapInuse)) >> 20
-	t.Logf("15 000 registrations stalled after their certificate: %d goroutines more, heap in use +%d MiB, %d MiB from the OS",
-		goroutines, grew, during.Sys>>20)
-	// At most MaxPending waiting and MaxHandshakes running, each one
-	// goroutine, and some slack.
-	if goroutines > 512+256+100 {
-		t.Errorf("%d goroutines more, want at most %d", goroutines, 512+256+100)
+	ok := 0
+	for range 10 {
+		if registersSlowly(e, "127.0.0.2", 0) {
+			ok++
+		}
+	}
+	t.Logf("15 000 registrations stalled after their certificate: %d goroutines more, heap in use +%d MiB, %d MiB from the OS; honest registrations from another address %d of 10",
+		goroutines, grew, during.Sys>>20, ok)
+	if ok < 9 {
+		t.Errorf("honest registrations from another address %d of 10", ok)
+	}
+	// At most MaxPending waiting, MaxPending/4 certified and
+	// MaxHandshakes running, each one goroutine, and some slack.
+	if goroutines > 512+128+256+100 {
+		t.Errorf("%d goroutines more, want at most %d", goroutines, 512+128+256+100)
 	}
 	if grew > 80 {
 		t.Errorf("heap in use grew %d MiB", grew)
@@ -138,5 +148,41 @@ func TestOnlyAnApplicationCertificateRegisters(t *testing.T) {
 		if registered != (name == "application") {
 			t.Errorf("%s: registered %v (%v)", name, registered, err)
 		}
+	}
+}
+
+// Review note on finding 1: a registration whose certificate arrived is
+// never closed for registrations without one, even while it waits for or
+// runs its check.
+func TestARegistrationWithItsCertificateSurvivesAFloodWithout(t *testing.T) {
+	e := startLimited(t, 0, func(f *server.Front) {
+		f.MaxPendingPerSource, f.MaxPending = 8, 16
+	})
+	inCheck, release := make(chan struct{}, 1), make(chan struct{})
+	server.SetHold(e.front, func() {
+		inCheck <- struct{}{}
+		<-release
+	})
+	done := make(chan bool)
+	go func() { done <- registersSlowly(e, "127.0.0.2", 0) }()
+	<-inCheck
+	hello := helloOf("qits-public/1")
+	var conns []net.Conn
+	for i := range 200 {
+		d := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(fmt.Sprintf("127.0.0.%d", 2+i%20))}}
+		c, err := d.Dial("tcp", e.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = c.Write(hello)
+		conns = append(conns, c)
+	}
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+	if !<-done {
+		t.Error("a registration in its check was closed by a flood of ClientHellos without a certificate")
+	}
+	for _, c := range conns {
+		c.Close()
 	}
 }

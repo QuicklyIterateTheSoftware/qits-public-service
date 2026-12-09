@@ -67,9 +67,11 @@ type Front struct {
 	// check (default 3 s). Before its certificate a registration costs a
 	// goroutine and a socket.
 	CertTimeout time.Duration
-	// MaxPending caps the registrations whose handshake has not completed
+	// MaxPending caps the registrations waiting for their certificate
 	// (default 512). Past it one of the source holding the most is closed
-	// (globalVictimLocked).
+	// (globalVictimLocked). A quarter as many may hold a certificate and
+	// wait for their handshake to end, half of MaxPendingPerSource per
+	// source (certify).
 	MaxPending int
 	// Stats counts failed and limited registration handshakes; nil counts
 	// nothing.
@@ -119,6 +121,8 @@ type Front struct {
 	handshaking *list.List            // public handshakes after it
 	hsSources   map[string]*list.List // the handshakes of silent and handshaking, per source key, oldest first
 	pdSources   map[string]*list.List // the registrations of pending, per source key, oldest first
+	certified   *list.List            // registrations whose certificate arrived, until their handshake ends
+	ctSources   map[string]*list.List // the registrations of certified, per source key, oldest first
 	conns       map[net.Conn]*conn    // public connections after their handshake
 	perSource   map[string]int
 	warned      map[string]time.Time
@@ -532,6 +536,9 @@ type registration struct {
 	handshake *list.Element   // in f.silent or f.handshaking until it is known as a registration, or done
 	in        *list.List      // the list handshake is in
 	pending   *list.Element   // in f.pending until the certificate arrives
+	certEl    *list.Element   // in f.certified from its certificate until the handshake ends
+	ctEls     []*list.Element // in f.ctSources, beside certEl
+	checkedAt time.Time       // when its certificate check returned; zero before
 	started   bool            // the client asked for the registration protocol
 	arrived   bool            // its certificate arrived
 	waitSince time.Time       // when it began to wait for its certificate
@@ -587,11 +594,10 @@ const waitProtected = 250 * time.Millisecond
 // sourceRoomLocked makes room for r among the waiting registrations of its
 // source keys and returns the ones it closed. The caller holds mu.
 //
-// None of the waiting ones has proved anything yet: a registration leaves
-// the list only when its handshake completed (CertificateVerify checked);
-// a certificate alone proves nothing, as certificate bytes are public. So
-// they cannot be told apart by what they sent, and all claiming services
-// of one node share its address, so neither by source. What tells them apart
+// Every one waiting has sent no certificate yet: one whose certificate
+// arrived is among the certified ones (certify), which no newcomer here
+// closes. The rest cannot be told apart by what they sent, and all
+// claiming services of one node share its address, so neither by source. What tells them apart
 // is time: a client that answers sends its certificate within its round
 // trip. So a source's places (perSource, twice per /56, four times per
 // /48) are two parts:
@@ -662,27 +668,27 @@ func (f *Front) sourceRoomLocked(r *registration, perSource int) []*registration
 }
 
 // globalVictimLocked is the waiting registration to close when all of
-// them reach MaxPending: one of the source (IPv4 address or IPv6 /64) that
-// holds the most, so a source at or below its fair share (MaxPending over
-// the sources waiting, at least 1) loses nothing while another holds
-// more. Within that source its oldest outside the reserve goes, else its
-// oldest. When every source holds one, the newcomer r goes. The caller
-// holds mu.
+// them reach MaxPending. The load of a source key is its waiting
+// registrations over its weight (an IPv4 address or IPv6 /64 1, a /56 2,
+// a /48 4: the per-source caps scale the same), so a flood spread over
+// the /64s of one /48 counts as that /48. One of the key with the highest
+// load goes: its oldest outside the reserve, else its oldest. So a source
+// at or below its fair share loses nothing while another key holds more.
+// When no key holds more than its weight (a flood of one registration per
+// source from more than MaxPending sources), the oldest of all goes if it
+// waited waitProtected, else the newcomer r: no place is held for good,
+// and one that a slow client got is kept for that long. The caller holds
+// mu.
 func (f *Front) globalVictimLocked(r *registration) *registration {
-	var most *list.List
-	for k, l := range f.pdSources {
-		if strings.Contains(k, "/") && !strings.HasSuffix(k, "/64") {
-			continue // a /56 or /48: its /64s are counted
+	most, load := mostLoaded(f.pdSources)
+	if most == nil || load <= 1 {
+		old := f.pending.Front().Value.(*registration)
+		if old == r {
+			old = f.pending.Front().Next().Value.(*registration)
 		}
-		if most == nil || l.Len() > most.Len() {
-			most = l
+		if time.Since(old.waitSince) >= waitProtected {
+			return old
 		}
-	}
-	if most == nil {
-		// Shared sources (tests): the oldest of all.
-		return f.pending.Front().Value.(*registration)
-	}
-	if most.Len() <= 1 {
 		return r
 	}
 	var oldest, oldestOut *registration
@@ -704,6 +710,159 @@ func (f *Front) globalVictimLocked(r *registration) *registration {
 	return oldest
 }
 
+// keyWeight is how many times a source's cap a key holds: 1 for an IPv4
+// address or an IPv6 /64, 2 for a /56, 4 for a /48.
+func keyWeight(k string) float64 {
+	switch {
+	case strings.HasSuffix(k, "/56"):
+		return 2
+	case strings.HasSuffix(k, "/48"):
+		return 4
+	}
+	return 1
+}
+
+// mostLoaded is the list of m with the highest load (length over
+// keyWeight) and that load.
+func mostLoaded(m map[string]*list.List) (*list.List, float64) {
+	var most *list.List
+	load := 0.0
+	for k, l := range m {
+		if v := float64(l.Len()) / keyWeight(k); most == nil || v > load {
+			most, load = l, v
+		}
+	}
+	return most, load
+}
+
+// certify moves r, whose certificate arrived, from the waiting
+// registrations into the certified ones, where no registration without a
+// certificate can close it. A certificate proves nothing until
+// CertificateVerify (certificate bytes are public), so this set is
+// bounded too: a quarter of MaxPending in all and half of
+// MaxPendingPerSource per source (twice per /56, four times per /48).
+// Only a registration whose check returned at least waitProtected ago is
+// closed for room, as a client that answers sends CertificateVerify in the
+// same flight as its certificate: at the per-source cap one of the same
+// source, at the cap of all one of the key with the highest load, or one
+// whose check returned that long ago. Past that, an entry already checked
+// of a key with a higher load than r's goes. Otherwise r is refused (false):
+// its client dials again.
+func (f *Front) certify(r *registration) bool {
+	f.mu.Lock()
+	if r.shed {
+		f.mu.Unlock()
+		return false
+	}
+	if r.pending != nil {
+		f.pending.Remove(r.pending)
+		removeSources(f.pdSources, r.keys, r.pdEls)
+		r.pending, r.pdEls = nil, nil
+	}
+	if f.certified == nil {
+		f.certified, f.ctSources = list.New(), map[string]*list.List{}
+	}
+	all, perSource := f.certifiedCaps()
+	var shed []*registration
+	ok := true
+	for i, k := range r.keys {
+		if l := f.ctSources[k]; l != nil && l.Len() >= perSource<<i {
+			v := oldestWhere(l, stale)
+			if v == nil {
+				ok = false
+				break
+			}
+			f.dropCertifiedLocked(v)
+			shed = append(shed, v)
+		}
+	}
+	if ok && f.certified.Len() >= all {
+		if v := f.certifiedVictimLocked(r); v != nil {
+			f.dropCertifiedLocked(v)
+			shed = append(shed, v)
+		} else {
+			ok = false
+		}
+	}
+	if ok {
+		r.certEl = f.certified.PushBack(r)
+		r.ctEls = pushSources(f.ctSources, r.keys, r)
+	}
+	f.mu.Unlock()
+	for _, old := range shed {
+		f.Stats.HandshakeShed()
+		_ = old.raw.Close()
+	}
+	return ok
+}
+
+// certifiedCaps are the caps of the certified registrations, in all and
+// per source.
+func (f *Front) certifiedCaps() (all, perSource int) {
+	pending, per := f.MaxPending, f.MaxPendingPerSource
+	if pending <= 0 {
+		pending = 512
+	}
+	if per <= 0 {
+		per = 64
+	}
+	return max(pending/4, 1), max(per/2, 1)
+}
+
+// stale is a certified registration whose check returned waitProtected
+// ago and whose handshake still did not end.
+func stale(e *registration) bool {
+	return !e.checkedAt.IsZero() && time.Since(e.checkedAt) >= waitProtected
+}
+
+// checked is a certified registration whose check returned.
+func checked(e *registration) bool { return !e.checkedAt.IsZero() }
+
+func oldestWhere(l *list.List, ok func(*registration) bool) *registration {
+	for el := l.Front(); el != nil; el = el.Next() {
+		if e := el.Value.(*registration); ok(e) {
+			return e
+		}
+	}
+	return nil
+}
+
+// certifiedVictimLocked is the certified registration to close for r at
+// the cap of all, or nil (certify). The caller holds mu.
+func (f *Front) certifiedVictimLocked(r *registration) *registration {
+	rLoad := 0.0
+	for _, k := range r.keys {
+		n := 1
+		if l := f.ctSources[k]; l != nil {
+			n += l.Len()
+		}
+		rLoad = max(rLoad, float64(n)/keyWeight(k))
+	}
+	var best *registration
+	bestLoad := 0.0
+	for k, l := range f.ctSources {
+		load := float64(l.Len()) / keyWeight(k)
+		if best != nil && load <= bestLoad {
+			continue
+		}
+		if e := oldestWhere(l, checked); e != nil {
+			best, bestLoad = e, load
+		}
+	}
+	if best != nil && (bestLoad > rLoad || stale(best)) {
+		return best
+	}
+	return oldestWhere(f.certified, stale)
+}
+
+// dropCertifiedLocked takes old out of the certified registrations as
+// shed. The caller holds mu.
+func (f *Front) dropCertifiedLocked(old *registration) {
+	f.certified.Remove(old.certEl)
+	removeSources(f.ctSources, old.keys, old.ctEls)
+	old.certEl, old.ctEls, old.shed = nil, nil, true
+}
+
 // dropPendingLocked takes old out of the waiting registrations as shed.
 // The caller holds mu.
 func (f *Front) dropPendingLocked(old *registration) {
@@ -712,7 +871,7 @@ func (f *Front) dropPendingLocked(old *registration) {
 	old.pending, old.pdEls, old.shed = nil, nil, true
 }
 
-// settle takes r out of the waiting registrations.
+// settle takes r out of the waiting and the certified registrations.
 func (f *Front) settle(r *registration) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -720,6 +879,11 @@ func (f *Front) settle(r *registration) {
 		f.pending.Remove(r.pending)
 		removeSources(f.pdSources, r.keys, r.pdEls)
 		r.pending, r.pdEls = nil, nil
+	}
+	if r.certEl != nil {
+		f.certified.Remove(r.certEl)
+		removeSources(f.ctSources, r.keys, r.ctEls)
+		r.certEl, r.ctEls = nil, nil
 	}
 }
 
@@ -735,11 +899,17 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 		// slot, so the chain check is what the slots bound.
 		ClientAuth:     tls.RequireAnyClientCert,
 		GetCertificate: f.Certs.GetCertificate,
-		// The registration stays among the waiting ones, counted and
-		// sheddable, until its handshake completed: the certificate is no
-		// proof (certificate bytes are public), CertificateVerify is.
+		// From its certificate until its handshake ends the registration
+		// is among the certified ones (certify): counted and bounded, as
+		// the certificate is no proof (certificate bytes are public),
+		// CertificateVerify is, but never closed for one without a
+		// certificate.
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
 			r.arrived = true
+			if !f.certify(r) {
+				f.Stats.HandshakeBusy()
+				return errBusy
+			}
 			_ = r.raw.SetDeadline(time.Now().Add(orDefault(f.SlotWait, 5*time.Second) + certTimeout))
 			wait := time.NewTimer(orDefault(f.SlotWait, 5*time.Second))
 			defer wait.Stop()
@@ -754,6 +924,9 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 			}
 			err := f.verifyWorkload(raw)
 			<-f.slots()
+			f.mu.Lock()
+			r.checkedAt = time.Now()
+			f.mu.Unlock()
 			// CertificateVerify and Finished come in the same flight as
 			// the certificate.
 			_ = r.raw.SetDeadline(time.Now().Add(min(certTimeout, afterCheck)))

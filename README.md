@@ -91,7 +91,7 @@ ruling of 2026-12-08). Every line has `event` where an operator needs to find it
 | `release` | INFO | a service releases its prefixes | `principal`, `instance`, `serial` |
 | `evicted` | WARN, at most once per 10 s | a request stalled on its client is ended to make room (see Memory limits) | `reason: stalled`, `principal`, `session`, `age`, `for`, `running` |
 | `session-end` | INFO | a session ends | `principal`, `instance`, `serial`, `service` |
-| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one), `handshakesShed`, `handshakesWrongName` (another or no server name), `misdirected` (421), `handshakesTooLarge`, `requestsEvicted`, `rateLimited` (429), `forwardsFailed` (502 or 504: a client or service broke off; logged at most once per 10 s with the count), `connectionsEvicted`, `connectionsRefused`, `requestsRefusedFull` (the memory limits below) |
+| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait, or no room among the registrations with a certificate), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one), `handshakesShed`, `handshakesWrongName` (another or no server name), `misdirected` (421), `handshakesTooLarge`, `requestsEvicted`, `rateLimited` (429), `forwardsFailed` (502 or 504: a client or service broke off; logged at most once per 10 s with the count), `connectionsEvicted`, `connectionsRefused`, `requestsRefusedFull` (the memory limits below) |
 
 `instance` is what the client sent; `serial` is its workload certificate's serial (hex), which the
 client cannot choose. A line about a session carries both.
@@ -173,17 +173,22 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   and its client dials again. At most 512 registrations wait for their certificate at once
   (`QITS_PUBLIC_MAX_PENDING`, default 512). One source may hold at most 64 of them
   (`QITS_PUBLIC_MAX_PENDING_PER_SOURCE`; an IPv4 address or an IPv6 /64, twice per /56, four times
-  per /48); past it that source's own are closed (below). Past 512 in all, one of the source that
-  holds the most is closed, so a source holding no more than any other (and so no more than 512
-  divided by the sources waiting) loses none while another holds more. What holds: a flood cuts
-  only the flooding addresses' own registrations as long as another address holds fewer waiting
-  ones than each of them; an honest address waits for one or two at a time. Only when more than
-  512 addresses each hold one is a new registration closed. Measured, 6000 registration
-  ClientHellos per second spread over 1, 8, 9, 10, 50 and 200 addresses, 20 registrations from
-  another address (30 ms per read): 20 of 20 each time (before, when the oldest of all was closed:
-  20, 20, 1, 4, 8 and 11 of 20). A registration counts here until its
-  handshake completed (CertificateVerify checked), so one that only sent a certificate (whose
-  bytes are public) can still be closed for room. Past the cap, half the source's
+  per /48); past it that source's own are closed (below). Past 512 in all, one of the key with the
+  highest load is closed. A key's load is its waiting registrations over its weight (an IPv4
+  address or an IPv6 /64 1, a /56 2, a /48 4), so a flood spread over the /64s of one /48 counts as
+  that /48. What holds: a flood cuts only the flooding keys' own registrations as long as another
+  address holds fewer waiting ones than each flooding key's load; an honest address waits for one or
+  two at a time. When no key holds more than its weight (more than 512 sources each holding one),
+  the oldest of all is closed once it waited 250 ms, else the new one: no place is held for good,
+  but another address then gets a place only about as often as the places turn over (512 per
+  250 ms) against the flood's arrivals. Measured, 20 registrations from another address (30 ms per
+  read): 6000 registration ClientHellos per second spread over 1, 8, 9, 10, 50 and 200 addresses,
+  20 of 20 each time (before, when the oldest of all was closed: 20, 20, 1, 4, 8 and 11 of 20);
+  one waiting registration held from each of 200 addresses, 20 of 20; from each of 2000 addresses
+  (about 27 000 new ones per second), 1 of 20 (0 of 20 when the oldest went at once). A flood
+  from more than 512 sources therefore does delay registrations; a claiming service dials again.
+  Registrations whose certificate arrived are counted apart (below) and never closed for one
+  without a certificate. Past the cap, half the source's
   places are a reserve: a place there is kept 250 ms, and a new registration takes one only if one
   is free or its holder waited that long. In the other half the oldest is closed at once. Every
   claiming service of a node dials from the node's address, so a workload on the same node can
@@ -447,12 +452,19 @@ worst case fits it:
   registration's certificate is one leaf of about 1 KiB). Past that the connection is closed at once
   (logged `refused`, `handshake-too-large`, at most once per 10 s; counted `handshakesTooLarge`).
   Go alone would hold a 64 KiB ClientHello or a 256 KiB certificate message in memory.
-- Registrations waiting: 512 in all, 64 per source (see "Registration"). A registration counts
-  until its handshake completed, also after its certificate arrived: the certificate proves
-  nothing until CertificateVerify, and certificate bytes are public. After the certificate was
-  checked it has 1 s for the rest of its flight. Measured: 15 000 connections from 200 addresses
-  that sent a valid certificate and withheld CertificateVerify held 512 goroutines and 24 MiB of
-  heap (before: 9 591 goroutines, 210 MiB, 468 MiB from the system against the 320 MiB limit).
+- Registrations waiting for their certificate: 512 in all, 64 per source (see "Registration").
+- Registrations whose certificate arrived, until their handshake ends: 128 in all (a quarter of
+  `QITS_PUBLIC_MAX_PENDING`), 32 per source (half of `QITS_PUBLIC_MAX_PENDING_PER_SOURCE`; twice
+  per /56, four times per /48). The certificate proves nothing until CertificateVerify, and
+  certificate bytes are public, so this state is capped too. After its check a registration has
+  1 s for the rest of its flight, which a client that answers sends with its certificate. Past a
+  cap, one whose check returned 250 ms ago is closed (at the cap of all: of the key with the
+  highest load), else a checked one of a key with a higher load than the new one's, else the new
+  one ends as busy and its client dials again. A registration without a certificate never closes
+  one here. Measured: 15 000 connections from 200 addresses that sent a valid certificate and
+  withheld CertificateVerify held 128 goroutines and 13 MiB of heap, and 10 of 10 registrations
+  from another address went through (before: 9 591 goroutines, 210 MiB, 468 MiB from the system
+  against the 320 MiB limit).
 - Public connections after their handshake: 256 in all, 32 per client address. Past a cap the
   connection idle the longest (in all, or of that address) is closed to make room. A connection is
   busy only while one of its requests holds a forwarding place; one that forwards nothing (an
@@ -532,7 +544,7 @@ the caps would then not tell clients apart. `deployment_test.go` requires host m
 refuses the removed `QITS_PUBLIC_CLIENT_ADDRESSES`. The service cannot see from inside whether a
 mesh stands in front of it.
 
-`internal/config` `Budget` adds up the worst case of every limit (~237 MiB with the defaults). At
+`internal/config` `Budget` adds up the worst case of every limit (~247 MiB with the defaults). At
 start the service reads the container's memory from its cgroup, sets the Go heap's soft limit to
 85 % of it, and refuses to start if the worst case does not fit under that. A limit past its cap
 logs one WARN line per 10 s with the counts, and the summary line counts every refusal.
