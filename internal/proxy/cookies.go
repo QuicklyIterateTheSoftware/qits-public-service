@@ -117,18 +117,28 @@ func cookieMAC(key []byte, prefix, name, value, browser, issued string) string {
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil)[:16])
 }
 
-// browserSecret is the request's BrowserCookie, or "" if it has none of
-// the right form.
-func browserSecret(lines []string) string {
+// browserSecret is the request's BrowserCookie, and whether the request
+// holds more than one pair of that name. Another host cannot set a
+// __Host- cookie, but it can make the header carry a second such pair (a
+// nameless cookie whose value is "__Host-qpb=..." is sent as just that
+// value). So a request with more than one, or one of the wrong form, has
+// no secret: none of its claim cookies passes, and the answer sets a new
+// one.
+func browserSecret(lines []string) (secret string, renew bool) {
+	n := 0
 	for _, line := range lines {
 		for _, part := range strings.Split(line, ";") {
 			name, value, ok := strings.Cut(strings.Trim(part, " \t"), "=")
-			if ok && name == BrowserCookie && len(value) == secretLen && base64url(value) {
-				return value
+			if ok && name == BrowserCookie {
+				n++
+				secret = value
 			}
 		}
 	}
-	return ""
+	if n != 1 || len(secret) != secretLen || !base64url(secret) {
+		return "", n > 0
+	}
+	return secret, false
 }
 
 func base64url(v string) bool {
@@ -186,7 +196,10 @@ func (h *Handler) cookies(lines []string, a *answer, sess *routing.Session) []st
 		}
 		out = append(out, built.String())
 	}
-	if len(out) > 0 {
+	if a.renew && browser == "" {
+		browser = newSecret()
+	}
+	if len(out) > 0 || a.renew {
 		// Sent again with every answer that sets a claim cookie, so it
 		// lives as long as they may.
 		secret := &http.Cookie{Name: BrowserCookie, Value: browser, Path: "/", Secure: true, HttpOnly: true,
@@ -227,55 +240,65 @@ func strictCookie(c *http.Cookie) bool {
 
 // requestCookies builds the Cookie header for the service of prefix from
 // the browser's: only claim cookies that verify (see the top of this
-// file), as name=value, at most one per name, at most maxRequestCookies
+// file), as name=value, none of a name that comes twice, at most maxRequestCookies
 // and maxRequestCookieBytes (the rest is dropped, the request still goes).
 // Pairs are split at ";" and trimmed of SP and HTAB only, as a browser
 // does; the marker is matched on the raw name. "" when none is left.
 func (h *Handler) requestCookies(lines []string, prefix string, now time.Time) string {
-	browser := browserSecret(lines)
+	browser, _ := browserSecret(lines)
 	if browser == "" {
 		return ""
 	}
 	marker := cookieMarker(prefix)
 	keys := h.keys()
-	var out []string
-	seen := map[string]bool{}
-	size := 0
+	// A name that comes more than once passes not at all: another host may
+	// have planted one of them, and which comes first is its choice.
+	type pair struct{ name, value string }
+	var pairs []pair
+	count := map[string]int{}
 	for _, line := range lines {
 		for _, part := range strings.Split(line, ";") {
 			name, value, ok := strings.Cut(strings.Trim(part, " \t"), "=")
 			if !ok || !isToken(name) || !strings.HasPrefix(name, marker) {
 				continue
 			}
-			name = name[len(marker):]
-			if name == "" || seen[name] || len(value) < valueExtra || value[issuedLen] != '.' || value[issuedLen+1+macLen] != '.' {
-				continue
-			}
-			issued, mac, val := value[:issuedLen], value[issuedLen+1:issuedLen+1+macLen], value[valueExtra:]
-			t, err := strconv.ParseInt(issued, 36, 64)
-			if err != nil || !cookieValue(val) {
-				continue
-			}
-			if age := now.Sub(time.Unix(t, 0)); age > CookieMaxAge || age < -time.Minute {
-				continue
-			}
-			valid := false
-			for _, k := range keys {
-				if hmac.Equal([]byte(mac), []byte(cookieMAC(k, prefix, name, val, browser, issued))) {
-					valid = true
-				}
-			}
-			if !valid {
-				continue
-			}
-			pair := name + "=" + val
-			if len(out) >= maxRequestCookies || size+len(pair)+2 > maxRequestCookieBytes {
-				continue
-			}
-			seen[name] = true
-			out = append(out, pair)
-			size += len(pair) + 2
+			count[name]++
+			pairs = append(pairs, pair{name, value})
 		}
+	}
+	var out []string
+	size := 0
+	for _, p := range pairs {
+		if count[p.name] != 1 {
+			continue
+		}
+		name, value := p.name[len(marker):], p.value
+		if name == "" || len(value) < valueExtra || value[issuedLen] != '.' || value[issuedLen+1+macLen] != '.' {
+			continue
+		}
+		issued, mac, val := value[:issuedLen], value[issuedLen+1:issuedLen+1+macLen], value[valueExtra:]
+		t, err := strconv.ParseInt(issued, 36, 64)
+		if err != nil || !cookieValue(val) {
+			continue
+		}
+		if age := now.Sub(time.Unix(t, 0)); age > CookieMaxAge || age < -time.Minute {
+			continue
+		}
+		valid := false
+		for _, k := range keys {
+			if hmac.Equal([]byte(mac), []byte(cookieMAC(k, prefix, name, val, browser, issued))) {
+				valid = true
+			}
+		}
+		if !valid {
+			continue
+		}
+		pair := name + "=" + val
+		if len(out) >= maxRequestCookies || size+len(pair)+2 > maxRequestCookieBytes {
+			continue
+		}
+		out = append(out, pair)
+		size += len(pair) + 2
 	}
 	return strings.Join(out, "; ")
 }

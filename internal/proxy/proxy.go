@@ -427,8 +427,9 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
+	browser, renew := browserSecret(r.Header.Values("Cookie"))
 	rp.ServeHTTP(&answerWriter{ResponseWriter: w, h: h, sess: sess,
-		a: answer{prefix: prefix, reqURL: r.URL, publicHost: h.PublicHost, browser: browserSecret(r.Header.Values("Cookie"))}}, r)
+		a: answer{prefix: prefix, reqURL: r.URL, publicHost: h.PublicHost, browser: browser, renew: renew}}, r)
 }
 
 // errUpgrade ends an answer that switches protocols although the request

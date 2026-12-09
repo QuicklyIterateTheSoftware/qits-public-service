@@ -73,6 +73,7 @@ type answer struct {
 	reqURL     *url.URL // the public request's URL
 	publicHost string
 	browser    string // the request's browser secret (browserSecret), or ""
+	renew      bool   // the request held more than one: the answer sets a new one
 }
 
 // answerWriter sits between the reverse proxy and the client. It swallows

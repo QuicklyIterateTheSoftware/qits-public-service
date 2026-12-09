@@ -256,6 +256,12 @@ func TestOneClaimsCookiesStayWithIt(t *testing.T) {
 		m + "sid=0000000.AAAAAAAAAAAAAAAAAAAAAA.forged; Domain=example.test; Path=/onboarding/api/redeem; Secure; Max-Age=600",
 		"__Host-qpb=" + secret + "; Domain=example.test; Path=/; Secure; Max-Age=600",
 		"__Host-qpb=" + secret + "; Path=/; Secure; Max-Age=600",
+		// A nameless cookie whose value reads as the secret: Chrome (as
+		// tested) refuses it, while it keeps a nameless one without "="
+		// and sends it as its bare value. qits-public does not rely on
+		// that: a request with two secrets has none.
+		"=__Host-qpb=" + secret + "; Domain=example.test; Path=/onboarding/api/redeem; Secure; Max-Age=600",
+		"qitsnameless; Domain=example.test; Path=/onboarding/api/redeem; Secure; Max-Age=600",
 	}
 	sibling := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -282,12 +288,16 @@ func TestOneClaimsCookiesStayWithIt(t *testing.T) {
 		// host-only __Host-qpb is the sibling's.
 		got := chrome(siblingURL + "/onboarding/api/redeem/x")
 		t.Logf("%s: the sibling sees %s", name, got)
-		if !strings.Contains(got, claim) || !strings.Contains(got, m+"sid=") || strings.Count(got, "__Host-qpb=") != 1 {
+		if !strings.Contains(got, claim) || !strings.Contains(got, m+"sid=") || !strings.Contains(got, "; qitsnameless;") ||
+			strings.Count(got, "__Host-qpb=") != 1 {
 			t.Fatalf("%s: the planted cookies are not as expected: %q", name, got)
 		}
 	}
-	if got := victim(base + "/onboarding/api/redeem/x"); got != "received Cookie: own=2" {
-		t.Errorf("victim: b received %q, want its own cookie alone", got)
+	// The victim holds two cookies named own now, its own and the planted
+	// one: a name that comes twice passes not at all (no fixation; the
+	// planting host can only make the claim's cookie of that name fail).
+	if got := victim(base + "/onboarding/api/redeem/x"); got != "received Cookie:" {
+		t.Errorf("victim: b received %q, want none of the twice-named own", got)
 	}
 	if got := fresh(base + "/onboarding/api/redeem/x"); got != "received Cookie:" {
 		t.Errorf("fresh browser: b received %q, want nothing of the planted ones", got)

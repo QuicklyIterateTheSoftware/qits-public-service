@@ -217,7 +217,7 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   `X-Qits-Public-Prefix: <prefix>`, `Forwarded: for="_hidden";proto=https`: the client's
   address is not passed on.
 - `Cookie` is built anew: only the claim cookies qits-public set for this claim in this browser
-  (see "Cookies" below), as `<name>=<value>`, at most one per name, at most 16 and 8 KiB (the rest
+  (see "Cookies" below), as `<name>=<value>`, none of a name that comes twice, at most 16 and 8 KiB (the rest
   is dropped, the request still goes). Every other cookie stays behind, whatever its name.
 - qits-public never passes a service's header line on. It parses each value and writes a new line
   from what it parsed, for the allowlist below only; every other header is dropped. (A browser
@@ -275,7 +275,11 @@ its name.
   Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=30 days`, with every answer that sets a claim
   cookie (the same value again when the request had one). A browser takes a `__Host-` cookie only
   from this host itself, so no other host can set or replace it (checked in Chrome). It is never
-  forwarded to a service.
+  forwarded to a service. Another host can still make a request carry a second pair of that name
+  (a nameless cookie is sent as its bare value; Chrome, as tested, refuses one whose value starts
+  `__Host-qpb=`, but qits-public does not rely on that). So a request with more than one
+  `__Host-qpb` pair, equal or not, has no secret: none of its claim cookies passes, and the answer
+  sets a new secret.
 - **A claim cookie.** A service's `name=value` is written as
   `__Secure-qp<12 hex digits of the prefix's SHA-256>-<name>=<issued>.<MAC>.<value>;
   Path=<prefix>; HttpOnly; Secure; SameSite=Lax` (or `Strict`), with the service's `Max-Age` or
@@ -284,11 +288,14 @@ its name.
   of request headers the server answers 431 before qits-public can drop anything).
 - **The MAC** (HMAC-SHA-256, 16 bytes) covers the claim, the name, the value, the browser secret
   and the issue time. A request's claim cookie is forwarded only when the browser secret is
-  present, the MAC holds with it, and the cookie is at most 30 days old.
+  present, the MAC holds with it, and the cookie is at most 30 days old. A marked name that comes
+  more than once passes not at all: another host may have planted one of them, and which comes
+  first is its choice.
 - **What this gives a service:** a cookie it receives was set by qits-public for this claim, in
   this browser, within 30 days, with this value. A cookie another host planted, one copied from
   another browser (the attacker's own valid one), another claim's, or one of another name does
-  not pass. Among cookies of one name only one that verifies passes.
+  not pass. A host that plants a cookie of a claim cookie's name can make that cookie fail (the
+  service sees none of that name), but never make it pass with a value of its choosing.
 - **The key** is derived from the private key of the public certificate (an HMAC over it), so it
   is the same after a restart: users stay signed in across a qits-public release. When the
   certificate is renewed with a new key, the key before keeps verifying until the process ends;

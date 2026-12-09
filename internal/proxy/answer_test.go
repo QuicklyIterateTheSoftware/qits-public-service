@@ -397,8 +397,11 @@ func TestOnlyTheClaimsOwnCookiesReachTheService(t *testing.T) {
 		{"no browser secret", []string{ok("sid", "1")}, ""},
 		{"another browser", []string{"__Host-qpb=BBBBBBBBBBBBBBBBBBBBBB; " + ok("sid", "1")}, ""},
 		{"a browser secret of another form", []string{"__Host-qpb=" + testBrowser + "x; " + ok("sid", "1")}, ""},
-		{"tossed first, own second", []string{qpb + "; " + m + "sid=" + signedAt(testKey, "/b", "sid", "evil", "BBBBBBBBBBBBBBBBBBBBBB", time.Now()) + "; " + ok("sid", "1")}, "sid=1"},
-		{"two that verify", []string{qpb + "; " + ok("sid", "1") + "; " + ok("sid", "2")}, "sid=1"},
+		{"tossed first, own second", []string{qpb + "; " + m + "sid=" + signedAt(testKey, "/b", "sid", "evil", "BBBBBBBBBBBBBBBBBBBBBB", time.Now()) + "; " + ok("sid", "1") + "; " + ok("t", "2")}, "t=2"},
+		{"two that verify", []string{qpb + "; " + ok("sid", "1") + "; " + ok("sid", "2")}, ""},
+		{"two browser secrets", []string{"__Host-qpb=BBBBBBBBBBBBBBBBBBBBBB; " + qpb + "; " + ok("sid", "1")}, ""},
+		{"the same browser secret twice", []string{qpb + "; " + ok("sid", "1"), qpb}, ""},
+		{"a nameless cookie that reads as a secret", []string{"__Host-qpb=BBBBBBBBBBBBBBBBBBBBBB; " + m + "sid=" + signedAt(testKey, "/b", "sid", "evil", "BBBBBBBBBBBBBBBBBBBBBB", time.Now()) + "; " + qpb}, ""},
 		{"older than the maximum age", []string{qpb + "; " + m + "sid=" + signedAt(testKey, "/b", "sid", "1", testBrowser, time.Now().Add(-CookieMaxAge-time.Hour))}, ""},
 		{"issued in the future", []string{qpb + "; " + m + "sid=" + signedAt(testKey, "/b", "sid", "1", testBrowser, time.Now().Add(time.Hour))}, ""},
 		{"case of the marker", []string{qpb + "; " + strings.ToLower(m) + "sid=" + signed("/b", "sid", "1")}, ""},
@@ -507,5 +510,24 @@ func TestTheCookieKeyComesFromTheCertificate(t *testing.T) {
 	k := keys()
 	if len(k) != 2 || !slices.Equal(k[1], a[0]) || slices.Equal(k[0], a[0]) {
 		t.Errorf("after a renewal: %d keys, the old one second: %v", len(k), len(k) == 2 && slices.Equal(k[1], a[0]))
+	}
+}
+
+// A request with more than one browser secret has none: its answer sets a
+// new one, also when the service sets no cookie.
+func TestTwoBrowserSecretsGetANewOne(t *testing.T) {
+	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {})
+	res := getB(t, srv, "/b/x", http.Header{"Cookie": {"__Host-qpb=BBBBBBBBBBBBBBBBBBBBBB; __Host-qpb=" + testBrowser}})
+	var secrets []string
+	for _, c := range res.Cookies() {
+		if c.Name == BrowserCookie {
+			secrets = append(secrets, c.Value)
+		}
+	}
+	if len(secrets) != 1 || secrets[0] == testBrowser || secrets[0] == "BBBBBBBBBBBBBBBBBBBBBB" || len(secrets[0]) != 22 {
+		t.Errorf("the answer set the browser secret %q, want one new one", secrets)
+	}
+	if res := getB(t, srv, "/b/x", http.Header{"Cookie": {"__Host-qpb=" + testBrowser}}); len(res.Cookies()) != 0 {
+		t.Errorf("an answer to one secret set %q", res.Header.Values("Set-Cookie"))
 	}
 }
