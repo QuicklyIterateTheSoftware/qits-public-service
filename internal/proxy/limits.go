@@ -177,9 +177,8 @@ const (
 // that is stalled on its own client (see stalled) and takes its place at
 // once; nothing healthy is ever ended for a waiter. A request that moves
 // its bytes, a long poll, an idle server-sent events stream and a
-// WebSocket are not stalled, nor is a request with a method that is not
-// idempotent whose body the service has in full, unless its client stops
-// reading the answer. The ended request must hold a place that the waiter
+// WebSocket are not stalled, nor is a POST or PATCH whose body the service
+// has in full while it waits for the service's answer. The ended request must hold a place that the waiter
 // can then take, so it must be in every scope that blocks the waiter: the
 // same session when the session is full, the same application when that
 // is full; when only the total is full, it is in the waiter's own
@@ -473,9 +472,9 @@ type progress struct {
 	bytes     float64    // decayed
 	blocked   [2]time.Time
 	streaming atomic.Bool // an event stream or an upgraded connection
-	// nonIdempotent: the request's method is not idempotent (RFC 9110:
-	// not GET, HEAD, OPTIONS, TRACE, PUT or DELETE).
-	nonIdempotent atomic.Bool
+	// acted: a POST or PATCH, which the service may have acted on once it
+	// has the whole body.
+	acted atomic.Bool
 	// What the request waits for the service: its answer's headers once
 	// the request body is sent (bodyDone, headers), or a read of the
 	// answer's body (onService, guarded by mu).
@@ -556,10 +555,12 @@ func (p *progress) stalled(now time.Time, age, window time.Duration, floor, minR
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.decay(now, window)
-	// A request with a method that is not idempotent, whose body the
-	// service has in full, may have been acted on: only its client's
-	// stalled reading of the answer counts, and never the fallback.
-	acted := p.nonIdempotent.Load() && p.bodyDone.Load()
+	// A POST or PATCH whose body the service has in full may have been
+	// acted on: while it waits for the service's answer, its upload's past
+	// waits do not count. Once the answer's headers came, the usual rules
+	// apply (a client that does not read the answer stalls), and a POST
+	// still uploading is like any request.
+	acted := p.acted.Load() && p.bodyDone.Load() && !p.headers.Load()
 	wait := 0.0
 	for dir, b := range p.blocked {
 		if acted && dir == reading {

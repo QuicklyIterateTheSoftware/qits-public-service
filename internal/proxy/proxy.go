@@ -97,6 +97,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+	default:
+		// TRACE, CONNECT and unknown methods are forwarded nowhere.
+		h.Stats.BadRequest()
+		w.Header().Set("Allow", "GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE")
+		http.Error(w, "405 method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	p := r.URL.Path
 	if !canonical(r.URL) {
 		h.Stats.BadRequest()
@@ -164,10 +173,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// The place comes back when the request ends (see release); the
 	// backstop gives it back even if this handler never returns.
-	switch r.Method {
-	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace, http.MethodPut, http.MethodDelete:
-	default:
-		pl.prog.nonIdempotent.Store(true)
+	if r.Method == http.MethodPost || r.Method == http.MethodPatch {
+		pl.prog.acted.Store(true)
 	}
 	backstop := h.backstop(pl)
 	defer func() {

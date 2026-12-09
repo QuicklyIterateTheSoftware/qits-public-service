@@ -167,27 +167,40 @@ func TestTheBackstopGivesThePlaceBack(t *testing.T) {
 	}
 }
 
-// A request whose method is not idempotent and whose body the service has
-// in full may be ended only when it is stalled on its client reading the
-// answer: not for an old wait on its upload, and not by the fallback.
-func TestAReceivedPostIsEndedOnlyWhenItsClientStopsReading(t *testing.T) {
+// A POST or PATCH whose body the service has in full is not ended while it
+// waits for its service, whatever its upload waited before; once the
+// service answered, the usual rules apply: a client that stops reading the
+// answer makes it stalled.
+func TestAReceivedPostIsProtectedOnlyWhileItWaitsForItsService(t *testing.T) {
 	const window = time.Second
 	now := time.Now()
 	start := now.Add(-5 * window)
 	p := &progress{last: start}
-	p.nonIdempotent.Store(true)
-	p.bodyDone.Store(true)
-	p.headers.Store(true)
+	p.acted.Store(true)
 	// It waited the whole window for its upload, then the body was done.
 	p.begin(reading, start)
 	p.end(reading, now.Add(-time.Millisecond), 0, window)
+	p.bodyDone.Store(true)
 	if k := p.stalled(now, 5*window, window, 8192, 1024); k != notStalled {
-		t.Fatalf("a received POST that waited on its upload counts as %d", k)
+		t.Fatalf("a received POST waiting for its service counts as %d", k)
 	}
-	// Now its client stops reading the answer.
+	// The service answers; the client stops reading the answer.
+	p.headers.Store(true)
 	p.begin(writing, now.Add(-window))
 	if k := p.stalled(now, 5*window, window, 8192, 1024); k != onClient {
-		t.Fatalf("a received POST stalled on reading its answer counts as %d, want onClient", k)
+		t.Fatalf("a POST whose client stops reading counts as %d, want onClient", k)
+	}
+}
+
+// A POST still uploading is like any request: stalled on its client.
+func TestAPostStillUploadingCanStall(t *testing.T) {
+	const window = time.Second
+	now := time.Now()
+	p := &progress{last: now.Add(-5 * window)}
+	p.acted.Store(true)
+	p.begin(reading, now.Add(-window))
+	if k := p.stalled(now, 5*window, window, 8192, 1024); k != onClient {
+		t.Fatalf("a POST stalled in its upload counts as %d, want onClient", k)
 	}
 }
 

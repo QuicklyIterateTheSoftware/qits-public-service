@@ -289,10 +289,10 @@ worst case fits it:
   over the last 10 s it spent at least half the time waiting inside a read of its request body or
   a write of its answer, and moved less than 8 KiB/s (8 times the minimum rate); each direction's
   wait counts on its own. Or, the fallback: it is older than 30 s, moved less than 1 KiB/s over the
-  last 10 s, and does not now wait for its service. A request with a method that is not idempotent
-  (not GET, HEAD, OPTIONS, TRACE, PUT or DELETE) whose body the service has in full may have been
-  acted on: it is ended only when its client stops reading the answer, never by the fallback. A
-  request whose client keeps up 8 KiB/s, a long poll, an idle server-sent events stream and a
+  last 10 s, and does not now wait for its service. A POST or PATCH whose body the service has in
+  full may have been acted on: while it waits for the service's answer, the waits of its upload do
+  not count. Once the answer's headers came, the usual rules apply: a client that does not read
+  the answer stalls, whatever the method. A request whose client keeps up 8 KiB/s, a long poll, an idle server-sent events stream and a
   WebSocket are never ended. One stalled on its client goes before one of the fallback; then one of
   an application above its share; then the oldest. The ended request must hold a place the waiter
   can take: in its session when the session is full, in its application when that is full; when
@@ -304,13 +304,16 @@ worst case fits it:
   address. The ended request answers 503 with `Retry-After` if its answer had not started (logged
   `evicted`, `stalled`, at most once per 10 s; counted `requestsEvicted`). Each forwarded request
   can hold yamux's smallest receive window, 256 KiB.
+- Methods other than GET, HEAD, OPTIONS, POST, PUT, PATCH and DELETE (TRACE, CONNECT, unknown
+  ones) answer 405 and are forwarded nowhere (counted `badRequest`).
 - **What the caps cannot do.** Distinct addresses (IPv4 addresses, or IPv6 /48s) that an attacker
   needs to hold every place with requests that are not stalled (long polls, for example):
   - an application with one replica (16 places): 4 addresses (4 each);
   - an application with N ≥ 2 replicas (its 32 places): 4 addresses (8 each, 4 per session);
   - the whole host (64 places): 8 IPv4 addresses (8 each); IPv6 /48s hold up to 32 each, at most
     8 per application, so as few as 2 when 4 or more applications are claimed.
-  Beyond this the answer is DDoS protection upstream of this host, not this host.
+  A sustained attack from more addresses than this needs DDoS protection upstream of this host;
+  this host does not try to tell such an attack from real load.
 - A service's response headers: at most 64 KiB, else 502; they must arrive within 60 s of the
   request, else 504. (Go's transport alone takes 10 MiB and waits for ever.)
 - Registrations waiting for their certificate: 512; claiming sessions: 128.

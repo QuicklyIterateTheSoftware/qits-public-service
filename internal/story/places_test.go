@@ -26,6 +26,12 @@ func (w *builderWriter) Write(p []byte) (int, error) { return w.b.Write(p) }
 // that the server ended (RST_STREAM or END_STREAM) on ended.
 func zeroWindowClient(t *testing.T, e *env, from, path string, n int, ended chan<- uint32) {
 	t.Helper()
+	zeroWindowMethod(t, e, from, "GET", path, n, ended)
+}
+
+// zeroWindowMethod is zeroWindowClient with another method.
+func zeroWindowMethod(t *testing.T, e *env, from, method, path string, n int, ended chan<- uint32) {
+	t.Helper()
 	raw, err := (&net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}).Dial("tcp", e.addr)
 	if err != nil {
 		t.Fatal(err)
@@ -42,7 +48,7 @@ func zeroWindowClient(t *testing.T, e *env, from, path string, n int, ended chan
 	for i := range n {
 		var buf strings.Builder
 		enc := hpack.NewEncoder(&builderWriter{&buf})
-		for _, f := range []hpack.HeaderField{{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "https"},
+		for _, f := range []hpack.HeaderField{{Name: ":method", Value: method}, {Name: ":scheme", Value: "https"},
 			{Name: ":authority", Value: publicHost}, {Name: ":path", Value: path}} {
 			_ = enc.WriteField(f)
 		}
@@ -196,4 +202,56 @@ func honestServed(e *env, from string, want int) (string, bool) {
 		ok = ok && code == want
 	}
 	return strings.Join(got, "; "), ok
+}
+
+// A client cannot switch off eviction by its method: a POST whose answer
+// it never reads (no window) is ended for a waiter like a GET.
+func TestAPostWhoseAnswerIsNeverReadIsEnded(t *testing.T) {
+	e := start(t, options{maxRequests: 2, maxPerSession: 1, maxRequestsPerPrincipal: 1, queueWait: 2 * time.Second,
+		evictAfter: time.Second, sharedSources: true})
+	c := e.dial(t, "qits-onboarding-service")
+	c.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/onboarding/api/redeem/big" {
+			chunk := make([]byte, 32<<10)
+			for range 4096 {
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	mustClaim(t, c, "/onboarding/api/redeem")
+	ended := make(chan uint32, 4)
+	zeroWindowMethod(t, e, "127.0.0.2", "POST", "/onboarding/api/redeem/big", 1, ended)
+	time.Sleep(3 * time.Second)
+	if code := e.getFrom("127.0.0.3", "/onboarding/api/redeem/x"); code != http.StatusNoContent {
+		t.Fatalf("the waiter got %d", code)
+	}
+	select {
+	case <-ended:
+	case <-time.After(time.Second):
+		t.Fatal("the POST was not ended")
+	}
+}
+
+// Methods other than GET, HEAD, OPTIONS, POST, PUT, PATCH and DELETE are
+// answered 405 at the front, forwarded nowhere.
+func TestOtherMethodsAreRefused(t *testing.T) {
+	e := start(t, options{})
+	c := e.dial(t, "qits-onboarding-service")
+	c.Serve(echo("x"))
+	mustClaim(t, c, "/onboarding/api/redeem")
+	for _, m := range []string{"TRACE", "PROPFIND", "FOO"} {
+		req, _ := http.NewRequest(m, e.publicURL+"/onboarding/api/redeem", nil)
+		res, err := e.public.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("%s: %d, want 405", m, res.StatusCode)
+		}
+	}
 }
