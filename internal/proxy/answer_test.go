@@ -239,7 +239,33 @@ func TestOnlyAllowlistedHeadersPass(t *testing.T) {
 		{"Location", "http://idp.example/", ""},
 		{"Location", "javascript:alert(1)", ""},
 		{"Location", "https://u:p@idp.example/", ""},
+		// Spellings of the public host a browser reads as the same origin.
+		{"Location", "https://public.qits.example:443/c", ""},
+		{"Location", "https://public.qits.example:443/b/z", "/b/z"},
+		{"Location", "https://public.qits.example./c", ""},
+		{"Location", "https://PUBLIC.Qits.Example/c", ""},
+		{"Location", "https://PUBLIC.Qits.Example./b/z", "/b/z"},
+		{"Location", "https://public.qits.example:8443/b/z", ""},
+		{"Location", "//public.qits.example/c", ""},
+		{"Location", "//public.qits.example/b/z", "/b/z"},
+		{"Location", `/\public.qits.example/c`, ""},
+		{"Location", `\\public.qits.example/c`, ""},
+		{"Location", "https:public.qits.example/c", ""},
+		{"Location", "https:///public.qits.example/c", ""},
+		{"Location", "https://x@public.qits.example/b/z", ""},
+		{"Location", "/b/%2e%2e/c", ""},
+		{"Location", "/b/%2E%2E%2Fc", ""},
+		{"Location", "/b/z/%2e%2e/%2e%2e/c", ""},
+		{"Location", " /c", ""},
+		{"Location", "/b/z ", "/b/z"}, // the transport trims the value before location sees it
+		{"Location", "https://xn--pblic-7ra.qits.example/c", "https://xn--pblic-7ra.qits.example/c"},
+		{"Location", "https://idp.example:8443/x", "https://idp.example:8443/x"},
+		{"Location", "https://idp.example%2fx/", ""},
+		{"Location", "https://[::1]/", ""},
 	}
+	// Header values with a tab or newline inside cannot be set through a
+	// Go server (it refuses the newline); a tab is refused by location.
+	cases = append(cases, struct{ name, in, want string }{"Location", "/b/\tz", ""})
 	for _, c := range cases {
 		srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set(c.name, c.in)

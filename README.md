@@ -219,8 +219,12 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
     `Content-Language`, `Content-Length`, `Content-Range`, `Accept-Ranges`.
   - Caching: `Cache-Control`, `Pragma`, `Expires` (an invalid date is written as 1970: expired),
     `ETag`, `Last-Modified`, `Age`, `Vary`.
-  - `Location`: on this origin only a path under the claimed prefix (a relative one is resolved
-    against the request); else an absolute `https` URL of another host, without user information.
+  - `Location`: the host is compared as a browser does (lower case, one trailing dot and port 443
+    dropped). On the public host only a path under the claimed prefix passes, written as a path
+    without the host (a relative one is resolved against the request first); another host only as
+    a new absolute `https` URL. Refused: spaces, tabs, backslashes, `https:host` and
+    `https:///host`, user information, another port on the public host, a host that is not plain
+    ASCII letters, digits, `-` and `.` (punycode passes as it is).
   - `Retry-After`, `Allow`; `WWW-Authenticate` with the `Bearer` scheme only (Basic, Digest and
     Negotiate make a browser keep credentials for the whole origin).
   - CORS: `Access-Control-Allow-Origin` (`*` or one origin, never `null`), `-Allow-Methods`,

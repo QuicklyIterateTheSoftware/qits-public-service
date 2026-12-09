@@ -405,33 +405,81 @@ func oneOf(allowed ...string) func(string, *answer) string {
 	}
 }
 
-// location: the same origin only under the claimed prefix, written as an
-// absolute path; another origin only over https, written without user
-// information. Relative references resolve against the public request.
+// location builds a Location anew. On the public origin only a path under
+// the claimed prefix passes, written as a path without the host; another
+// host only over https, written as a new absolute URL. Anything that
+// url.Parse and a browser's (WHATWG) parser could read differently is
+// refused: spaces, tabs, backslashes, "https:host" and "https:///host"
+// forms, user information, a port other than 443 on the public host.
+// Relative references are resolved against the public request here.
 func location(v string, a *answer) string {
-	u, err := url.Parse(strings.TrimSpace(v))
+	if v == "" || strings.ContainsAny(v, " \t\\") || !printable(v) {
+		return ""
+	}
+	u, err := url.Parse(v)
 	if err != nil || u.User != nil || u.Opaque != "" {
 		return ""
 	}
 	same := false
 	switch {
 	case u.Scheme == "" && u.Host == "":
+		if strings.HasPrefix(v, "//") {
+			return "" // "//" with an empty host
+		}
 		u, same = (&url.URL{Path: a.reqURL.Path}).ResolveReference(u), true
-	case u.Scheme == "":
-		u.Scheme = "https"
-	}
-	if !same && (u.Scheme != "https" || !validHost(u.Host)) {
+	case u.Scheme == "" || u.Scheme == "https":
+		// "//host/x" takes the request's scheme, https. A scheme needs
+		// "//" right after it: "https:host" and "https:///host" are read
+		// as the host by a browser.
+		if u.Host == "" || u.Scheme == "https" && !strings.HasPrefix(strings.ToLower(v), "https://") {
+			return ""
+		}
+	default:
 		return ""
 	}
-	if same || strings.EqualFold(u.Host, a.publicHost) {
+	host := ""
+	if !same {
+		var ok bool
+		if host, ok = normalHost(u.Host); !ok {
+			return ""
+		}
+		if name, port, _ := strings.Cut(host, ":"); name == normalName(a.publicHost) {
+			if port != "" {
+				return ""
+			}
+			same = true
+		}
+	}
+	if same {
 		if !routing.Covers(a.prefix, u.Path) || !canonical(u) {
 			return ""
 		}
-		return (&url.URL{Path: u.Path, RawPath: u.RawPath, RawQuery: u.RawQuery, Fragment: u.Fragment, RawFragment: u.RawFragment}).String()
+		return (&url.URL{Path: u.Path, RawQuery: u.RawQuery, Fragment: u.Fragment}).String()
 	}
-	return (&url.URL{Scheme: "https", Host: strings.ToLower(u.Host), Path: u.Path, RawPath: u.RawPath, RawQuery: u.RawQuery,
-		Fragment: u.Fragment, RawFragment: u.RawFragment}).String()
+	return (&url.URL{Scheme: "https", Host: host, Path: u.Path, RawQuery: u.RawQuery, Fragment: u.Fragment}).String()
 }
+
+// normalHost writes host as a browser compares it: lower case, one
+// trailing dot dropped, port 443 dropped. Only ASCII letters, digits, "-"
+// and "." in the name (punycode stays as it is), and a port of digits.
+func normalHost(h string) (string, bool) {
+	name, port, hasPort := strings.Cut(h, ":")
+	name = normalName(name)
+	if !hostName.MatchString(name) || hasPort && !portGrammar.MatchString(port) {
+		return "", false
+	}
+	if hasPort && port != "443" {
+		return name + ":" + port, true
+	}
+	return name, true
+}
+
+func normalName(n string) string { return strings.TrimSuffix(strings.ToLower(n), ".") }
+
+var (
+	hostName    = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$`)
+	portGrammar = regexp.MustCompile(`^[0-9]{1,5}$`)
+)
 
 var hostGrammar = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})(?::\d{1,5})?$`)
 
