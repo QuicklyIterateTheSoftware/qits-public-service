@@ -226,8 +226,9 @@ func TestOneClaimsCookiesStayWithIt(t *testing.T) {
 		case "/set":
 			w.Header().Add("Set-Cookie", fmt.Sprintf("own=%d; Max-Age=600", sets.Add(1)))
 		case "/bomb":
-			for i := range 16 {
-				w.Header().Add("Set-Cookie", fmt.Sprintf("b%s%d=%s; Max-Age=600", r.URL.RawQuery, i, strings.Repeat("x", 3700)))
+			// Every declared name at almost 4 KiB, and names it did not declare.
+			for _, n := range []string{"inside", "root", "own", "strict", "b" + r.URL.RawQuery} {
+				w.Header().Add("Set-Cookie", fmt.Sprintf("%s=%s; Max-Age=600", n, strings.Repeat("x", 3700)))
 			}
 		}
 		leak(w, r)

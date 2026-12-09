@@ -42,11 +42,19 @@ func signedAt(key []byte, prefix, name, value, browser string, at time.Time) str
 }
 
 // answerProxy puts one service (application:b) at /b behind the real
-// Handler. Ported from the sixth review.
+// Handler, with the cookies sid, t, a and b declared. Ported from the sixth
+// review.
 func answerProxy(t *testing.T, service http.HandlerFunc) *httptest.Server {
+	return answerProxyDeclaring(t, []string{"sid", "t", "a", "b"}, service)
+}
+
+// answerProxyDeclaring is answerProxy with other declared cookies. The
+// table is built here, not parsed, so it may declare more than
+// claims.Parse allows.
+func answerProxyDeclaring(t *testing.T, cookies []string, service http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	reg := routing.NewRegistry()
-	table := &claims.Table{Claims: []claims.Claim{{Principal: "application:b", Prefix: "/b"}}}
+	table := &claims.Table{Claims: []claims.Claim{{Principal: "application:b", Prefix: "/b", Cookies: cookies}}}
 	reg.SetTable(1, func(p, x string) bool { return table.Granted(p, x) })
 	sess := &routing.Session{ID: "b#1", Principal: "application:b", Serial: "1",
 		Open: func() (net.Conn, error) {
@@ -103,7 +111,8 @@ func getB(t *testing.T, srv *httptest.Server, path string, header http.Header) *
 // every cookie anew, under the claim's __Host- marker: Path=/, never a
 // Domain (seventh review: only this host can set such a cookie).
 func TestCookiesAreWrittenAnew(t *testing.T) {
-	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
+	declared := []string{"plain", "sid", "deep", "gone", "lax", "none", "__Host-a", "__secure-b", "quote", "bad", "big", "partitioned"}
+	srv := answerProxyDeclaring(t, declared, func(w http.ResponseWriter, r *http.Request) {
 		for _, line := range []string{
 			"plain=1; Path=/; Domain=qits.example",
 			"sid=evil; Path=/b; Path =/; Domain =qits.example", // Go leaves "Path =/" unparsed
@@ -148,15 +157,34 @@ func TestCookiesAreWrittenAnew(t *testing.T) {
 	}
 }
 
-// At most 16 cookies per answer, and the browser secret.
+// At most 16 Set-Cookie lines per answer, and the browser secret.
 func TestCookiesPerAnswerAreCapped(t *testing.T) {
 	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
 		for i := range 40 {
-			w.Header().Add("Set-Cookie", "c"+strings.Repeat("x", i)+"=1")
+			w.Header().Add("Set-Cookie", fmt.Sprintf("sid=%d", i))
 		}
 	})
 	if n := len(getB(t, srv, "/b/x", nil).Header.Values("Set-Cookie")); n != 17 {
 		t.Errorf("%d cookies passed, want 16 and the browser secret", n)
+	}
+}
+
+// Eighth review, finding 1: only the names the claim declares are set, so
+// a service cannot fill the browser's cookie jar (claims.MaxCookies).
+func TestOnlyDeclaredCookiesAreSet(t *testing.T) {
+	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		for i := range 40 {
+			w.Header().Add("Set-Cookie", fmt.Sprintf("c%d=1; Max-Age=600", i))
+		}
+		w.Header().Add("Set-Cookie", "sid=1")
+		w.Header().Add("Set-Cookie", "SID=2")
+	})
+	var names []string
+	for _, c := range getB(t, srv, "/b/x", nil).Cookies() {
+		names = append(names, c.Name)
+	}
+	if want := []string{cookieMarker("/b") + "sid", BrowserCookie}; !slices.Equal(names, want) {
+		t.Errorf("cookies set: %q, want %q", names, want)
 	}
 }
 
@@ -391,8 +419,8 @@ func TestOnlyTheClaimsOwnCookiesReachTheService(t *testing.T) {
 		want  string
 	}{
 		{"platform cookies", []string{qpb + "; qits-session=REAL; qits-device=D"}, ""},
-		{"own among others", []string{qpb + "; qits-session=REAL; " + ok("sid", "1") + "; " + other + "x=" + signed("/c", "x", "2") + "; sid=tossed; " + ok("tok", "q")}, "sid=1; tok=q"},
-		{"broken pairs", []string{qpb + "; bad name=1; " + ok("sid", "1") + "; " + m + "=" + signed("/b", "", "e") + "; " + m + "v=" + signed("/b", "v", "a,b") + "; =x; " + ok("ok", "2")}, "sid=1; ok=2"},
+		{"own among others", []string{qpb + "; qits-session=REAL; " + ok("sid", "1") + "; " + other + "x=" + signed("/c", "x", "2") + "; sid=tossed; " + ok("t", "q")}, "sid=1; t=q"},
+		{"broken pairs", []string{qpb + "; bad name=1; " + ok("sid", "1") + "; " + m + "=" + signed("/b", "", "e") + "; " + m + "v=" + signed("/b", "v", "a,b") + "; =x; " + ok("a", "2")}, "sid=1; a=2"},
 		{"two lines", []string{ok("a", "1"), qpb + "; qits-session=REAL; " + ok("b", "2")}, "a=1; b=2"},
 		{"no browser secret", []string{ok("sid", "1")}, ""},
 		{"another browser", []string{"__Host-qpb=BBBBBBBBBBBBBBBBBBBBBB; " + ok("sid", "1")}, ""},
@@ -408,6 +436,7 @@ func TestOnlyTheClaimsOwnCookiesReachTheService(t *testing.T) {
 		{"forged MAC", []string{qpb + "; " + m + "sid=0000000.AAAAAAAAAAAAAAAAAAAAAA.1; " + m + "sid=1"}, ""},
 		{"value changed", []string{qpb + "; " + m + "sid=" + strings.TrimSuffix(signed("/b", "sid", "1"), "1") + "2"}, ""},
 		{"another claim's MAC", []string{qpb + "; " + m + "x=" + signed("/c", "x", "2")}, ""},
+		{"not declared", []string{qpb + "; " + ok("undeclared", "1") + "; " + ok("SID", "2")}, ""},
 		{"renamed", []string{qpb + "; " + m + "other=" + signed("/b", "sid", "1")}, ""},
 		{"Unicode space before the name", []string{qpb + "; \u00a0" + ok("sid", "1") + ";\u3000" + ok("t", "2")}, ""},
 		{"tab and space", []string{qpb + "; \t" + ok("sid", "1") + "\t;  " + ok("t", "2")}, "sid=1; t=2"},
@@ -426,11 +455,11 @@ func TestOnlyTheClaimsOwnCookiesReachTheService(t *testing.T) {
 	for i := range 40 {
 		many = append(many, ok(fmt.Sprintf("c%d", i), strings.Repeat("v", 100)))
 	}
-	if got := ask(qpb + "; " + strings.Join(many, "; ")); strings.Count(got, "=") != 16 {
-		t.Errorf("%d cookies reached the service, want 16", strings.Count(got, "="))
+	if got := ask(qpb + "; " + strings.Join(many, "; ") + "; " + ok("sid", "1")); got != "sid=1" {
+		t.Errorf("of 40 undeclared cookies and sid, the service got %.40q, want sid=1", got)
 	}
-	big := ok("a", strings.Repeat("v", 4000)) + "; " + ok("b", strings.Repeat("v", 4000)) + "; " + ok("c", strings.Repeat("v", 4000)) + "; " + ok("d", "small")
-	if got := ask(qpb + "; " + big); len(got) > 8<<10 || !strings.HasPrefix(got, "a=") || !strings.HasSuffix(got, "; d=small") {
+	big := ok("a", strings.Repeat("v", 4000)) + "; " + ok("b", strings.Repeat("v", 4000)) + "; " + ok("sid", strings.Repeat("v", 4000)) + "; " + ok("t", "small")
+	if got := ask(qpb + "; " + big); len(got) > 8<<10 || !strings.HasPrefix(got, "a=") || !strings.HasSuffix(got, "; t=small") {
 		t.Errorf("%d bytes of cookies reached the service (%.20q...), want at most 8 KiB with the small one", len(got), got)
 	}
 }
@@ -473,7 +502,8 @@ func TestAnAnswerKeepsTheBrowsersSecret(t *testing.T) {
 	if secret != testBrowser {
 		t.Errorf("the browser secret became %q", secret)
 	}
-	h := &Handler{CookieKeys: func() [][]byte { return [][]byte{testKey} }}
+	table := &claims.Table{Claims: []claims.Claim{{Principal: "application:b", Prefix: "/b", Cookies: []string{"sid"}}}}
+	h := &Handler{CookieKeys: func() [][]byte { return [][]byte{testKey} }, Table: func() *claims.Table { return table }}
 	if got := h.requestCookies([]string{"__Host-qpb=" + testBrowser + "; " + claim}, "/b", time.Now()); got != "sid=1" {
 		t.Errorf("the cookie set does not verify: %q", got)
 	}

@@ -105,6 +105,13 @@ overlaps across applications already refused there. qits-public takes it as hand
 again only that it parses, that every principal is an application and that no two applications
 overlap; otherwise it does not start. A table with no claims is valid.
 
+Each claim also lists the cookie names its service may set under that prefix (`"cookies":
+["state"]`, from `cookies:` in `public.yml`; none when absent). qits-public refuses a table where
+an application declares more than 4 names over all its prefixes, where all claims together declare
+more than 31, or where a name is not an RFC 6265 token of at most 32 bytes that starts with a
+letter or digit, or comes twice on one prefix. The deployer does not write `cookies` yet, so today
+no claim may set a cookie.
+
 ## Registration (contract C3)
 
 A claiming service dials `public.qits.<domain>:443` and keeps one session.
@@ -249,7 +256,8 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
     and trailers. A value with a byte outside visible ASCII is dropped; at most 16 lines per header.
 - `Set-Cookie` is written anew, see "Cookies" below. Refused: a line with anything Go leaves
   unparsed, a name or value outside RFC 6265's grammar, a quoted value, `SameSite=None`, the
-  `__Host-` and `__Secure-` names, a cookie of more than 4 KiB; at most 16 cookies per answer.
+  `__Host-` and `__Secure-` names, a name the claim does not declare (see "Cookies"), a cookie of
+  more than 4 KiB; at most 16 cookies per answer.
 - A service worker's scope stays inside the prefix: `Service-Worker-Allowed` is never sent, and a
   service worker script (the browser's `Service-Worker: script` request) at the prefix itself
   answers 403, since the directory of `/b` is `/`. (Under the sandbox below a page cannot register
@@ -285,8 +293,17 @@ its name.
   `__Secure-qp<12 hex digits of the prefix's SHA-256>-<name>=<issued>.<MAC>.<value>;
   Path=<prefix>; HttpOnly; Secure; SameSite=Lax` (or `Strict`), with the service's `Max-Age` or
   `Expires`, cut to 30 days. `Path=<prefix>`: one claim's cookies never go with another's
-  requests, so a claim that floods the browser with cookies breaks only its own paths (past 16 KiB
-  of request headers the server answers 431 before qits-public can drop anything).
+  requests.
+- **Only declared names.** A service may set only the names its claim declares in the claim table;
+  every other `Set-Cookie` is dropped, and a request's claim cookie of another name is not
+  forwarded. A browser keeps about 180 cookies per registrable domain (Chrome) and evicts the
+  oldest past that, the platform's login cookies included. Each declared (prefix, name) pair is at
+  most one cookie in a jar, whatever the service sends, so the public host holds at most 31 + 1
+  (`__Host-qpb`) = 32 cookies in a browser, at most 4 of them for one application. That leaves 148
+  for the platform's other hosts. Checked in Chrome: 12 redirects over two prefixes, 16 new names
+  each, leave the idp's session and the other claim's cookie in place. A claim's own 4 cookies of
+  up to 4 KiB each can still make its own requests pass 16 KiB of headers, which the server
+  answers 431.
 - **The MAC** (HMAC-SHA-256, 16 bytes) covers the claim, the name, the value, the browser secret
   and the issue time. A request's claim cookie is forwarded only when the browser secret is
   present, the MAC holds with it, and the cookie is at most 30 days old. A marked name that comes

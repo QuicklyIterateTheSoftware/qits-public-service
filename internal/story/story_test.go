@@ -91,8 +91,8 @@ func start(t *testing.T, o options) *env {
 	}
 	if o.claims == nil {
 		o.claims = []claims.Claim{
-			{Principal: onboarding, Prefix: "/onboarding/api/redeem"},
-			{Principal: githost, Prefix: "/githost/public"},
+			{Principal: onboarding, Prefix: "/onboarding/api/redeem", Cookies: []string{"inside", "root", "own", "strict"}},
+			{Principal: githost, Prefix: "/githost/public", Cookies: []string{"own"}},
 		}
 	}
 	table := &claims.Table{Version: 1, Claims: o.claims}
@@ -615,8 +615,9 @@ func TestCookiesAreWrittenForThePrefix(t *testing.T) {
 		for _, line := range []string{
 			"inside=1; Path=/onboarding/api/redeem; Secure; HttpOnly",
 			"root=1; Path=/",
-			"domain=1; Domain=qits.example.test",
+			"own=1; Domain=qits.example.test",
 			"__Host-x=1; Path=/; Secure",
+			"undeclared=1",
 		} {
 			w.Header().Add("Set-Cookie", line)
 		}
@@ -629,7 +630,7 @@ func TestCookiesAreWrittenForThePrefix(t *testing.T) {
 		got = append(got, ck.Name+" "+ck.Path+" "+ck.Domain)
 	}
 	m, p := "__Secure-qp73d45d7dde67-", "/onboarding/api/redeem" // the claim's marker: SHA-256 of the prefix
-	if strings.Join(got, ",") != m+"inside "+p+" ,"+m+"root "+p+" ,"+m+"domain "+p+" ,__Host-qpb / " {
+	if strings.Join(got, ",") != m+"inside "+p+" ,"+m+"root "+p+" ,"+m+"own "+p+" ,__Host-qpb / " {
 		t.Errorf("cookies: %q", got)
 	}
 	if csp := res.Header.Values("Content-Security-Policy"); len(csp) != 2 {

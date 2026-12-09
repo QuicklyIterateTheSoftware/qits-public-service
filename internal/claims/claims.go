@@ -20,7 +20,24 @@ type Claim struct {
 	Environment     string `json:"environment,omitempty"`
 	DeployedVersion string `json:"deployedVersion,omitempty"`
 	Prefix          string `json:"prefix"`
+	// Cookies are the cookie names the service may set under this prefix
+	// (public.yml `cookies:`); qits-public drops every other name.
+	Cookies []string `json:"cookies,omitempty"`
 }
+
+// The cookie budget. A browser keeps about 180 cookies per registrable
+// domain (Chrome) and evicts the oldest past that, the platform's login
+// cookies included. A claim cookie is host-only with Path=<prefix>, so each
+// declared (prefix, name) pair is at most one cookie in the jar, whatever
+// the service sends. With qits-public's own __Host-qpb the public host holds
+// at most MaxCookies+1 = 32 cookies, at most MaxCookiesPerApplication of
+// them for one application across all its prefixes. That leaves 148 of 180
+// to the platform's other hosts.
+const (
+	MaxCookiesPerApplication = 4
+	MaxCookies               = 31
+	maxCookieName            = 32
+)
 
 // Refused is a declaration the table builder refused.
 type Refused struct {
@@ -39,6 +56,9 @@ type Table struct {
 var (
 	principalGrammar = regexp.MustCompile(`^application:[a-z0-9][a-z0-9-]*$`)
 	prefixGrammar    = regexp.MustCompile(`^(/[a-z0-9][a-z0-9._-]*)+$`)
+	// cookieGrammar is an RFC 6265 token that starts with a letter or
+	// digit, so no __Host- or __Secure- name.
+	cookieGrammar = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9!#$%&'*+.^_|~-]*$`)
 )
 
 // Parse reads the table the deployer handed over. An empty or broken table
@@ -57,6 +77,8 @@ func Parse(raw string) (*Table, error) {
 		return nil, errors.New(`claims: the claim table has no "claims" list`)
 	}
 	held := map[string]string{}
+	perApplication := map[string]int{}
+	total := 0
 	for _, c := range t.Claims {
 		if !principalGrammar.MatchString(c.Principal) {
 			return nil, fmt.Errorf("claims: %q is no application principal", c.Principal)
@@ -70,6 +92,24 @@ func Parse(raw string) (*Table, error) {
 			}
 		}
 		held[c.Prefix] = c.Principal
+		seen := map[string]bool{}
+		for _, n := range c.Cookies {
+			if len(n) > maxCookieName || !cookieGrammar.MatchString(n) {
+				return nil, fmt.Errorf("claims: %q of %s is no cookie name (a token of at most %d bytes, starting with a letter or digit)", n, c.Prefix, maxCookieName)
+			}
+			if seen[n] {
+				return nil, fmt.Errorf("claims: cookie %q comes twice on %s", n, c.Prefix)
+			}
+			seen[n] = true
+		}
+		perApplication[c.Principal] += len(c.Cookies)
+		total += len(c.Cookies)
+		if perApplication[c.Principal] > MaxCookiesPerApplication {
+			return nil, fmt.Errorf("claims: %s declares more than %d cookies over its prefixes", c.Principal, MaxCookiesPerApplication)
+		}
+	}
+	if total > MaxCookies {
+		return nil, fmt.Errorf("claims: the table declares %d cookies, at most %d", total, MaxCookies)
 	}
 	return &t, nil
 }
@@ -85,6 +125,19 @@ func (t *Table) Holder(prefix string) string {
 		}
 	}
 	return ""
+}
+
+// Cookies are the cookie names declared for exactly prefix.
+func (t *Table) Cookies(prefix string) []string {
+	if t == nil {
+		return nil
+	}
+	for _, c := range t.Claims {
+		if c.Prefix == prefix {
+			return c.Cookies
+		}
+	}
+	return nil
 }
 
 // Declares tells whether the table gives principal any prefix: only such an

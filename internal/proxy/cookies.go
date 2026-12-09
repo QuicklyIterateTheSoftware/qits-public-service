@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -154,8 +155,11 @@ func base64url(v string) bool {
 // that parses strictly (see the top of this file), and BrowserCookie when
 // one is set. Refused: anything Go leaves unparsed, SameSite=None, the
 // __Host- and __Secure- prefixes, a quoted value, a cookie past
-// maxCookieBytes, every cookie past maxCookies.
+// maxCookieBytes, every cookie past maxCookies, and every name the claim
+// does not declare (claims.MaxCookies: the declared names bound what the
+// public host can hold in a browser's jar).
 func (h *Handler) cookies(lines []string, a *answer, sess *routing.Session) []string {
+	declared := h.declared(a.prefix)
 	var out []string
 	refused := ""
 	browser := a.browser
@@ -168,7 +172,7 @@ func (h *Handler) cookies(lines []string, a *answer, sess *routing.Session) []st
 			var err error
 			if c, err = http.ParseSetCookie(line); err == nil {
 				name = c.Name
-				ok = strictCookie(c)
+				ok = strictCookie(c) && slices.Contains(declared, c.Name)
 			}
 		}
 		if ok && len(h.keys()) == 0 {
@@ -213,6 +217,14 @@ func (h *Handler) cookies(lines []string, a *answer, sess *routing.Session) []st
 	return out
 }
 
+// declared are the cookie names the claim table gives prefix.
+func (h *Handler) declared(prefix string) []string {
+	if h.Table == nil {
+		return nil
+	}
+	return h.Table().Cookies(prefix)
+}
+
 func newSecret() string {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
@@ -251,6 +263,7 @@ func (h *Handler) requestCookies(lines []string, prefix string, now time.Time) s
 	}
 	marker := cookieMarker(prefix)
 	keys := h.keys()
+	declared := h.declared(prefix)
 	// A name that comes more than once passes not at all: another host may
 	// have planted one of them, and which comes first is its choice.
 	type pair struct{ name, value string }
@@ -273,7 +286,7 @@ func (h *Handler) requestCookies(lines []string, prefix string, now time.Time) s
 			continue
 		}
 		name, value := p.name[len(marker):], p.value
-		if name == "" || len(value) < valueExtra || value[issuedLen] != '.' || value[issuedLen+1+macLen] != '.' {
+		if !slices.Contains(declared, name) || name == "" || len(value) < valueExtra || value[issuedLen] != '.' || value[issuedLen+1+macLen] != '.' {
 			continue
 		}
 		issued, mac, val := value[:issuedLen], value[issuedLen+1:issuedLen+1+macLen], value[valueExtra:]

@@ -38,3 +38,50 @@ func TestParseRefusesWhatIsNoTable(t *testing.T) {
 		t.Errorf("one principal may hold nested prefixes: %v", err)
 	}
 }
+
+// Eighth review, finding 1: the cookie names a table may declare are
+// bounded per application, over all its prefixes, and in all.
+func TestParseBoundsTheDeclaredCookies(t *testing.T) {
+	table := func(claims ...string) string {
+		return `{"version":1,"claims":[` + strings.Join(claims, ",") + `]}`
+	}
+	claim := func(app, prefix string, cookies ...string) string {
+		q := make([]string, len(cookies))
+		for i, c := range cookies {
+			q[i] = `"` + c + `"`
+		}
+		return `{"principal":"application:` + app + `","prefix":"` + prefix + `","cookies":[` + strings.Join(q, ",") + `]}`
+	}
+	tab, err := Parse(table(claim("a", "/a", "sid", "state"), claim("a", "/a2", "x", "y")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tab.Cookies("/a"); len(got) != 2 || got[1] != "state" || tab.Cookies("/b") != nil {
+		t.Errorf("Cookies: %q", got)
+	}
+	var full []string
+	for i := range MaxCookies / MaxCookiesPerApplication {
+		app := string(rune('a' + i))
+		full = append(full, claim(app, "/"+app, "c1", "c2", "c3", "c4"))
+	}
+	full = append(full, claim("z", "/z", "c1", "c2", "c3")) // 7*4+3 = 31
+	if _, err := Parse(table(full...)); err != nil {
+		t.Errorf("a table of %d cookies: %v", MaxCookies, err)
+	}
+	for name, raw := range map[string]string{
+		"five on one prefix":       table(claim("a", "/a", "a", "b", "c", "d", "e")),
+		"five over two prefixes":   table(claim("a", "/a", "a", "b", "c"), claim("a", "/b", "a", "b")),
+		"one past the table limit": table(append(full, claim("y", "/y", "c1"))...),
+		"a name twice":             table(claim("a", "/a", "sid", "sid")),
+		"a __Host- name":           table(claim("a", "/a", "__Host-x")),
+		"a __Secure- name":         table(claim("a", "/a", "__Secure-x")),
+		"an empty name":            table(claim("a", "/a", "")),
+		"a name with a space":      table(claim("a", "/a", "a b")),
+		"a name with =":            table(claim("a", "/a", "a=b")),
+		"a name of 33 bytes":       table(claim("a", "/a", strings.Repeat("n", 33))),
+	} {
+		if _, err := Parse(raw); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
