@@ -64,7 +64,8 @@ var (
 	cookieGrammar = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
 	// platformCookies are the platform's login cookies, which the client
 	// libraries drop in every case and with _ for -: never a claim's.
-	platformCookies = []string{"qits-session", "qits-device"}
+	// qits-sid is the prepared new name of qits-session.
+	platformCookies = []string{"qits-session", "qits-device", "qits-sid"}
 )
 
 // Parse reads the table the deployer handed over. An empty or broken table

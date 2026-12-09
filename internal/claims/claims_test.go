@@ -90,6 +90,8 @@ func TestParseBoundsTheDeclaredCookies(t *testing.T) {
 		"qits-session":             table(claim("a", "/a", "qits-session")),
 		"QITS_SESSION":             table(claim("a", "/a", "QITS_SESSION")),
 		"Qits_Device":              table(claim("a", "/a", "Qits_Device")),
+		"qits-sid":                 table(claim("a", "/a", "qits-sid")),
+		"QITS_SID":                 table(claim("a", "/a", "QITS_SID")),
 	} {
 		if _, err := Parse(raw); err == nil {
 			t.Errorf("%s: accepted", name)
