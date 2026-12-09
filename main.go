@@ -133,7 +133,6 @@ func run(log *slog.Logger) error {
 			MaxDuration:            cfg.MaxRequestDuration,
 			BodyTimeout:            cfg.BodyTimeout,
 			MinRate:                cfg.MinTransferRate,
-			SharedSources:          cfg.SharedSources,
 		},
 	}
 	plain := &http.Server{Addr: cfg.Addr, Handler: server.Plain(&probes), ReadHeaderTimeout: 10 * time.Second}
@@ -150,7 +149,6 @@ func run(log *slog.Logger) error {
 		MaxHandshakes:     cfg.MaxHandshakes,
 		MaxConns:          cfg.MaxConnections,
 		MaxConnsPerSource: cfg.MaxConnectionsPerSource,
-		SharedSources:     cfg.SharedSources,
 		Stats:             counts, Log: log,
 	}
 	publicLn, err := net.Listen("tcp", cfg.PublicAddr)

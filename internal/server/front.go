@@ -85,9 +85,8 @@ type Front struct {
 	// have caps of their own (package register).
 	MaxConns          int
 	MaxConnsPerSource int
-	// SharedSources says every client shows one shared address, as behind
-	// swarm's ingress mode (QITS_PUBLIC_CLIENT_ADDRESSES=shared-ingress);
-	// then no per-source cap acts. False, the default, keeps them.
+	// SharedSources is for tests only (no setting reaches it): every client
+	// shows one shared address, so no per-source cap acts.
 	SharedSources bool
 	Log           *slog.Logger
 

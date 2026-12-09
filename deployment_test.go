@@ -116,16 +116,21 @@ func TestTheImageRunsAsAUserWithTheNetAdminFileCapability(t *testing.T) {
 	}
 }
 
-// Ingress-mode publishing hides every client's address behind the mesh's,
-// so the image must say the client addresses are shared; host mode shows
-// them, and then the image must not.
-func TestTheClientAddressSettingFollowsThePublishMode(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("docker", "Dockerfile"))
-	if err != nil {
-		t.Fatal(err)
+// The per-address caps and rates need each client's own address. Swarm's
+// ingress mode hides it behind the routing mesh's, so the service publishes
+// in host mode only, and nothing in the image or the deployment may name
+// the removed QITS_PUBLIC_CLIENT_ADDRESSES (the start refuses it).
+func TestTheServicePublishesInHostModeOnly(t *testing.T) {
+	if mode := declaration(t)["publish_mode"]; mode != "host" {
+		t.Fatalf("publish_mode %v, want host: qits-public needs every client's own address", mode)
 	}
-	shared := strings.Contains(string(raw), "\nENV QITS_PUBLIC_CLIENT_ADDRESSES=shared-ingress\n")
-	if ingress := declaration(t)["publish_mode"] == "ingress"; ingress != shared {
-		t.Fatalf("publish_mode ingress %v, but the image says shared client addresses %v", ingress, shared)
+	for _, f := range []string{filepath.Join("docker", "Dockerfile"), filepath.Join(".config", "qits", "deployments.yml")} {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "QITS_PUBLIC_CLIENT_ADDRESSES") {
+			t.Fatalf("%s names the removed QITS_PUBLIC_CLIENT_ADDRESSES", f)
+		}
 	}
 }

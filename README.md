@@ -307,8 +307,7 @@ worst case fits it:
 - Request rates. One address: 50 requests per second with a burst of 100 (an IPv4 address and an
   IPv6 /64; an IPv6 /56 twice and a /48 four times as much). Past it a request answers 429 with
   `Retry-After: 1` at once and is forwarded nowhere (counted `rateLimited`; logged `refused`,
-  `too-fast`, at most once per 10 s). With `QITS_PUBLIC_CLIENT_ADDRESSES=shared-ingress` there
-  is no per-address rate. The rates are fixed, not settings. At most 30 000 addresses are kept;
+  `too-fast`, at most once per 10 s). The rates are fixed, not settings. At most 30 000 addresses are kept;
   then a new address takes the place of the least recently used one only if that one's bucket is
   full again, else it shares one overflow bucket with the other new ones, so rotating addresses
   resets no one's rate. There is no rate per claiming session: concurrency bounds what a session
@@ -332,10 +331,11 @@ worst case fits it:
 
 **Client addresses.** A per-address cap counts an IPv4 address (also written IPv4-mapped) by
 itself and an IPv6 address by its /64. The service publishes in host mode (`publish_mode: host`),
-so every client shows its own address and the per-address caps act (`QITS_PUBLIC_CLIENT_ADDRESSES`
-is `own` by default). Swarm's ingress mode would show every client as the routing mesh's address
-(qits-2797); only such a deployment may set `shared-ingress`, which turns the per-address caps off.
-`deployment_test.go` keeps the setting in step with the publish mode.
+so every client shows its own address and the per-address caps and rates act. There is no other
+mode: swarm's ingress mode would show every client as the routing mesh's address (qits-2797), and
+the caps would then not tell clients apart. `deployment_test.go` requires host mode, and the start
+refuses the removed `QITS_PUBLIC_CLIENT_ADDRESSES`. The service cannot see from inside whether a
+mesh stands in front of it.
 
 `internal/config` `Budget` adds up the worst case of every limit (~237 MiB with the defaults). At
 start the service reads the container's memory from its cgroup, sets the Go heap's soft limit to
@@ -378,7 +378,6 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_PUBLIC_BODY_TIMEOUT` | `30s`, at most `5m` | The waiting budget of a body transfer, each way. |
 | `QITS_PUBLIC_MIN_TRANSFER_RATE` | `1024` bytes/s, from `64` to `1048576` | The slowest a client may send or read a body while the transfer waits for it. |
 | `QITS_PUBLIC_MAX_REQUEST_DURATION` | `5m`, at most `1h` | Every forwarded request ends then. |
-| `QITS_PUBLIC_CLIENT_ADDRESSES` | `own` | `own`: each client shows its own address and the per-address caps apply. `shared-ingress`, only for a deployment in swarm's ingress mode: every client shows the mesh's address; the per-address caps do not act. |
 | `QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE` | `32`, at most `4096` | Public connections of one client address (IPv6: one /64). |
 | `QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE` | `8`, at most `1024` | Forwarded requests of one client address (IPv6: one /64; its /56 twice, its /48 four times as many). |
 | `QITS_PUBLIC_HANDSHAKE_TIMEOUT` | `10s`, at most `1m` | A public (browser) TLS handshake. |

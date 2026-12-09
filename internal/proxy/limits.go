@@ -55,7 +55,8 @@ type Limits struct {
 	// BodyTimeout. Time between transfers (server-sent events waiting for
 	// the next event) does not count.
 	MinRate int64
-	// SharedSources says every client shows one shared address, as behind
+	// SharedSources is for tests only (no setting reaches it): every
+	// client shows one shared address, as behind
 	// swarm's ingress mode; then the per-source cap does not act. False, the
 	// default, keeps it.
 	SharedSources bool

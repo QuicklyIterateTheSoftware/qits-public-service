@@ -90,15 +90,7 @@ type Config struct {
 	MaxConnections int
 	// MaxConnectionsPerSource caps the public connections of one client
 	// address (QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE, default 32).
-	// With QITS_PUBLIC_CLIENT_ADDRESSES=shared-ingress (swarm's ingress
-	// mode) it does not act.
 	MaxConnectionsPerSource int
-	// SharedSources is QITS_PUBLIC_CLIENT_ADDRESSES=shared-ingress: every
-	// client shows one shared address (swarm's ingress mode publishes so),
-	// and the per-source caps do not act. `own` or no value: each client
-	// shows its own address and the per-source caps apply. Any other value
-	// stops the start.
-	SharedSources bool
 	// MaxRequests caps the public requests forwarded at once, and
 	// MaxRequestsPerSession those on one claiming session; past a cap a
 	// request answers 503 (QITS_PUBLIC_MAX_REQUESTS, default 64;
@@ -262,12 +254,13 @@ func Load() (Config, error) {
 	if c.MaxConnectionsPerSource, err = positiveAtMost("QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE", 32, 4096); err != nil {
 		return c, err
 	}
-	switch v := get("QITS_PUBLIC_CLIENT_ADDRESSES", "own"); v {
-	case "own":
-	case "shared-ingress":
-		c.SharedSources = true
-	default:
-		return c, fmt.Errorf("QITS_PUBLIC_CLIENT_ADDRESSES: %q is neither `own` nor `shared-ingress`", v)
+	// The per-address caps and rates need each client's own address, so
+	// qits-public publishes in host mode only; the setting that once turned
+	// them off for swarm's ingress mode is gone, and a deployment that
+	// still sets it stops here rather than run with caps it did not mean.
+	if _, set := os.LookupEnv("QITS_PUBLIC_CLIENT_ADDRESSES"); set {
+		return c, errors.New("QITS_PUBLIC_CLIENT_ADDRESSES is removed: qits-public needs every client's own address " +
+			"and publishes in host mode only (publish_mode: host); unset it")
 	}
 	if c.MaxRequestsPerSource, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE", 8, 1024); err != nil {
 		return c, err
