@@ -223,3 +223,18 @@ func TestARegistrationWithItsCertificateSurvivesAFloodWithout(t *testing.T) {
 		c.Close()
 	}
 }
+
+// Registrations are TLS 1.3 only: a client offering at most TLS 1.2 is
+// refused in the handshake, so CertificateVerify always comes in the flight
+// of the certificate (flightGap).
+func TestARegistrationNeedsTLS13(t *testing.T) {
+	e := startLimited(t, 0)
+	c, err := tls.Dial("tcp", e.addr, &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test",
+		NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{e.good}, MaxVersion: tls.VersionTLS12})
+	if err == nil {
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		n, _ := c.Read(make([]byte, 16))
+		c.Close()
+		t.Fatalf("a TLS 1.2 registration was accepted (read %d bytes)", n)
+	}
+}

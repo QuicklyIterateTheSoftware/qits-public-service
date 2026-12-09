@@ -175,15 +175,14 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   and its client dials again. At most 512 registrations wait for their certificate at once
   (`QITS_PUBLIC_MAX_PENDING`, default 512). One source may hold at most 64 of them
   (`QITS_PUBLIC_MAX_PENDING_PER_SOURCE`; an IPv4 address or an IPv6 /64, twice per /56, four times
-  per /48); past it that source's own are closed (below). Past 512 in all, one of the key with the
-  highest load is closed. A key's load is its waiting registrations over its weight (an IPv4
-  address or an IPv6 /64 1, a /56 2, a /48 4), so a flood spread over the /64s of one /48 counts as
-  that /48. What holds: a flood cuts only the flooding keys' own registrations as long as another
-  address holds fewer waiting ones than each flooding key's load; an honest address waits for one or
-  two at a time. When no key holds more than its weight (more than 512 sources each holding one),
-  the oldest of all is closed once it waited 250 ms, else the new one: no place is held for good,
+  per /48); past it that source's own are closed (below). Past 512 in all, if one source (an IPv4
+  address or an IPv6 /48) holds more than its fair share (512 over the sources waiting, at least
+  2), one of it is closed, of its busiest /64 if one holds more than one. What holds: a flood cuts
+  only the flooding sources' own registrations as long as each of them holds more than its share;
+  an honest address waits for one or two at a time. Otherwise (many sources holding about as many)
+  the oldest of all is closed once it waited 500 ms, else the new one: no place is held for good,
   but another address then gets a place only about as often as the places turn over (512 per
-  250 ms) against the flood's arrivals. Measured, 20 registrations from another address (30 ms per
+  500 ms) against the flood's arrivals. Measured, 20 registrations from another address (30 ms per
   read): 6000 registration ClientHellos per second spread over 1, 8, 9, 10, 50 and 200 addresses,
   20 of 20 each time (before, when the oldest of all was closed: 20, 20, 1, 4, 8 and 11 of 20);
   one waiting registration held from each of 200 addresses, 20 of 20; from each of 2000 addresses
@@ -193,15 +192,16 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   service dials again.
   Registrations whose certificate arrived are counted apart (below) and never closed for one
   without a certificate. Past the cap, half the source's
-  places are a reserve: a place there is kept 250 ms, and a new registration takes one only if one
-  is free or its holder waited that long. In the other half the oldest is closed at once. Every
+  places are a reserve: a place there is kept 500 ms (a round trip of a client 100 ms each way and
+  the server's own work took about 230 ms under a flood), and a new registration takes one only if
+  one is free or its holder waited that long. In the other half the oldest is closed at once. Every
   claiming service of a node dials from the node's address, so a workload on the same node can
   flood its neighbours' registrations, and nothing tells its ClientHellos from theirs before a
   certificate. Then a registration that answers within a few milliseconds mostly goes through
   the fast half, and a slower one gets a reserve place with about its share of the arrivals
-  (32 places per 250 ms). Measured at 6000 ClientHellos a second from the same address: 53 to 80 of
-  100 near registrations, 3 to 8 of 100 registrations whose client needs about 100 ms (0 of 20
-  before). The client libraries dial again with backoff (0.5 s doubling to 30 s), so such a flood
+  (32 places per 500 ms). Measured at 6000 ClientHellos a second from the same address, with the
+  reserve kept 250 ms: 53 to 80 of 100 near registrations, 3 to 8 of 100 registrations whose
+  client needs about 100 ms (0 of 20 before); with 500 ms: 58 to 123 of 60 to 123 near ones (97 to 100 %), 1 to 10 of 60 to 123 slow ones. The client libraries dial again with backoff (0.5 s doubling to 30 s), so such a flood
   delays a registration from the same node, possibly for minutes; it does not lock it out for good.
   A failure counts only for a certificate that was
   checked; a stalled, shed or busy registration is counted apart, as no failure.
@@ -465,24 +465,34 @@ worst case fits it:
   per /56, four times per /48). The certificate proves nothing until CertificateVerify, and
   certificate bytes are public, so this state is capped too. After its check a registration has
   1 s for the rest of its flight. A registration without a certificate never closes one here.
-  Room is made like this:
-  - At a source's cap it evicts only its own: half its places are a reserve, kept until the holder
-    has waited 250 ms after its check; in the other half the oldest goes at once.
+  Registrations are TLS 1.3 only, so a client sends Certificate, CertificateVerify and Finished in
+  one flight, in one write: whatever its distance, the rest arrives with the certificate. Room is
+  made like this:
+  - First goes a registration whose flight stalled: 100 ms after its certificate was checked, no
+    byte past the certificate's record has arrived, read or waiting in the socket. Its own source's
+    first, then the longest stalled of all. The time counts from the end of the check, so waiting
+    for the server's own check slot never counts against a client. 100 ms: an honest flight has no
+    gap at all, whatever the distance; only a lost segment makes one (a retransmit takes 200 ms or
+    more), and that client dials again.
+  - At a source's cap it evicts only its own: half its places are a reserve, where only a stalled
+    flight gives way; in the other half the oldest goes at once.
   - At the cap of all, a source holding more than its fair share (256 over the sources holding
-    any), or more than the new one's source would, loses its longest-stalled one, of any age.
-  - Else one that has waited 250 ms after its check goes, else the new one ends as busy and its
-    client dials again.
+    any), or more than the new one's source would, loses its longest-stalled one, else its oldest
+    outside its reserve.
+  - Else the new one ends as busy and its client dials again. A registration whose flight came
+    whole is never closed for being slow.
 
-  So a registration whose flight is a round trip late (a far client) is never closed while its
-  source holds no more than any other. Measured, a registration 100 ms away (the certificate one
-  round trip after the ClientHello, CertificateVerify one more round trip later) under 600
-  connections at once that send a valid certificate and stall, dialing again when closed: from
-  200 other addresses, 10 of 10; from its own address, 0 to 1 of about 100 tries against some
-  9000 such certificates a second. A flood from a client's own address cannot be told apart from
-  it before CertificateVerify, so it delays the client by the flood's rate; a flood from more
-  sources than 256 holding one each would delay it too. 4000 connections from 200 addresses that
-  send a valid certificate and stall held about 300 goroutines and 19 MiB of heap, and 10 of 10
-  registrations from another address went through (the review measured, before: 15 000
+  Measured with a real TLS 1.3 client 100 ms away each way (behind a proxy that delays every
+  flight, and with 1 % of the chunks split as by a lost segment) under 600 connections at once that
+  send a valid certificate and stall, dialing again when closed: at 3000 such connections a second,
+  20 of 20 from 200 other addresses and 40 of 40 from the client's own address, with and without
+  the split chunks. Unthrottled (about 9000 a second from the client's own address), 2 to 11 of
+  40 (and the same before this rule): there the limit is the waiting registrations, not this set.
+  A flood from the client's own address cannot be told apart from it before its certificate, so
+  it delays the client while it waits for a reserve place among the waiting registrations (above); a flood from
+  more sources than 256 holding one each would delay it too. 4000 connections from 200 addresses
+  that send a valid certificate and stall held about 300 goroutines and 19 MiB of heap, and 10 of
+  10 registrations from another address went through (the review measured, before: 15 000
   connections, 9 591 goroutines, 210 MiB, 468 MiB from the system against the 320 MiB limit).
 - Public connections after their handshake: 256 in all, 32 per client address. Past a cap the
   connection idle the longest (in all, or of that address) is closed to make room. A connection is

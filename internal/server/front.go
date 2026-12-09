@@ -195,9 +195,11 @@ func (f *Front) enter(r *registration) {
 			if oldSilent != nil {
 				old = oldSilent
 			}
-			f.dropHandshakeLocked(old)
-			shed = append(shed, old)
-			continue
+			if old != nil {
+				f.dropHandshakeLocked(old)
+				shed = append(shed, old)
+				continue
+			}
 		}
 		// Never the connection just added: an attacker holding max
 		// stalled handshakes would lock out every new client.
@@ -605,16 +607,17 @@ func (f *Front) await(r *registration) (kept bool) {
 		_ = old.raw.Close()
 	}
 	if ownShed > 0 {
-		f.warn("pending-source", "too many registrations from one source wait for their certificate; closed its oldest outside its reserve, or one of its reserve that waited 250 ms", "event", "shed",
+		f.warn("pending-source", "too many registrations from one source wait for their certificate; closed its oldest outside its reserve, or one of its reserve that waited 500 ms", "event", "shed",
 			"reason", "too-many-registrations-from-source", "waiting", waiting, "maxPerSource", perSource)
 	}
 	return kept
 }
 
 // waitProtected is how long a place in a source's reserve is kept for
-// the registration that holds it: longer than a client of the region
-// needs from its ClientHello to its certificate.
-const waitProtected = 250 * time.Millisecond
+// the registration that holds it: longer than a client needs from its
+// ClientHello to its certificate, one round trip and the server's own
+// work (a client 100 ms each way needed about 230 ms under a flood).
+const waitProtected = 500 * time.Millisecond
 
 // sourceRoomLocked makes room for r among the waiting registrations of its
 // source keys and returns the ones it closed. The caller holds mu.
@@ -630,7 +633,7 @@ const waitProtected = 250 * time.Millisecond
 //   - The reserve, half: a place there is kept for waitProtected, and
 //     a new registration takes one only if one is free or its holder waited
 //     that long. A flood gets these places only as fast as they turn over
-//     (32 per 250 ms), so a slow client of the same address gets one with
+//     (32 per 500 ms), so a slow client of the same address gets one with
 //     about its share of the arrivals, and keeps it until its certificate
 //     comes.
 //   - The rest: the oldest goes at once for a new registration. A flood
@@ -696,43 +699,48 @@ func (f *Front) sourceRoomLocked(r *registration, perSource int) []*registration
 // them reach MaxPending. The load of a source key is its waiting
 // registrations over its weight (an IPv4 address or IPv6 /64 1, a /56 2,
 // a /48 4: the per-source caps scale the same), so a flood spread over
-// the /64s of one /48 counts as that /48. One of the key with the highest
-// load goes: its oldest outside the reserve, else its oldest. So a source
-// at or below its fair share loses nothing while another key holds more.
-// When no key holds more than its weight (a flood of one registration per
-// source from more than MaxPending sources), the oldest of all goes if it
-// waited waitProtected, else the newcomer r: no place is held for good,
-// and one that a slow client got is kept for that long. The caller holds
-// mu.
+// the /64s of one /48 counts as that /48. If the key with the highest load
+// holds more than its fair share (MaxPending over the sources waiting, at
+// least 2), one of it goes: its oldest outside the reserve, else its
+// oldest. So a source within its share loses nothing while another holds
+// more. Otherwise (many sources holding about as many) the oldest of all
+// goes if it waited waitProtected, else the newcomer r: no place is held
+// for good, and one that a slow client got is kept for that long. The
+// caller holds mu.
 func (f *Front) globalVictimLocked(r *registration) *registration {
-	most, load := mostLoaded(f.pdSources)
-	if most == nil || load <= 1 {
-		old := f.pending.Front().Value.(*registration)
-		if old == r {
-			old = f.pending.Front().Next().Value.(*registration)
-		}
-		if time.Since(old.waitSince) >= waitProtected {
-			return old
-		}
-		return r
+	max := f.MaxPending
+	if max <= 0 {
+		max = 512
 	}
-	var oldest, oldestOut *registration
-	for el := most.Front(); el != nil; el = el.Next() {
-		e := el.Value.(*registration)
-		if e == r {
-			continue
+	if most := overShareLocked(f.pdSources, nil, max, 2); most != nil {
+		var oldest, oldestOut *registration
+		for el := most.Front(); el != nil; el = el.Next() {
+			e := el.Value.(*registration)
+			if e == r {
+				continue
+			}
+			if oldest == nil {
+				oldest = e
+			}
+			if oldestOut == nil && !e.reserved {
+				oldestOut = e
+			}
 		}
-		if oldest == nil {
-			oldest = e
+		if oldestOut != nil {
+			return oldestOut
 		}
-		if oldestOut == nil && !e.reserved {
-			oldestOut = e
+		if oldest != nil {
+			return oldest
 		}
 	}
-	if oldestOut != nil {
-		return oldestOut
+	old := f.pending.Front().Value.(*registration)
+	if old == r {
+		old = f.pending.Front().Next().Value.(*registration)
 	}
-	return oldest
+	if time.Since(old.waitSince) >= waitProtected {
+		return old
+	}
+	return r
 }
 
 // keyWeight is how many times a source's cap a key holds: 1 for an IPv4
@@ -764,34 +772,24 @@ func mostLoaded(m map[string]*list.List) (*list.List, float64) {
 // registrations into the certified ones, where no registration without a
 // certificate can close it. A certificate proves nothing until
 // CertificateVerify (certificate bytes are public), so this set is
-// bounded too: half of MaxPending in all and half of
-// MaxPendingPerSource per source (twice per /56, four times per /48).
+// bounded too: half of MaxPending in all and half of MaxPendingPerSource
+// per source (twice per /56, four times per /48). Room is made like this:
 //
-// A registration whose check returned (checked) waits for the rest of its
-// flight, which a remote client sends a round trip later at most. Room is
-// made like this:
-//
-//   - At the per-source cap a source evicts only its own, as the waiting
-//     registrations do (sourceRoomLocked): half its places are a reserve,
-//     where a place is kept until its holder stalled checkedGrace after
-//     its check; in the other half the oldest goes at once. So a flood
-//     from a client's own address delays it (it gets a reserve place
-//     about as often as they turn over), but does not lock it out.
-//     (For a /56 or /48 at its cap: its longest-stalled of checkedGrace,
-//     else its oldest outside the reserve, else r is refused.)
-//   - At the cap of all, if the key with the highest load (weighted as for
-//     the waiting ones) holds more than its fair share (the cap over the
-//     sources holding any, at least 1), its longest-stalled checked
-//     registration goes, of any age, else its oldest outside its reserve,
-//     else its oldest.
-//     So does the key with the highest load when it holds more than r's
-//     source would with r: a source loses a place only to one holding
-//     fewer.
-//   - Else (every source holds as many as r's) the longest-stalled checked
-//     registration of all goes if it stalled checkedGrace, else r is
-//     refused.
-//
-// A refused r ends as busy; its client dials again.
+//   - First goes a registration whose flight stalled: flightGap after its
+//     certificate was read, no byte more arrived (flightStalledIn), of r's
+//     own source first, then the longest stalled of all.
+//   - At the per-source cap a source evicts only its own: half its places
+//     are a reserve, kept until the holder waited checkedGrace after its
+//     check; in the other half the oldest goes at once. (A /56 or /48 at
+//     its cap: its longest-stalled of checkedGrace, else its oldest
+//     outside the reserve, else r is refused.)
+//   - At the cap of all, a source above its fair share (the cap over the
+//     sources holding any, at least 1), or holding more than r's would
+//     with r, loses its longest-stalled checked registration, of any age,
+//     else its oldest outside its reserve, else its oldest.
+//   - Else the longest-stalled checked registration of all goes if it
+//     waited checkedGrace, else r is refused: it ends as busy and its
+//     client dials again.
 func (f *Front) certify(r *registration) bool {
 	f.mu.Lock()
 	if r.shed {
@@ -808,6 +806,31 @@ func (f *Front) certify(r *registration) bool {
 	}
 	all, perSource := f.certifiedCaps()
 	var shed []*registration
+	// First a registration whose flight stopped after its certificate
+	// (flightStalled), of r's own source first.
+	for i, k := range r.keys {
+		if l := f.ctSources[k]; l != nil && l.Len() >= perSource<<i {
+			if v := flightStalledIn(l); v != nil {
+				f.dropCertifiedLocked(v)
+				shed = append(shed, v)
+			}
+		}
+	}
+	if f.certified.Len() >= all {
+		var v *registration
+		for _, k := range r.keys {
+			if v = flightStalledIn(f.ctSources[k]); v != nil {
+				break
+			}
+		}
+		if v == nil {
+			v = flightStalledIn(f.certified)
+		}
+		if v != nil {
+			f.dropCertifiedLocked(v)
+			shed = append(shed, v)
+		}
+	}
 	ok := true
 	for i, k := range r.keys {
 		l := f.ctSources[k]
@@ -893,13 +916,48 @@ func (f *Front) certifiedCaps() (all, perSource int) {
 	return max(pending/2, 1), max(per/2, 1)
 }
 
+// flightGap is how long after its certificate was checked a registration
+// may go without any byte past the certificate's record (read, or waiting
+// in the socket) before its flight counts as stalled. A TLS 1.3 client
+// sends Certificate, CertificateVerify and Finished in one flight, in one
+// write: whatever its distance, the rest arrives with the certificate.
+// Only a client that holds it back (or a lost segment: that client dials
+// again) leaves a gap. The time counts from the check's end, so waiting
+// for the server's own check slot never counts against the client; a
+// client that packs the whole flight in one record has nothing past it,
+// but its handshake ends at once after the check.
+const flightGap = 100 * time.Millisecond
+
+// flightStalled tells whether e's flight stalled for at least gap after
+// its check.
+func flightStalled(e *registration, gap time.Duration) bool {
+	return !e.checkedAt.IsZero() && time.Since(e.checkedAt) >= gap && (e.limit == nil || !e.limit.pastFirst())
+}
+
+// flightStalledIn is a registration of l whose flight stalled flightGap,
+// the one certified first, or nil.
+func flightStalledIn(l *list.List) *registration {
+	// l is in the order of certify, about that of the checks: the first
+	// match, so the scan costs one look at the socket in the common case.
+	if l == nil {
+		return nil
+	}
+	for el := l.Front(); el != nil; el = el.Next() {
+		if e := el.Value.(*registration); flightStalled(e, flightGap) {
+			return e
+		}
+	}
+	return nil
+}
+
 // checkedGrace is how long a checked registration of a source within its
 // share is kept for the rest of its flight: more than a round trip of a
 // client far away.
 const checkedGrace = 250 * time.Millisecond
 
-// longestStalled is the registration of l whose check returned first, at
-// least grace ago, or nil.
+// longestStalled is the registration of l whose check returned first
+// among those whose flight stalled at least grace (flightStalled), or nil.
+// One whose flight came whole is never taken for stalled.
 func longestStalled(l *list.List, grace time.Duration) *registration {
 	return longestStalledWhere(l, grace, func(*registration) bool { return true })
 }
@@ -913,7 +971,7 @@ func longestStalledWhere(l *list.List, grace time.Duration, ok func(*registratio
 	var v *registration
 	for el := l.Front(); el != nil; el = el.Next() {
 		e := el.Value.(*registration)
-		if !ok(e) || e.checkedAt.IsZero() || time.Since(e.checkedAt) < grace {
+		if !ok(e) || !flightStalled(e, grace) {
 			continue
 		}
 		if v == nil || e.checkedAt.Before(v.checkedAt) {
@@ -945,36 +1003,54 @@ func aggregateKey(keys []string) string {
 	return keys[len(keys)-1]
 }
 
-// overShareLocked is the list of m's key with the highest load, if that
-// load is above share = cap over the sources in m and extra's (aggregate
-// keys), at least floor; else nil. extra, the keys of one not yet in m,
-// counts as one more of each.
+// overShareLocked is, if one source holds more than its fair share, the
+// list of its narrowest key that holds the most; else nil. A source is an
+// aggregate key (an IPv4 address or an IPv6 /48); its fair share is cap
+// over the sources in m and extra's, at least floor. extra, the keys of
+// one not yet in m, counts as one more. Narrowing to the busiest /64 of a
+// /48 spares the site's other /64s.
 func overShareLocked(m map[string]*list.List, extra []string, cap int, floor float64) *list.List {
-	sources := map[string]bool{}
-	if len(extra) > 0 {
-		sources[aggregateKey(extra)] = true
-	}
-	var most *list.List
-	load := 0.0
+	counts := map[string]int{}
 	for k, l := range m {
 		if !strings.Contains(k, "/") || strings.HasSuffix(k, "/48") {
-			sources[k] = true
-		}
-		n := l.Len()
-		for _, rk := range extra {
-			if rk == k {
-				n++
-			}
-		}
-		if v := float64(n) / keyWeight(k); most == nil || v > load {
-			most, load = l, v
+			counts[k] += l.Len()
 		}
 	}
-	share := max(float64(cap)/float64(max(len(sources), 1)), floor)
-	if most == nil || load <= share {
+	if len(extra) > 0 {
+		counts[aggregateKey(extra)]++
+	}
+	top, n := "", 0
+	for k, c := range counts {
+		if c > n {
+			top, n = k, c
+		}
+	}
+	share := max(float64(cap)/float64(max(len(counts), 1)), floor)
+	if top == "" || float64(n) <= share {
 		return nil
 	}
-	return most
+	l := m[top]
+	if l == nil {
+		return nil // only extra: the newcomer's own source
+	}
+	// The narrowest key with the most entries inside it.
+	narrow := map[string]int{}
+	for el := l.Front(); el != nil; el = el.Next() {
+		if keys := el.Value.(*registration).keys; len(keys) > 0 {
+			narrow[keys[0]]++
+		}
+	}
+	best, bn := "", 0
+	for k, c := range narrow {
+		if c > bn {
+			best, bn = k, c
+		}
+	}
+	// Unless every narrow key holds one: then the source's oldest.
+	if nl := m[best]; nl != nil && bn > 1 && best != top {
+		return nl
+	}
+	return l
 }
 
 // certifiedVictimLocked is the certified registration to close for r at
@@ -1364,6 +1440,51 @@ type handshakeConn struct {
 	left  int // bytes the client may still send; -1: no limit
 	first bool
 	over  bool
+	// The record framing of what the client sent, to tell whether bytes
+	// after its first encrypted record (the one with its certificate)
+	// arrived: off bytes so far, the next record's header at next, hdr
+	// the header read so far, firstEnd the end of the first record of
+	// type 23 (0 until known).
+	off, next, firstEnd int64
+	hdr                 [5]byte
+	hn                  int
+}
+
+// track follows the record framing over b, the next bytes the client sent.
+// The caller holds mu.
+func (c *handshakeConn) track(b []byte) {
+	for len(b) > 0 {
+		if c.firstEnd > 0 {
+			c.off += int64(len(b))
+			return
+		}
+		if c.off < c.next {
+			skip := min(c.next-c.off, int64(len(b)))
+			c.off += skip
+			b = b[skip:]
+			continue
+		}
+		take := copy(c.hdr[c.hn:], b)
+		c.hn += take
+		c.off += int64(take)
+		b = b[take:]
+		if c.hn == len(c.hdr) {
+			c.next = c.off + (int64(c.hdr[3])<<8 | int64(c.hdr[4]))
+			if c.hdr[0] == 23 {
+				c.firstEnd = c.next
+			}
+			c.hn = 0
+		}
+	}
+}
+
+// pastFirst tells whether the client sent anything after its first
+// encrypted record: read already, or waiting in the socket.
+func (c *handshakeConn) pastFirst() bool {
+	c.mu.Lock()
+	past := c.firstEnd > 0 && c.off > c.firstEnd
+	c.mu.Unlock()
+	return past || unread(c.Conn) > 0
 }
 
 func (c *handshakeConn) Read(p []byte) (int, error) {
@@ -1380,6 +1501,7 @@ func (c *handshakeConn) Read(p []byte) (int, error) {
 	}
 	n, err := c.Conn.Read(p)
 	c.mu.Lock()
+	c.track(p[:n])
 	if c.left > 0 {
 		c.left = max(c.left-n, 0)
 	}

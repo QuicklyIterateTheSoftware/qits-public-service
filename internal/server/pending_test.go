@@ -267,3 +267,104 @@ func TestTheHandshakeCapSparesASourceWithinItsShare(t *testing.T) {
 		t.Errorf("a source with 2 of a share of 2: shed %v %v; the silent one shed %v", h1.shed, h2.shed, silent.shed)
 	}
 }
+
+// The record framing: bytes past the first encrypted record (the one with
+// the certificate) tell that the rest of the flight came.
+func TestTheFlightIsTracked(t *testing.T) {
+	a, _ := net.Pipe()
+	c := &handshakeConn{Conn: a}
+	rec := func(typ byte, n int) []byte {
+		return append([]byte{typ, 3, 3, byte(n >> 8), byte(n)}, make([]byte, n)...)
+	}
+	var flight []byte
+	flight = append(flight, rec(22, 300)...) // ClientHello
+	flight = append(flight, rec(20, 1)...)   // ChangeCipherSpec
+	flight = append(flight, rec(23, 900)...) // Certificate
+	// In pieces that split a header and a body.
+	for _, piece := range [][]byte{flight[:3], flight[3:310], flight[310:]} {
+		c.mu.Lock()
+		c.track(piece)
+		c.mu.Unlock()
+	}
+	if c.pastFirst() {
+		t.Fatal("nothing came after the certificate's record, but pastFirst")
+	}
+	c.mu.Lock()
+	c.track(rec(23, 80)[:2]) // CertificateVerify begins
+	c.mu.Unlock()
+	if !c.pastFirst() {
+		t.Error("bytes after the certificate's record came, but not pastFirst")
+	}
+}
+
+// Review note on 6ad1c7b: a registration whose flight stopped after its
+// certificate (flightGap after its check, no byte more) goes first at any
+// cap, of its own source first, before any registration whose flight came
+// whole, however old.
+func TestAStalledFlightGoesFirst(t *testing.T) {
+	f := &Front{MaxPendingPerSource: 8, MaxPending: 16}
+	all, _ := f.certifiedCaps()
+	add := func(addr string, certAgo time.Duration, whole bool) *registration {
+		a, _ := net.Pipe()
+		lim := &handshakeConn{Conn: a, firstEnd: 100, off: 100}
+		if whole {
+			lim.off = 180
+		}
+		r := &registration{keys: f.sourceKeys(addr), raw: a, limit: lim}
+		f.await(r)
+		if !f.certify(r) {
+			t.Fatalf("%s refused below the caps", addr)
+		}
+		r.checkedAt = time.Now().Add(-certAgo)
+		return r
+	}
+	// One source at its per-source cap (4): two far clients whose flight
+	// came whole long ago, two that stalled.
+	farA := add("192.0.2.1", 400*time.Millisecond, true)
+	farB := add("192.0.2.1", 300*time.Millisecond, true)
+	stallA := add("192.0.2.1", 200*time.Millisecond, false)
+	stallB := add("192.0.2.1", 150*time.Millisecond, false)
+	a, _ := net.Pipe()
+	r := &registration{keys: f.sourceKeys("192.0.2.1"), raw: a, limit: &handshakeConn{Conn: a}}
+	f.await(r)
+	if !f.certify(r) || !stallA.shed || stallB.shed || farA.shed || farB.shed {
+		t.Errorf("per-source cap: shed far %v %v, stalled %v %v", farA.shed, farB.shed, stallA.shed, stallB.shed)
+	}
+	// Fill the cap of all with whole flights of other sources, one of
+	// which waited long.
+	old := add("198.51.100.1", time.Second, true)
+	for i := range all - 6 {
+		add(fmt.Sprintf("198.51.100.%d", 2+i), 0, true)
+	}
+	other := add("203.0.113.1", 150*time.Millisecond, false)
+	// At the cap of all a newcomer of a fresh source: the stalled ones go
+	// first, the oldest stalled of all (192.0.2.1's stallB is older than
+	// other).
+	a2, _ := net.Pipe()
+	n := &registration{keys: f.sourceKeys("198.51.100.200"), raw: a2, limit: &handshakeConn{Conn: a2}}
+	f.await(n)
+	if !f.certify(n) || !stallB.shed || old.shed || other.shed {
+		t.Errorf("cap of all: newcomer shed %v; stalled %v, old whole %v, other stalled %v", n.shed, stallB.shed, old.shed, other.shed)
+	}
+}
+
+// Review note on 6ad1c7b: past MaxPending the most loaded source loses
+// one only above its fair share (MaxPending over the sources, at least
+// 2); a source with 2 among many with 1 keeps both.
+func TestTheGlobalCapSparesASourceWithinItsShare(t *testing.T) {
+	f := &Front{MaxPendingPerSource: 64, MaxPending: 8}
+	add := func(addr string) *registration {
+		a, _ := net.Pipe()
+		r := &registration{keys: f.sourceKeys(addr), raw: a}
+		f.await(r)
+		return r
+	}
+	h1, h2 := add("192.0.2.1"), add("192.0.2.1")
+	for i := range 6 {
+		add(fmt.Sprintf("198.51.100.%d", 1+i))
+	}
+	add("198.51.100.99")
+	if h1.shed || h2.shed {
+		t.Errorf("a source with 2 of a share of 2 lost one: %v %v", h1.shed, h2.shed)
+	}
+}
