@@ -68,7 +68,9 @@ func cookieMarker(prefix string) string {
 }
 
 // KeysFromCertificate derives the MAC key from the private key of the
-// public certificate: stable across restarts, held by this host. When the
+// public certificate: stable across restarts. Every holder of that key can
+// forge claim cookies; with the wildcard certificate that is every service
+// deployed with `tls: wildcard` (README, "Cookies"). When the
 // certificate is renewed with a new key, the key before is kept as well
 // (it verifies, it does not sign) until the process ends.
 func KeysFromCertificate(src certsource.CertSource) func() [][]byte {

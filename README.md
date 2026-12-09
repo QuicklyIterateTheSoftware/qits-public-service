@@ -328,10 +328,20 @@ its name.
   after the next restart cookies made with it no longer pass, and services see none until they
   set them anew. So does deleting `__Host-qpb` in the browser.
 - **Limits:** the guarantee holds against other hosts of the domain and other claimants, not
-  against the browser's own user, who can copy cookies between their own browsers. A holder of the
-  certificate's private key can make cookies that pass (today the wildcard certificate, which the
-  edge holds too). Code running in qits-public could too, as
-  it could read every request anyway.
+  against the browser's own user, who can copy cookies between their own browsers. Code running in
+  qits-public could make cookies that pass, as it could read every request anyway.
+- **Who else holds the key:** whoever holds the certificate's private key can make cookies that
+  pass, for any claim and any browser whose `__Host-qpb` it knows or sets. Today that is the
+  wildcard certificate (`tls: wildcard`), which every service with that key holds: 15 at the
+  wrapper's checkout of 2026-12-09 (qits-artifacts, qits-certificates, qits-ci, qits-containers,
+  qits-deployments, qits-events, qits-idp, qits-mirror, qits-observability, qits-orchestrator,
+  qits-platform-access, qits-projects, qits-system, qits-toggles, qits-workspaces), and root on a
+  swarm manager, which can read swarm secrets. So a compromise of any of them lets an attacker
+  forge any claim cookie. A certificate of qits-public's own (another ticket) narrows this to
+  qits-public, qits-certificates and qits-deployments. A key no other service holds needs a
+  deployer feature that does not exist yet: a secret the deployer generates once per application,
+  keeps across deploys and hands over as a swarm secret file (as it does a database password,
+  without the database), with the previous value kept for one rotation.
 
 ## What works end to end
 
