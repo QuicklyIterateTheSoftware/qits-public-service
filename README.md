@@ -606,7 +606,11 @@ connection out"); `go run .` on a workstation refuses to start. The tests do not
 
     go vet ./... && go test ./...
 
-- No test skips: a test runs or fails.
+- The browser tests (`internal/story/browser_test.go`, and the review's Chrome checks beside it)
+  run headless `google-chrome`, else `chromium`, from `PATH`. Without either they skip on a
+  workstation and fail in a CI step (where `QITS_CI_SHA` is set), so CI cannot pass without them.
+  The ci-slot image carries Playwright's Chromium at `/usr/local/bin/chromium`. Every other test
+  runs or fails.
 - `internal/story` runs the whole service in one process: the handed-over table and anchors, the
   one public listener, two CAs (the public certificate's issuer and the anchors), and small claiming
   services (`internal/testclient`, the client side of C3; the real client is

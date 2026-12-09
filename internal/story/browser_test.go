@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -23,14 +24,29 @@ import (
 // its site, and the platform session cookie's Domain (example.test here),
 // with the private hosts. Skipped where no google-chrome is installed.
 
+// browserBinary is google-chrome, else chromium (the CI image carries
+// Playwright's at /usr/local/bin/chromium). Without either the test
+// skips on a workstation and fails in a CI step (QITS_CI_SHA set), so CI
+// never passes without the browser checks.
+func browserBinary(t *testing.T) string {
+	t.Helper()
+	for _, name := range []string{"google-chrome", "chromium"} {
+		if bin, err := exec.LookPath(name); err == nil {
+			return bin
+		}
+	}
+	if os.Getenv("QITS_CI_SHA") != "" {
+		t.Fatal("no google-chrome or chromium on PATH: in CI the browser checks must run")
+	}
+	t.Skip("no google-chrome or chromium on PATH: the browser checks need one")
+	return ""
+}
+
 // chromeAt runs headless Chrome with one profile (cookies persist from one
 // call to the next) and returns the page's body text after scripts ran.
 func chromeAt(t *testing.T, extra ...string) func(url string) string {
 	t.Helper()
-	bin, err := exec.LookPath("google-chrome")
-	if err != nil {
-		t.Skip("no google-chrome: the browser checks need it")
-	}
+	bin := browserBinary(t)
 	dir := t.TempDir()
 	return func(url string) string {
 		t.Helper()
