@@ -48,7 +48,7 @@ update_order: stop-first
 stop_grace_period: 15s
 
 # MEMORY (qits-3523, finding 4): every limit that a client can fill is capped, and the worst case
-# of all of them together is ~231 MiB (internal/config Budget: handshakes, registrations waiting
+# of all of them together is ~237 MiB (internal/config Budget: handshakes, registrations waiting
 # for their certificate, public connections, sessions, forwarded requests, streams a service left
 # open, requests held after a start, the process). 320m holds it, with the Go heap's soft limit at 85 % (272 MiB), derived at
 # start from the cgroup. The service refuses to start if its limits do not fit the container.

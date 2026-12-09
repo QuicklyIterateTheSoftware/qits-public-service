@@ -1,10 +1,14 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"qits.wohlben.eu/qits-public-service/internal/config"
+	"qits.wohlben.eu/qits-public-service/internal/testpki"
 )
 
 // declaration reads the top-level keys of .config/qits/deployments.yml.
@@ -132,5 +136,35 @@ func TestTheServicePublishesInHostModeOnly(t *testing.T) {
 		if strings.Contains(string(raw), "QITS_PUBLIC_CLIENT_ADDRESSES") {
 			t.Fatalf("%s names the removed QITS_PUBLIC_CLIENT_ADDRESSES", f)
 		}
+	}
+}
+
+// The README and the deployment state the worst case Budget computes with
+// the defaults, and the memory the deployment declares.
+func TestTheMemoryFiguresAgree(t *testing.T) {
+	t.Setenv("QITS_DOMAIN", "example.test")
+	t.Setenv("QITS_PUBLIC_CLAIM_TABLE", `{"version":1,"claims":[]}`)
+	t.Setenv("QITS_TRUST_ANCHORS", string(testpki.NewCA(t, "anchors").PEM))
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("~%d MiB", (cfg.Budget()+1<<19)>>20)
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deploy, err := os.ReadFile(filepath.Join(".config", "qits", "deployments.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{"README.md": string(readme), "deployments.yml": string(deploy)} {
+		if !strings.Contains(text, want) {
+			t.Errorf("%s does not state the worst case %s", name, want)
+		}
+	}
+	mem := declaration(t)["memory"]
+	if !strings.Contains(string(readme), "`memory: "+mem+"`") {
+		t.Errorf("README.md does not state memory: %s", mem)
 	}
 }

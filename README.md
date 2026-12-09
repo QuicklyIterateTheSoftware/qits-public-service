@@ -259,7 +259,25 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   `droppedHeaders`). `Date`, `Server` and the service's `Strict-Transport-Security` are dropped
   without a count. Nothing is kept per name a service chose.
 - No protocol upgrades: the `Upgrade` header never reaches a service, and a service that answers
-  101 anyway gets a 502. Server-sent events pass (see the end-to-end limits below).
+  101 anyway gets a 502. Server-sent events pass (see "What works end to end").
+
+## What works end to end
+
+A public request passes qits-public and then the claim client library in the service. Each side
+has its own limits; the smaller one wins.
+
+- No protocol upgrades and no WebSockets: qits-public strips `Upgrade`, and both client libraries
+  (Go `publicclaim`, Java `qits-public-core`) answer an upgrade request 400.
+- The longest answer is 5 minutes: qits-public ends every request then
+  (`QITS_PUBLIC_MAX_REQUEST_DURATION`), and the client libraries end it at the same default
+  (`MaxRequestDuration`, `max-request-duration`). The shorter of the two settings wins.
+- Silence: the client libraries cut a stream on which no byte moved either way for 60 s (idle
+  timeout). So a server-sent events stream must send something, such as a comment line, at least
+  every 60 s; qits-public itself does not count the wait between events.
+- Bodies: qits-public ends a transfer whose client keeps it waiting 30 s without moving 1 KiB/s
+  (above); the client libraries wait at most 60 s for a request body after its headers.
+- These numbers are those of the client library branches of qits-3523 (Go at `b59a287`, Java at
+  `b08a13f`). An older Go client ends every answer 60 s after it began, whatever moves.
 - A path under a granted prefix with no session answers 503 with `Retry-After`: a claimer that
   stopped, also after a qits-public restart, since the table says whose path it is. For its first
   30 s a new task holds such a request for up to 10 s first, so a qits-public redeploy loses nothing
@@ -320,7 +338,7 @@ worst case fits it:
   budget is spent the request ends. So a client must keep up 1 KiB/s while a transfer waits for it;
   time between transfers (server-sent events waiting for the next event) does not count.
 - Every forwarded request ends 5 minutes after it started (`QITS_PUBLIC_MAX_REQUEST_DURATION`),
-  WebSockets and server-sent events included; their clients connect again.
+  server-sent events included; their clients connect again.
 - Forwarded requests at once: 64 in all, 32 per application (always below the total), 16 per
   claiming session, 8 per client address (an IPv6 /64; its /56 may hold 16 and its /48 32). Inside
   each scope one address (an IPv4 address, or an IPv6 /48: one site) holds at most a quarter of a
