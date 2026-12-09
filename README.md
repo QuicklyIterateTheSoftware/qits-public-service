@@ -108,8 +108,9 @@ overlap; otherwise it does not start. A table with no claims is valid.
 Each claim also lists the cookie names its service may set under that prefix (`"cookies":
 ["state"]`, from `cookies:` in `public.yml`; none when absent). qits-public refuses a table where
 an application declares more than 4 names over all its prefixes, where all claims together declare
-more than 31, or where a name is not an RFC 6265 token of at most 32 bytes that starts with a
-letter or digit, or comes twice on one prefix. The deployer does not write `cookies` yet, so today
+more than 31, or where a name is not 1 to 32 of `A-Z a-z 0-9 _ -` starting with a letter or digit
+(the names the client libraries forward), is a platform login cookie's (`qits-session`,
+`qits-device`, in any case and with `_` for `-`), or comes twice on one prefix. The deployer does not write `cookies` yet, so today
 no claim may set a cookie.
 
 ## Registration (contract C3)
@@ -147,7 +148,8 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   qits-public says `goaway` on the session, and the client dials a new session with its renewed
   certificate (the Go and Java client libraries renew at 2/3 of the life, the Java one with up to
   10 % jitter, and answer `goaway` this way) while the old session serves on. 1/12 of the life
-  before NotAfter (at most 1 min) the old session gets no new request and a claim on it ends it;
+  before NotAfter (at most 1 min) the old session gets no new request, and a claim on it, or on a
+  session opened then, is refused (`certificate-expired`, logged WARN) and the session ends;
   requests running on it have until NotAfter. At NotAfter the session ends (logged `refused`,
   `certificate-expired`). A session that starts after its 5/6 point gets no `goaway`.
 - Bad registrations cannot lock out valid ones. Nothing is refused for a source address or a count
@@ -206,7 +208,7 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
 - Control stream, service to qits-public: `{"op":"claim","prefixes":["/a"],"service":"<app>","version":"<calver>","instance":"<host name>"}`,
   `{"op":"release"}`.
 - qits-public to service: `{"op":"claimed","prefixes":[...],"task":"<task id>"}`,
-  `{"op":"refused","reason":"not-declared|held-by-other|reserved|draining","prefix":"/a"}`,
+  `{"op":"refused","reason":"not-declared|held-by-other|reserved|draining|certificate-expired","prefix":"/a"}`,
   `{"op":"goaway"}`.
 - A claim is all or nothing. It names only prefixes the table grants to the principal. `/`, `/q`,
   `/.well-known` and anything under the last two are reserved.

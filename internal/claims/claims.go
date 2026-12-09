@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -36,7 +37,6 @@ type Claim struct {
 const (
 	MaxCookiesPerApplication = 4
 	MaxCookies               = 31
-	maxCookieName            = 32
 )
 
 // Refused is a declaration the table builder refused.
@@ -56,9 +56,13 @@ type Table struct {
 var (
 	principalGrammar = regexp.MustCompile(`^application:[a-z0-9][a-z0-9-]*$`)
 	prefixGrammar    = regexp.MustCompile(`^(/[a-z0-9][a-z0-9._-]*)+$`)
-	// cookieGrammar is an RFC 6265 token that starts with a letter or
-	// digit, so no __Host- or __Secure- name.
-	cookieGrammar = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9!#$%&'*+.^_|~-]*$`)
+	// cookieGrammar is the names the client libraries forward
+	// ([A-Za-z0-9_-]), starting with a letter or digit (so no __Host- or
+	// __Secure- name), at most 32 bytes.
+	cookieGrammar = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
+	// platformCookies are the platform's login cookies, which the client
+	// libraries drop in every case and with _ for -: never a claim's.
+	platformCookies = []string{"qits-session", "qits-device"}
 )
 
 // Parse reads the table the deployer handed over. An empty or broken table
@@ -94,8 +98,11 @@ func Parse(raw string) (*Table, error) {
 		held[c.Prefix] = c.Principal
 		seen := map[string]bool{}
 		for _, n := range c.Cookies {
-			if len(n) > maxCookieName || !cookieGrammar.MatchString(n) {
-				return nil, fmt.Errorf("claims: %q of %s is no cookie name (a token of at most %d bytes, starting with a letter or digit)", n, c.Prefix, maxCookieName)
+			if !cookieGrammar.MatchString(n) {
+				return nil, fmt.Errorf("claims: %q of %s is no cookie name (A-Z a-z 0-9 _ -, at most 32 bytes, starting with a letter or digit)", n, c.Prefix)
+			}
+			if slices.Contains(platformCookies, strings.ReplaceAll(strings.ToLower(n), "_", "-")) {
+				return nil, fmt.Errorf("claims: %q of %s is a platform login cookie's name", n, c.Prefix)
 			}
 			if seen[n] {
 				return nil, fmt.Errorf("claims: cookie %q comes twice on %s", n, c.Prefix)

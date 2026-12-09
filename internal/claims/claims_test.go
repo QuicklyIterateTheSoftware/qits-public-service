@@ -52,6 +52,9 @@ func TestParseBoundsTheDeclaredCookies(t *testing.T) {
 		}
 		return `{"principal":"application:` + app + `","prefix":"` + prefix + `","cookies":[` + strings.Join(q, ",") + `]}`
 	}
+	if _, err := Parse(table(claim("a", "/a", "S_1-x", strings.Repeat("n", 32), "qits-sessions", "my-qits-device"))); err != nil {
+		t.Errorf("names inside the grammar: %v", err)
+	}
 	tab, err := Parse(table(claim("a", "/a", "sid", "state"), claim("a", "/a2", "x", "y")))
 	if err != nil {
 		t.Fatal(err)
@@ -79,6 +82,13 @@ func TestParseBoundsTheDeclaredCookies(t *testing.T) {
 		"a name with a space":      table(claim("a", "/a", "a b")),
 		"a name with =":            table(claim("a", "/a", "a=b")),
 		"a name of 33 bytes":       table(claim("a", "/a", strings.Repeat("n", 33))),
+		"a name with .":            table(claim("a", "/a", "a.b")),
+		"a name with !":            table(claim("a", "/a", "a!")),
+		"a name with ~":            table(claim("a", "/a", "a~")),
+		"a name starting with -":   table(claim("a", "/a", "-a")),
+		"qits-session":             table(claim("a", "/a", "qits-session")),
+		"QITS_SESSION":             table(claim("a", "/a", "QITS_SESSION")),
+		"Qits_Device":              table(claim("a", "/a", "Qits_Device")),
 	} {
 		if _, err := Parse(raw); err == nil {
 			t.Errorf("%s: accepted", name)

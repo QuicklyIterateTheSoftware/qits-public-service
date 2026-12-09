@@ -325,7 +325,8 @@ const (
 	// maxStrikes refused, unknown or release lines.
 	BadLabel     = "bad-label"
 	ControlFlood = "control-flood"
-	// CertificateExpired ends a session at its certificate's NotAfter.
+	// CertificateExpired ends a session at its certificate's NotAfter, and
+	// refuses a claim from drainLead before it.
 	CertificateExpired = "certificate-expired"
 )
 
@@ -643,15 +644,17 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		}
 		switch m.Op {
 		case "claim":
-			if !time.Now().Before(drain) {
+			expiring := !time.Now().Before(drain)
+			if expiring {
 				// Checked again on every claim: a timer runs on the
-				// monotonic clock, NotAfter is wall time.
-				s.log().Warn("ended a session that claimed with a certificate at or near its NotAfter", "event", "refused",
-					"reason", CertificateExpired, "session", sess.ID, "principal", sess.Principal,
+				// monotonic clock, NotAfter is wall time. The client
+				// reads a refused line, then the session ends.
+				s.log().Warn("refused a claim: the certificate is within its last 1/12 (at most 1 min) before NotAfter; the client must dial with its renewed certificate",
+					"event", "refused", "reason", CertificateExpired, "session", sess.ID, "principal", sess.Principal,
 					"serial", sess.Serial, "notAfter", end.UTC().Format(time.RFC3339))
-				return
+				_ = c.send(Message{Op: "refused", Reason: CertificateExpired, Prefix: firstOr(m.Prefixes)})
 			}
-			if !s.claim(c, m) {
+			if expiring || !s.claim(c, m) {
 				// Let a refusal reach the client before the session ends:
 				// a session closed at once can drop the line it just sent.
 				_ = control.Close()
