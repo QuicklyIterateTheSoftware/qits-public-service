@@ -468,9 +468,11 @@ worst case fits it:
   Registrations are TLS 1.3 only, so a client sends Certificate, CertificateVerify and Finished in
   one flight, in one write: whatever its distance, the rest arrives with the certificate. Room is
   made like this:
-  - First goes a registration whose flight stalled: 100 ms after its certificate was checked, no
-    byte past the certificate's record has arrived, read or waiting in the socket. Its own source's
-    first, then the longest stalled of all. The time counts from the end of the check, so waiting
+  - First goes a registration whose flight stalled: 100 ms after its certificate was checked, the
+    complete records past the certificate's (read, or waiting in the socket) are still fewer bytes
+    than CertificateVerify and Finished take for the certificate's key (Ed25519 130, ECDSA P-256
+    134, RSA 2048 322; a real client sends 22 more). A byte, or a short record, does not count.
+    Its own source's first, then the longest stalled of all. The time counts from the end of the check, so waiting
     for the server's own check slot never counts against a client. 100 ms: an honest flight has no
     gap at all, whatever the distance; only a lost segment makes one (a retransmit takes 200 ms or
     more), and that client dials again.
@@ -480,7 +482,8 @@ worst case fits it:
     any), or more than the new one's source would, loses its longest-stalled one, else its oldest
     outside its reserve.
   - Else the new one ends as busy and its client dials again. A registration whose flight came
-    whole is never closed for being slow.
+    whole is not closed for being slow, but only until 1 s after its check: then its handshake
+    must have ended, or it counts as stalled and its deadline closes it.
 
   Measured with a real TLS 1.3 client 100 ms away each way (behind a proxy that delays every
   flight, and with 1 % of the chunks split as by a lost segment) under 600 connections at once that

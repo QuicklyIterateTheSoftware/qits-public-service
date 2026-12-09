@@ -4,5 +4,5 @@ package server
 
 import "net"
 
-// unread cannot be told here: 0.
-func unread(net.Conn) int { return 0 }
+// peek tells nothing on this system: only bytes read already count.
+func peek(net.Conn, []byte) int { return 0 }

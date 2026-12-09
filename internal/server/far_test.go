@@ -208,7 +208,7 @@ func TestStallFloodChild(t *testing.T) {
 // send a valid certificate and withhold CertificateVerify, dialing again
 // when closed, at most 3000 a second. (a) From 200 other addresses it goes through. (b) From its
 // own address it is delayed, not locked out: its flight comes whole, so
-// it is never taken for a stalled one once its certificate is in, but
+// it is not taken for a stalled one once its certificate is in, but
 // before that it waits among the flood's registrations for a place of the
 // source's reserve.
 func TestAFarRegistrationUnderAStallFlood(t *testing.T) {

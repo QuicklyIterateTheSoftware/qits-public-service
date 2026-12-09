@@ -3,12 +3,11 @@ package server
 import (
 	"net"
 	"syscall"
-	"unsafe"
 )
 
-// unread is how many bytes wait in c's socket receive queue (FIONREAD), or
-// 0 when that cannot be told.
-func unread(c net.Conn) int {
+// peek copies the bytes waiting in c's socket receive queue into b without
+// taking them (MSG_PEEK), and returns how many; 0 when that cannot be told.
+func peek(c net.Conn, b []byte) int {
 	if t, ok := c.(*trackedConn); ok {
 		c = t.Conn
 	}
@@ -22,9 +21,8 @@ func unread(c net.Conn) int {
 	}
 	n := 0
 	_ = rc.Control(func(fd uintptr) {
-		var v int32
-		if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, fd, syscall.TIOCINQ, uintptr(unsafe.Pointer(&v))); e == 0 {
-			n = int(v)
+		if m, _, err := syscall.Recvfrom(int(fd), b, syscall.MSG_PEEK|syscall.MSG_DONTWAIT); err == nil && m > 0 {
+			n = m
 		}
 	})
 	return n
