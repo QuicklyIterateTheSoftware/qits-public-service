@@ -1,9 +1,12 @@
 package claims
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
+
+	"qits.wohlben.eu/qits-public-service/internal/routing"
 )
 
 func TestParseReadsTheHandedOverTable(t *testing.T) {
@@ -92,6 +95,8 @@ func TestParseBoundsTheDeclaredCookies(t *testing.T) {
 		"Qits_Device":              table(claim("a", "/a", "Qits_Device")),
 		"qits-sid":                 table(claim("a", "/a", "qits-sid")),
 		"QITS_SID":                 table(claim("a", "/a", "QITS_SID")),
+		"__Host-qits-device":       table(claim("a", "/a", "__Host-qits-device")),
+		"__HOST_QITS_DEVICE":       table(claim("a", "/a", "__HOST_QITS_DEVICE")),
 	} {
 		if _, err := Parse(raw); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -138,5 +143,68 @@ func TestParseTheDeployersTable(t *testing.T) {
 	}
 	if !tab.Granted("application:qits-onboarding-service", "/onboarding/api/ping") {
 		t.Error("/onboarding/api/ping is not granted")
+	}
+}
+
+// A platform login cookie's name, in any case and with _ for -, is never
+// a claim's; __Host-qits-device fails the name grammar already, and is
+// also on the list, compared the same way.
+func TestPlatformCookiesAreNeverClaimed(t *testing.T) {
+	for _, n := range []string{"qits-session", "QITS_SESSION", "qits_device", "Qits-Sid", "__Host-qits-device", "__host_QITS_device"} {
+		if !isPlatformCookie(n) {
+			t.Errorf("%s is not taken for a platform cookie", n)
+		}
+	}
+	for _, n := range []string{"state", "qits-sessions", "host-qits-device"} {
+		if isPlatformCookie(n) {
+			t.Errorf("%s is taken for a platform cookie", n)
+		}
+	}
+}
+
+// The table in the deployer's exact bytes (PublicClaimTableDto through
+// Jackson, deployer 2026.1209.145045 and ticket/qits-3523-stored-rows):
+// fields in record order, "cookies" after "prefix" and left out when
+// empty, a null environment, refused rows with application, environment
+// and reason, and the cookie limits reached exactly (4 for one application,
+// 31 in all).
+func TestParseTheDeployersExactBytes(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"version":1765291234567,"claims":[`)
+	b.WriteString(`{"principal":"application:qits-onboarding-service","application":"qits-onboarding-service","environment":"dev","deployedVersion":"2026.1210.101500","prefix":"/onboarding/api/ping"},`)
+	b.WriteString(`{"principal":"application:qits-onboarding-service","application":"qits-onboarding-service","environment":"dev","deployedVersion":"2026.1210.101500","prefix":"/onboarding/api/redeem","cookies":["state","sid","Csrf_Token","x"]},`)
+	// 27 more names over 9 applications of 3: 31 in all.
+	for i := range 9 {
+		fmt.Fprintf(&b, `{"principal":"application:app-%d","application":"app-%d","environment":null,"deployedVersion":null,"prefix":"/app-%d","cookies":["a","b","c"]},`, i, i, i)
+	}
+	trimmed := strings.TrimSuffix(b.String(), ",")
+	trimmed += `],"refused":[{"principal":"application:greedy","application":"greedy","environment":"dev","deployedVersion":"1","reason":"public cookies over the limit: application:greedy would declare 5 cookie names, at most 4 per application"}]}`
+	tab, err := Parse(trimmed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tab.Claims) != 11 || len(tab.Refused) != 1 || tab.Version != 1765291234567 {
+		t.Fatalf("parsed %d claims, %d refused, version %d", len(tab.Claims), len(tab.Refused), tab.Version)
+	}
+	if c := tab.Cookies("/onboarding/api/redeem"); !reflect.DeepEqual(c, []string{"state", "sid", "Csrf_Token", "x"}) {
+		t.Errorf("cookies of /onboarding/api/redeem: %v", c)
+	}
+	// One name more, for the application or in all, is what the deployer
+	// refuses; qits-public refuses it too.
+	if _, err := Parse(strings.Replace(trimmed, `"x"]`, `"x","y"]`, 1)); err == nil {
+		t.Error("5 names for one application accepted")
+	}
+	if _, err := Parse(strings.Replace(trimmed, `["a","b","c"]`, `["a","b","c","d"]`, 1)); err == nil {
+		t.Error("32 names in all accepted")
+	}
+}
+
+// The deployer's public.yml reader reserves exactly these prefixes
+// (PublicDeclarationParser.RESERVED); qits-public reserves the same.
+func TestTheDeployersReservedPrefixesAreOurs(t *testing.T) {
+	deployer := []string{"/", "/q", "/.well-known", "/auth", "/idp", "/authorize", "/token", "/oauth", "/oauth2", "/oidc"}
+	ours := append([]string{"/"}, routing.ReservedPrefixes()...)
+	if !reflect.DeepEqual(ours, deployer) {
+		t.Errorf("reserved here %v, by the deployer %v", ours, deployer)
 	}
 }

@@ -108,12 +108,17 @@ again only that it parses, that every principal is an application and that no tw
 overlap; otherwise it does not start. A table with no claims is valid.
 
 Each claim also lists the cookie names its service may set under that prefix (`"cookies":
-["state"]`, from `cookies:` in `public.yml`; none when absent). qits-public refuses a table where
+["state"]` after `"prefix"`, from `cookies:` in `public.yml`; left out when there are none). The
+deployer writes them since 2026.1209.145045 and applies the same rules as below: the name rules,
+4 names per application and 31 per table, and the same reserved prefixes; a declaration that
+breaks one is refused as a whole there, and stored declarations are checked again before each
+table. qits-public refuses a table where
 an application declares more than 4 names over all its prefixes, where all claims together declare
 more than 31, or where a name is not 1 to 32 of `A-Z a-z 0-9 _ -` starting with a letter or digit
 (the names the client libraries forward), is a platform login cookie's (`qits-session`,
-`qits-device`, `qits-sid` (the prepared new name of `qits-session`), in any case and with `_` for
-`-`), or comes twice on one prefix.
+`qits-device` (retired, may still be in browsers), `qits-sid` (the prepared new name of
+`qits-session`), `__Host-qits-device` (the idp's device cookie), compared in any case and with `_`
+for `-`; `__Host-qits-device` already fails the name rule), or comes twice on one prefix.
 
 ## Registration (contract C3)
 
@@ -252,9 +257,7 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   reserved, and so are `/q`, `/.well-known` (qits-public's own) and the prefixes with a sign-in
   meaning, `/auth`, `/idp`, `/authorize`, `/token`, `/oauth`, `/oauth2` and `/oidc`, with
   everything under them: no claim takes them whatever the table says, and a table that grants one
-  stops the start. (The deployer's `public.yml` reader reserves only `/`, `/q` and `/.well-known`
-  today, so a declaration of `/auth` passes there and stops qits-public; it must reserve the same
-  list.)
+  stops the start. The deployer's `public.yml` reader reserves the same list.
 - `release`: qits-public sends no new request to the session; running ones finish. The service then
   drains and closes the session. Note: closing a yamux session resets its streams, so a service
   must not let `http.Server.Shutdown` close the session before the drain.
@@ -584,8 +587,9 @@ logs one WARN line per 10 s with the counts, and the summary line counts every r
 ## Known limit: one site with the platform
 
 `public.qits.<domain>` is one origin for every claimant, and the same site as every private host
-(`*.qits.<domain>`, the idp included). The platform's login cookies (`qits-session`, `qits-device`; `qits-sid` once renamed)
-are set by qits-idp for the whole domain, and private services admit every https origin under it.
+(`*.qits.<domain>`, the idp included). The platform's session cookie (`qits-session`, `qits-sid`
+once renamed) is set by qits-idp for the whole domain (its device cookie, `__Host-qits-device`, is
+host-only), and private services admit every https origin under it.
 qits-public closes what this would give a claimant, with two rules (checked in headless Chrome,
 `internal/story/browser_test.go`):
 

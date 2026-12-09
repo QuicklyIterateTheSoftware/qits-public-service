@@ -64,9 +64,22 @@ var (
 	cookieGrammar = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
 	// platformCookies are the platform's login cookies, which the client
 	// libraries drop in every case and with _ for -: never a claim's.
-	// qits-sid is the prepared new name of qits-session.
-	platformCookies = []string{"qits-session", "qits-device", "qits-sid"}
+	// qits-sid is the prepared new name of qits-session, __Host-qits-device
+	// the idp's device cookie (qits-device is retired but may still be in
+	// browsers). cookieGrammar alone refuses __Host-qits-device; it is
+	// listed so the two lists stay the deployer's.
+	platformCookies = []string{"qits-session", "qits-device", "qits-sid", "__Host-qits-device"}
 )
+
+// normalCookie is name as the client libraries compare cookie names:
+// lower case, with - for _.
+func normalCookie(name string) string { return strings.ReplaceAll(strings.ToLower(name), "_", "-") }
+
+// isPlatformCookie tells whether name is a platform login cookie's, in
+// any case and with _ for -.
+func isPlatformCookie(name string) bool {
+	return slices.ContainsFunc(platformCookies, func(p string) bool { return normalCookie(p) == normalCookie(name) })
+}
 
 // Parse reads the table the deployer handed over. An empty or broken table
 // is an error: the service refuses to start rather than serve a guess. A
@@ -107,7 +120,7 @@ func Parse(raw string) (*Table, error) {
 			if !cookieGrammar.MatchString(n) {
 				return nil, fmt.Errorf("claims: %q of %s is no cookie name (A-Z a-z 0-9 _ -, at most 32 bytes, starting with a letter or digit)", n, c.Prefix)
 			}
-			if slices.Contains(platformCookies, strings.ReplaceAll(strings.ToLower(n), "_", "-")) {
+			if isPlatformCookie(n) {
 				return nil, fmt.Errorf("claims: %q of %s is a platform login cookie's name", n, c.Prefix)
 			}
 			if seen[n] {
