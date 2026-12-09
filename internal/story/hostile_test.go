@@ -805,8 +805,9 @@ func TestAStartFirstDeployOfEightReplicasFits(t *testing.T) {
 		c := e.dialAs(t, "qits-githost-goservice", fmt.Sprintf("task-%d", i))
 		mustClaim(t, c, "/githost/public")
 	}
-	extra := e.dial(t, "qits-githost-goservice")
-	if m, err := extra.Claim("/githost/public"); err == nil && m.Op == "claimed" {
+	// The 17th is refused before yamux: its dial fails, or, when the
+	// refusal comes after the client's side of the handshake, its claim.
+	if !e.refusedDial(t, "qits-githost-goservice", "/githost/public") {
 		t.Fatal("a 17th session of one application was taken")
 	}
 	if !waitEvent(lines, "refused", register.TooManyForPrincipal, 2*time.Second) {
