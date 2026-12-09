@@ -302,7 +302,7 @@ func TestUnderscoreHeadersAndTrailersAreDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	fmt.Fprint(conn, "POST /githost/public/x HTTP/1.1\r\nHost: x\r\nX_Qits_User: admin\r\nX-Ok_Not: 1\r\n"+
+	fmt.Fprint(conn, "POST /githost/public/x HTTP/1.1\r\nHost: "+publicHost+"\r\nX_Qits_User: admin\r\nX-Ok_Not: 1\r\n"+
 		"Trailer: X-Qits-User\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nX-Qits-User: admin\r\n\r\n")
 	select {
 	case h := <-got:
@@ -326,7 +326,7 @@ func (e *env) trickle(t *testing.T, path string) {
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 	go func() {
-		fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: 100000000\r\n\r\n", path)
+		fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: "+publicHost+"\r\nContent-Length: 100000000\r\n\r\n", path)
 		chunk := make([]byte, 1200)
 		for range 120 {
 			if _, err := conn.Write(chunk); err != nil {
@@ -456,7 +456,7 @@ func TestAFloodCannotEndHealthyRequests(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		}
 	}))
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: e.public.Transport.(*http.Transport).TLSClientConfig,
+	client := &http.Client{Transport: &http.Transport{DialContext: e.dialFrom(""), TLSClientConfig: e.public.Transport.(*http.Transport).TLSClientConfig,
 		DisableKeepAlives: true}}
 	events, err := client.Get(e.publicURL + "/githost/public/events")
 	if err != nil {
@@ -620,7 +620,7 @@ func TestARequestWaitingForItsServiceIsNotEnded(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		}
 	}))
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: e.public.Transport.(*http.Transport).TLSClientConfig,
+	client := &http.Client{Transport: &http.Transport{DialContext: e.dialFrom(""), TLSClientConfig: e.public.Transport.(*http.Transport).TLSClientConfig,
 		DisableKeepAlives: true}}
 	events, err := client.Get(e.publicURL + "/githost/public/events")
 	if err != nil {
@@ -888,7 +888,7 @@ func TestChurnedConnectionsAreFreed(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for ctx.Err() == nil {
-				tr := &http.Transport{TLSClientConfig: e.public.Transport.(*http.Transport).TLSClientConfig.Clone(), ForceAttemptHTTP2: true}
+				tr := &http.Transport{DialContext: e.dialFrom(""), TLSClientConfig: e.public.Transport.(*http.Transport).TLSClientConfig.Clone(), ForceAttemptHTTP2: true}
 				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, e.publicURL+"/githost/public/x", nil)
 				if res, err := (&http.Client{Transport: tr}).Do(req); err == nil {
 					res.Body.Close()

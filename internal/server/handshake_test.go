@@ -84,7 +84,7 @@ func TestABigClientCertificateIsRefused(t *testing.T) {
 	hold := make(chan struct{})
 	defer close(hold)
 	w := &stallWriter{Conn: raw, limit: 240000, hold: hold, stalled: make(chan struct{})}
-	c := tls.Client(w, &tls.Config{InsecureSkipVerify: true,
+	c := tls.Client(w, &tls.Config{InsecureSkipVerify: true, ServerName: "public.qits.example.test",
 		NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13})
 	done := make(chan struct{})
 	go func() { _ = c.Handshake(); close(done) }()

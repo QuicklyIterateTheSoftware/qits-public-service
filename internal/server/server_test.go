@@ -103,7 +103,7 @@ func front(t *testing.T, certs certsource.CertSource, anchors *testpki.CA, regis
 	if register == nil {
 		register = func(c *tls.Conn) { _, _ = c.Write([]byte("registered\n")) }
 	}
-	f := &server.Front{Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "qits-public/1", Register: register,
+	f := &server.Front{PublicHost: "public.qits.example.test", Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "qits-public/1", Register: register,
 		MaxClientValidity: 24*time.Hour + 10*time.Minute}
 	srv := server.Public("", server.NotFound(), certs)
 	go f.Serve(ln, srv)
@@ -287,7 +287,7 @@ func startLimited(t *testing.T, maxRegistering int, tune ...func(*server.Front))
 	e := &limitedEnv{addr: ln.Addr().String(), public: public, counts: &stats.Stats{}, logged: &lockedLog{},
 		good: anchors.Application(t, "dev", "qits-onboarding-service"),
 		bad:  public.Application(t, "dev", "qits-onboarding-service")}
-	e.front = &server.Front{Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "qits-public/1",
+	e.front = &server.Front{PublicHost: "public.qits.example.test", Certs: certs, Anchors: anchors.Pool(), RegisterALPN: "qits-public/1",
 		Register:          func(c *tls.Conn) { _, _ = c.Write([]byte("registered\n")) },
 		MaxClientValidity: 24*time.Hour + 10*time.Minute,
 		LogLimiter:        &server.Limiter{Burst: 3, Refill: time.Hour},

@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"qits.wohlben.eu/qits-public-service/internal/routing"
 )
 
 // Claim is one granted prefix. Only Principal and Prefix decide anything here.
@@ -89,6 +91,9 @@ func Parse(raw string) (*Table, error) {
 		}
 		if !prefixGrammar.MatchString(c.Prefix) {
 			return nil, fmt.Errorf("claims: %q is no prefix", c.Prefix)
+		}
+		if routing.IsReserved(c.Prefix) {
+			return nil, fmt.Errorf("claims: %s of %s is reserved (/, %s and anything under them)", c.Prefix, c.Principal, strings.Join(routing.ReservedPrefixes(), ", "))
 		}
 		for p, owner := range held {
 			if owner != c.Principal && (p == c.Prefix || strings.HasPrefix(p, c.Prefix+"/") || strings.HasPrefix(c.Prefix, p+"/")) {

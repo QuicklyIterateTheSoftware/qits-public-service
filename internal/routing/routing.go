@@ -29,11 +29,18 @@ const (
 
 var prefixGrammar = regexp.MustCompile(`^(/[a-z0-9][a-z0-9._-]*)+$`)
 
-// reserved are qits-public's own prefixes; no service may claim them or a
-// prefix under them.
-var reserved = []string{"/q", "/.well-known"}
+// reserved are prefixes no service may claim, nor a prefix under them,
+// whatever the claim table says: qits-public's own (/q, /.well-known), and
+// those that carry platform meaning for sign-in (/auth, /idp, /authorize,
+// /token, /oauth, /oauth2, /oidc), so a redirect target under one of them
+// on the public host is never a claimant's.
+var reserved = []string{"/q", "/.well-known", "/auth", "/idp", "/authorize", "/token", "/oauth", "/oauth2", "/oidc"}
 
-// IsReserved tells whether p is "/", "/q", "/.well-known" or under the last two.
+// ReservedPrefixes lists the reserved prefixes ("/" besides).
+func ReservedPrefixes() []string { return append([]string(nil), reserved...) }
+
+// IsReserved tells whether p is "/", one of the reserved prefixes, or
+// under one.
 func IsReserved(p string) bool {
 	if p == "/" {
 		return true

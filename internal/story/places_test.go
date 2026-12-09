@@ -139,7 +139,7 @@ func TestAnEvictedPlaceFreesAtOnceOverHTTP1(t *testing.T) {
 	}))
 	mustClaim(t, c, "/onboarding/api/redeem")
 	go func() {
-		h1 := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: e.publicCA.Pool(), ServerName: publicHost},
+		h1 := &http.Client{Transport: &http.Transport{DialContext: e.dialFrom(""), TLSClientConfig: &tls.Config{RootCAs: e.publicCA.Pool(), ServerName: publicHost},
 			TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}}}
 		res, err := h1.Get(e.publicURL + "/onboarding/api/redeem/big")
 		if err == nil {

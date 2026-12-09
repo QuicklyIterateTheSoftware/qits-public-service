@@ -85,7 +85,7 @@ ruling of 2026-12-08). Every line has `event` where an operator needs to find it
 |---|---|---|---|
 | `registered` | INFO | a claim is granted | `principal`, `instance`, `serial`, `service`, `version`, `prefixes`, `session` |
 | `handover` | INFO | a task of an application joins a prefix another of its tasks holds | `principal`, `prefix`, `from`, `to` (instances), `fromSerial`, `toSerial` |
-| `refused` | WARN | a claim is refused | `reason` (`not-declared`, `held-by-other`, `reserved`, `draining`), `principal`, `instance`, `serial`, `prefix` |
+| `refused` | WARN | a claim is refused | `reason` (`not-declared`, `held-by-other`, `reserved`, `draining`, `certificate-expired`), `principal`, `instance`, `serial`, `prefix` |
 | `refused` | WARN | a registration is closed before yamux, or a session ends with no claim or by the frame guard | `reason` (`bad-identity`, `too-many-sessions`, `too-many-sessions-of-principal`, `no-claim`, `ping-flood`, `stream-opened`, `bad-label`, `control-flood`, `too-many-registrations`), `principal`, `serial` |
 | `refused` | INFO, limited per address | a registration handshake fails | `reason: handshake`, `remote`, `error` |
 | `release` | INFO | a service releases its prefixes | `principal`, `instance`, `serial` |
@@ -116,6 +116,16 @@ no claim may set a cookie.
 ## Registration (contract C3)
 
 A claiming service dials `public.qits.<domain>:443` and keeps one session.
+
+- One name only. The node's other DNS names (`node.<domain>`, the apex) reach the same address and
+  the wildcard certificate covers them, so qits-public answers only for `QITS_PUBLIC_HOST`. A
+  ClientHello whose server name (lower-cased, one trailing dot dropped) is absent or another is
+  refused in the handshake with the alert `unrecognized_name`: public clients and claiming
+  services alike, on the one port (both client libraries dial the public name, so they send it).
+  A request whose `Host` (HTTP/2: `:authority`) is not exactly `QITS_PUBLIC_HOST`, with no port or
+  port 443, or whose connection named another server, gets 421 from qits-public before it is
+  routed, counted per source or forwarded. Both are counted in the summary (`handshakesWrongName`,
+  `misdirected`).
 
 - TLS 1.3 with ALPN `qits-public/1`. The server certificate is the public wildcard; the service
   checks it as any public site. qits-public asks a registering client, and only it, for a client
@@ -210,8 +220,13 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
 - qits-public to service: `{"op":"claimed","prefixes":[...],"task":"<task id>"}`,
   `{"op":"refused","reason":"not-declared|held-by-other|reserved|draining|certificate-expired","prefix":"/a"}`,
   `{"op":"goaway"}`.
-- A claim is all or nothing. It names only prefixes the table grants to the principal. `/`, `/q`,
-  `/.well-known` and anything under the last two are reserved.
+- A claim is all or nothing. It names only prefixes the table grants to the principal. `/` is
+  reserved, and so are `/q`, `/.well-known` (qits-public's own) and the prefixes with a sign-in
+  meaning, `/auth`, `/idp`, `/authorize`, `/token`, `/oauth`, `/oauth2` and `/oidc`, with
+  everything under them: no claim takes them whatever the table says, and a table that grants one
+  stops the start. (The deployer's `public.yml` reader reserves only `/`, `/q` and `/.well-known`
+  today, so a declaration of `/auth` passes there and stops qits-public; it must reserve the same
+  list.)
 - `release`: qits-public sends no new request to the session; running ones finish. The service then
   drains and closes the session. Note: closing a yamux session resets its streams, so a service
   must not let `http.Server.Shutdown` close the session before the drain.
@@ -537,7 +552,7 @@ no site and no cookie scope with the platform. That is an owner decision, record
 | `QITS_PUBLIC_CLAIM_TABLE` | required, set by the deployer | The claim table, JSON of contract C2. |
 | `QITS_TRUST_ANCHORS` | required, set by the deployer | The platform's anchors, PEM CA certificates. |
 | `QITS_PUBLIC_DRAIN_TIMEOUT` | `10s` | How long SIGTERM lets running public requests finish (inside the 15 s `stop_grace_period`; the release is dark meanwhile). |
-| `QITS_PUBLIC_HOST` | `public.qits.<QITS_DOMAIN>` | Sent as `Host` and `X-Forwarded-Host`. A bare DNS name, kept in lower case; with a scheme, user, port, path or trailing dot the start is refused. |
+| `QITS_PUBLIC_HOST` | `public.qits.<QITS_DOMAIN>` | The one name served (TLS server name and `Host`); sent as `Host` and `X-Forwarded-Host`. A bare DNS name, kept in lower case; with a scheme, user, port, path or trailing dot the start is refused. |
 | `QITS_PUBLIC_HOLD_WINDOW`, `QITS_PUBLIC_HOLD_MAX` | `30s`, `10s` | The hold of a new task. |
 | `QITS_PUBLIC_TASK_ID` | the host name | Names this task in `claimed`. |
 | `QITS_PUBLIC_CLIENT_CERT_MAX_VALIDITY` | `24h10m` | The longest window of a registering client certificate. A larger value stops the start. |

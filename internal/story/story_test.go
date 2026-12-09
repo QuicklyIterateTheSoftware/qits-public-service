@@ -128,16 +128,15 @@ func start(t *testing.T, o options) *env {
 	}
 	front := &server.Front{Certs: certs, Anchors: o.anchors.Pool(), RegisterALPN: register.ALPN, Register: reg.ServeConn,
 		MaxClientValidity: config.DefaultMaxClientValidity, SharedSources: o.sharedSources, MaxConns: o.maxConns}
-	srv := server.Public("", handler, certs)
+	front.PublicHost = publicHost
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	srv := server.Public("", server.OnlyHost(publicHost, []string{port}, nil, handler), certs)
 	go front.Serve(ln, srv)
 	e := &env{
 		publicCA: o.publicCA, anchors: o.anchors, registry: registry, reg: reg, front: front, srv: srv, handler: handler,
-		publicURL: "https://" + ln.Addr().String(),
+		publicURL: "https://" + publicHost + ":" + port,
 		addr:      ln.Addr().String(),
-		public: &http.Client{Transport: &http.Transport{
-			TLSClientConfig:   &tls.Config{RootCAs: o.publicCA.Pool(), ServerName: publicHost},
-			ForceAttemptHTTP2: true,
-		}},
+		public:    &http.Client{Transport: toListener(ln.Addr().String(), &tls.Config{RootCAs: o.publicCA.Pool(), ServerName: publicHost})},
 	}
 	t.Cleanup(e.stop)
 	return e
@@ -218,6 +217,30 @@ func (e *env) get(t *testing.T, path string, header http.Header) (*http.Response
 }
 
 // echo answers with what it received, as JSON.
+// dialFrom dials the listener from the local address from ("" for any),
+// whatever the URL's host.
+func (e *env) dialFrom(from string) func(ctx context.Context, network, _ string) (net.Conn, error) {
+	d := &net.Dialer{}
+	if from != "" {
+		d.LocalAddr = &net.TCPAddr{IP: net.ParseIP(from)}
+	}
+	return func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return d.DialContext(ctx, network, e.addr)
+	}
+}
+
+// toListener is a transport that dials addr whatever the URL's host, as
+// the public name resolves to the listener.
+func toListener(addr string, cfg *tls.Config) *http.Transport {
+	return &http.Transport{
+		TLSClientConfig:   cfg,
+		ForceAttemptHTTP2: true,
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		},
+	}
+}
+
 func echo(name string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -248,7 +271,6 @@ func TestAClaimedPathAnswers(t *testing.T) {
 		"X-Qits-User":       {"admin"},
 		"X-Qits-Roles":      {"qits:admin"},
 		"Authorization":     {"Bearer public-token"},
-		"Host":              {"evil.example"},
 	})
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("answered %d: %s", res.StatusCode, body)
@@ -657,7 +679,7 @@ func TestAWebSocketUpgradeIsNotForwarded(t *testing.T) {
 	}))
 	mustClaim(t, c, "/onboarding/api/redeem")
 
-	conn, err := tls.Dial("tcp", strings.TrimPrefix(e.publicURL, "https://"), &tls.Config{
+	conn, err := tls.Dial("tcp", e.addr, &tls.Config{
 		RootCAs: e.publicCA.Pool(), ServerName: publicHost, NextProtos: []string{"http/1.1"},
 	})
 	if err != nil {
@@ -695,7 +717,7 @@ func TestServerSentEventsArriveAsTheyAreSent(t *testing.T) {
 	for _, h2 := range []bool{true, false} {
 		client := e.public
 		if !h2 {
-			client = &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: e.publicCA.Pool(), ServerName: publicHost}}}
+			client = &http.Client{Transport: &http.Transport{DialContext: e.dialFrom(""), TLSClientConfig: &tls.Config{RootCAs: e.publicCA.Pool(), ServerName: publicHost}}}
 		}
 		res, err := client.Get(e.publicURL + "/onboarding/api/redeem/events")
 		if err != nil {
@@ -1269,7 +1291,7 @@ func TestAStalledRequestBodyEnds(t *testing.T) {
 	}
 	defer conn.Close()
 	// 1000 bytes promised, 10 sent, then nothing.
-	_, _ = conn.Write([]byte("POST /onboarding/api/redeem HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n0123456789"))
+	_, _ = conn.Write([]byte("POST /onboarding/api/redeem HTTP/1.1\r\nHost: " + publicHost + "\r\nContent-Length: 1000\r\n\r\n0123456789"))
 	select {
 	case err := <-failed:
 		if err == nil {
@@ -1303,7 +1325,7 @@ func TestAClientThatStopsReadingIsDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	_, _ = conn.Write([]byte("GET /onboarding/api/redeem/big HTTP/1.1\r\nHost: x\r\n\r\n"))
+	_, _ = conn.Write([]byte("GET /onboarding/api/redeem/big HTTP/1.1\r\nHost: " + publicHost + "\r\n\r\n"))
 	// Read nothing. The one place is taken until the write times out; a
 	// request that finds it taken waits for it and is served.
 	time.Sleep(100 * time.Millisecond)
@@ -1320,7 +1342,7 @@ func TestAClientThatStopsReadingIsDropped(t *testing.T) {
 // getFrom sends a GET from the local address from; 0 is an error.
 func (e *env) getFrom(from, path string) int {
 	client := &http.Client{Transport: &http.Transport{
-		DialContext:     (&net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}).DialContext,
+		DialContext:     e.dialFrom(from),
 		TLSClientConfig: &tls.Config{RootCAs: e.publicCA.Pool(), ServerName: publicHost},
 	}}
 	res, err := client.Get(e.publicURL + path)
@@ -1410,7 +1432,7 @@ func TestATricklingRequestBodyEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	_, _ = conn.Write([]byte("POST /onboarding/api/redeem HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n"))
+	_, _ = conn.Write([]byte("POST /onboarding/api/redeem HTTP/1.1\r\nHost: " + publicHost + "\r\nContent-Length: 100000\r\n\r\n"))
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
@@ -1461,7 +1483,7 @@ func TestASlowReaderIsDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	_, _ = conn.Write([]byte("GET /onboarding/api/redeem/big HTTP/1.1\r\nHost: x\r\n\r\n"))
+	_, _ = conn.Write([]byte("GET /onboarding/api/redeem/big HTTP/1.1\r\nHost: " + publicHost + "\r\n\r\n"))
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
@@ -1532,7 +1554,7 @@ func TestARequestThatIsNotForwardedClosesItsConnection(t *testing.T) {
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	_, _ = conn.Write([]byte("POST /nothing HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n0123"))
+	_, _ = conn.Write([]byte("POST /nothing HTTP/1.1\r\nHost: " + publicHost + "\r\nContent-Length: 100000\r\n\r\n0123"))
 	br := bufio.NewReader(conn)
 	res, err := http.ReadResponse(br, nil)
 	if err != nil {

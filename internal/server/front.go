@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +28,13 @@ import (
 // registration needs no port of its own and no network of its own: services
 // reach it at the public name, as anyone does (qits-3523).
 type Front struct {
+	// PublicHost is the one name served (QITS_PUBLIC_HOST, lower case). A
+	// ClientHello whose server name (lower-cased, one trailing dot dropped)
+	// is absent or another is refused in the handshake with
+	// unrecognized_name: the public and the claiming services alike. The
+	// node's other names reach the same address, and the wildcard
+	// certificate covers them. Required: empty refuses every client.
+	PublicHost string
 	// Certs is the public certificate, for both kinds of client.
 	Certs certsource.CertSource
 	// Anchors are the platform's trust anchors, and only those.
@@ -525,6 +533,7 @@ type registration struct {
 	pending   *list.Element   // in f.pending until the certificate arrives
 	started   bool            // the client asked for the registration protocol
 	arrived   bool            // its certificate arrived
+	wrongName bool            // its server name is not PublicHost
 	shed      bool            // closed to make room for a newer one
 }
 
@@ -632,6 +641,14 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 			// The whole ClientHello is in: the rest of the client's flight
 			// gets its own byte limit.
 			r.limit.allow(MaxClientFlight)
+			if f.PublicHost == "" || NormalName(hello.ServerName) != f.PublicHost {
+				r.wrongName = true
+				// Go sends internal_error for a refused hello; the
+				// alert a client can understand goes first, in plain
+				// text as the handshake has no keys yet.
+				_, _ = r.raw.Write(unrecognizedName)
+				return nil, errWrongName
+			}
 			if !slices.Contains(hello.SupportedProtos, f.RegisterALPN) {
 				f.helloArrived(r)
 				return public, nil
@@ -643,6 +660,16 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 			return register, nil
 		},
 	}
+}
+
+// unrecognizedName is a TLS alert record: fatal (2), unrecognized_name (112).
+var unrecognizedName = []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70}
+
+var errWrongName = errors.New("the server name is not the public host")
+
+// NormalName is a DNS name lower-cased with one trailing dot dropped.
+func NormalName(name string) string {
+	return strings.TrimSuffix(strings.ToLower(name), ".")
 }
 
 // verifyWorkload checks a registering client certificate: it chains to an
@@ -749,6 +776,10 @@ func (f *Front) handle(accepted net.Conn, public *chanListener) {
 			f.Stats.HandshakeTooLarge()
 			f.warn("too-large", "a TLS client sent more than a handshake needs; closed", "event", "refused",
 				"reason", "handshake-too-large", "remote", addr)
+			return
+		case r.wrongName:
+			f.Stats.HandshakeWrongName()
+			f.log().Debug("refused a TLS handshake for another server name", "remote", addr)
 			return
 		case !r.started:
 			// Scanners and broken clients: not worth more than a debug line.

@@ -7,10 +7,13 @@ package server
 import (
 	"crypto/tls"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"qits.wohlben.eu/qits-integrations-golib/health"
 	"qits.wohlben.eu/qits-public-service/internal/certsource"
+	"qits.wohlben.eu/qits-public-service/internal/stats"
 )
 
 // Plain is the plain listener's handler: health under /q, for the
@@ -128,3 +131,22 @@ const (
 	MaxHeaderBytes    = 16 << 10
 	MaxStreamsPerConn = 16
 )
+
+// OnlyHost answers 421 itself, before any routing, counting or forwarding,
+// to a request whose Host (HTTP/2: :authority) is not exactly host, with no
+// port or one of ports, or whose connection's server name is another.
+// The node's other names reach the same address and the wildcard
+// certificate covers them; qits-public answers for its own name only.
+func OnlyHost(host string, ports []string, counts *stats.Stats, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name, port, hasPort := strings.Cut(r.Host, ":")
+		if name != host || hasPort && !slices.Contains(ports, port) || r.TLS == nil || NormalName(r.TLS.ServerName) != host {
+			counts.Misdirected()
+			SecurityHeaders(w.Header())
+			w.Header().Set("Connection", "close")
+			http.Error(w, "421 this host answers only for "+host, http.StatusMisdirectedRequest)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}

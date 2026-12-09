@@ -32,6 +32,8 @@ type Stats struct {
 	evicted       int64
 	forwardFailed int64
 	rateLimited   int64
+	wrongName     int64
+	misdirected   int64
 }
 
 func (s *Stats) add(f func()) {
@@ -107,6 +109,13 @@ func (s *Stats) RateLimited() { s.add(func() { s.rateLimited++ }) }
 // more than a handshake needs (a big ClientHello or client certificate).
 func (s *Stats) HandshakeTooLarge() { s.add(func() { s.tooLarge++ }) }
 
+// HandshakeWrongName counts a TLS handshake refused for a server name
+// other than the public host.
+func (s *Stats) HandshakeWrongName() { s.add(func() { s.wrongName++ }) }
+
+// Misdirected counts a request answered 421 for another host.
+func (s *Stats) Misdirected() { s.add(func() { s.misdirected++ }) }
+
 // HandshakeLogSuppressed counts a failed registration handshake whose log
 // line the limiter held back.
 func (s *Stats) HandshakeLogSuppressed() { s.add(func() { s.suppressed++ }) }
@@ -127,6 +136,7 @@ type Summary struct {
 	RequestsEvicted                                          int64
 	ForwardsFailed                                           int64
 	RateLimited                                              int64
+	HandshakesWrongName, Misdirected                         int64
 }
 
 // Take returns the counts and starts the next interval at zero.
@@ -137,12 +147,14 @@ func (s *Stats) Take() Summary {
 		HandshakesFailed: s.failed, HandshakesBusy: s.busy, HandshakeLogsSuppressed: s.suppressed,
 		HandshakesStalled: s.stalled, HandshakesShed: s.shed,
 		PublicHandshakesShed: s.publicShed, ConnectionsRefused: s.connRefused, StreamsRefused: s.streamFull, ConnectionsEvicted: s.connEvicted,
-		HandshakesTooLarge: s.tooLarge, RequestsEvicted: s.evicted, ForwardsFailed: s.forwardFailed, RateLimited: s.rateLimited}
+		HandshakesTooLarge: s.tooLarge, RequestsEvicted: s.evicted, ForwardsFailed: s.forwardFailed, RateLimited: s.rateLimited,
+		HandshakesWrongName: s.wrongName, Misdirected: s.misdirected}
 	if out.Served == nil {
 		out.Served = map[string]int64{}
 	}
 	s.served, s.notFound, s.unavailable, s.badRequest, s.failed, s.busy, s.suppressed, s.stalled, s.shed = nil, 0, 0, 0, 0, 0, 0, 0, 0
 	s.publicShed, s.connRefused, s.streamFull, s.connEvicted, s.tooLarge, s.evicted, s.forwardFailed, s.rateLimited = 0, 0, 0, 0, 0, 0, 0, 0
+	s.wrongName, s.misdirected = 0, 0
 	return out
 }
 
@@ -166,7 +178,8 @@ func (s *Stats) Log(log *slog.Logger, interval time.Duration) {
 		"registrationHandshakesStalled", sum.HandshakesStalled, "registrationHandshakesShed", sum.HandshakesShed,
 		"handshakesShed", sum.PublicHandshakesShed, "connectionsRefused", sum.ConnectionsRefused, "connectionsEvicted", sum.ConnectionsEvicted,
 		"handshakesTooLarge", sum.HandshakesTooLarge, "requestsRefusedFull", sum.StreamsRefused,
-		"requestsEvicted", sum.RequestsEvicted, "forwardsFailed", sum.ForwardsFailed, "rateLimited", sum.RateLimited)
+		"requestsEvicted", sum.RequestsEvicted, "forwardsFailed", sum.ForwardsFailed, "rateLimited", sum.RateLimited,
+		"handshakesWrongName", sum.HandshakesWrongName, "misdirected", sum.Misdirected)
 }
 
 // Run writes a summary every interval until ctx ends.

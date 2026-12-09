@@ -95,3 +95,18 @@ func TestParseBoundsTheDeclaredCookies(t *testing.T) {
 		}
 	}
 }
+
+// Ninth review, finding 1: prefixes that carry platform meaning are
+// reserved whatever the table says.
+func TestParseRefusesReservedPrefixes(t *testing.T) {
+	for _, p := range []string{"/q", "/q/x", "/auth", "/auth/callback", "/idp", "/idp/x", "/authorize", "/token", "/oauth", "/oauth2/callback", "/oidc"} {
+		if _, err := Parse(`{"version":1,"claims":[{"principal":"application:a","prefix":"` + p + `"}]}`); err == nil {
+			t.Errorf("%s: accepted", p)
+		}
+	}
+	for _, p := range []string{"/authors", "/tokens", "/a/auth", "/idps"} {
+		if _, err := Parse(`{"version":1,"claims":[{"principal":"application:a","prefix":"` + p + `"}]}`); err != nil {
+			t.Errorf("%s: %v", p, err)
+		}
+	}
+}

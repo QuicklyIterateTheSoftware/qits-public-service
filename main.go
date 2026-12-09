@@ -137,9 +137,10 @@ func run(log *slog.Logger) error {
 		},
 	}
 	plain := &http.Server{Addr: cfg.Addr, Handler: server.Plain(&probes), ReadHeaderTimeout: 10 * time.Second}
-	public := server.Public(cfg.PublicAddr, handler, certs)
+	// Served on the published port 443 only: the Host names no other.
+	public := server.Public(cfg.PublicAddr, server.OnlyHost(cfg.PublicHost, []string{"443"}, counts, handler), certs)
 	front := &server.Front{
-		Certs: certs, Anchors: cfg.Anchors, RegisterALPN: register.ALPN, Register: reg.ServeConn,
+		PublicHost: cfg.PublicHost, Certs: certs, Anchors: cfg.Anchors, RegisterALPN: register.ALPN, Register: reg.ServeConn,
 		MaxClientValidity:      cfg.MaxClientValidity,
 		LogLimiter:             &server.Limiter{Burst: cfg.FailureBurst, Refill: cfg.FailureRefill},
 		MaxRegistering:         cfg.MaxRegistering,
