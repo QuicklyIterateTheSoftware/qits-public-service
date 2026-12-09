@@ -111,7 +111,7 @@ type Config struct {
 	// application can hold every place.
 	MaxRequestsPerPrincipal int
 	// MaxRequestsPerSource caps the forwarded requests of one client
-	// address (QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE, default 16), with the
+	// address (QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE, default 8), with the
 	// same caveat as MaxConnectionsPerSource.
 	MaxRequestsPerSource int
 	// MaxRequestDuration ends every forwarded request this long after it
@@ -269,7 +269,7 @@ func Load() (Config, error) {
 	default:
 		return c, fmt.Errorf("QITS_PUBLIC_CLIENT_ADDRESSES: %q is neither `own` nor `shared-ingress`", v)
 	}
-	if c.MaxRequestsPerSource, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE", 16, 1024); err != nil {
+	if c.MaxRequestsPerSource, err = positiveAtMost("QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE", 8, 1024); err != nil {
 		return c, err
 	}
 	if c.MaxRequestDuration, err = durationAtMost("QITS_PUBLIC_MAX_REQUEST_DURATION", 5*time.Minute, time.Hour); err != nil {

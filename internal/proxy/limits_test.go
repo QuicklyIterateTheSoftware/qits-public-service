@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -25,7 +27,7 @@ func fill(s *slots, sess *routing.Session, ago time.Duration, waits bool) *place
 }
 
 func newSlots() *slots {
-	return &slots{perSess: map[*routing.Session]int{}, perPrincipal: map[string]int{}, perSource: map[string]int{},
+	return &slots{perSess: map[*routing.Session]int{}, perPrincipal: map[string]int{}, perSource: map[string]int{}, perUnit: map[string]int{},
 		places: map[*place]bool{}}
 }
 
@@ -38,7 +40,7 @@ func TestAVictimStalledOnItsClientGoesFirst(t *testing.T) {
 		a := &routing.Session{Principal: "application:a"}
 		fill(s, a, 10*window, false) // the fallback: old, moves nothing
 		onClient := fill(s, a, 2*window, true)
-		if got := s.victim(a, 2, 2, 2, window, 8192); got != onClient {
+		if got := s.victim(a, "", 2, 2, 2, window, 8192); got != onClient {
 			t.Fatal("the fallback request went before the one stalled on its client")
 		}
 	}
@@ -59,7 +61,7 @@ func TestAVictimOfAnApplicationOverItsShareGoesFirst(t *testing.T) {
 		fill(s, a, 4*window, true)
 		fill(s, a, 2*window, true)
 		fill(s, a, 2*window, true) // a holds 5 of 6
-		if got := s.victim(c, 6, 6, 6, window, 8192); got != oldestOfA {
+		if got := s.victim(c, "", 6, 6, 6, window, 8192); got != oldestOfA {
 			t.Fatalf("picked a place of %s started %v ago, want a's oldest", got.sess.Principal, time.Since(got.start).Round(window))
 		}
 	}
@@ -81,11 +83,66 @@ func TestAFullQueueStillEndsAStalledRequest(t *testing.T) {
 	fill(s, b, 2*window, false)
 	s.waiting = 2 // the queue is full
 	began := time.Now()
-	pl, ok := h.take(context.Background(), &routing.Session{Principal: "application:a"}, "", func(error) {})
+	pl, ok := h.take(context.Background(), &routing.Session{Principal: "application:a"}, nil, func(error) {})
 	if !ok {
 		t.Fatalf("answered 503 after %v with a stalled request to end", time.Since(began))
 	}
 	if pl.sess.Principal != "application:a" {
 		t.Fatal("took a place of another application")
+	}
+}
+
+// An IPv6 address counts by its /64; its /56 and /48 hold at most twice
+// and four times the cap.
+func TestIPv6SourcesAggregateAt56And48(t *testing.T) {
+	h := &Handler{Limits: Limits{MaxStreams: 64, MaxStreamsPerSession: 64, MaxStreamsPerPrincipal: 64, MaxStreamsPerSource: 2,
+		QueueWait: 10 * time.Millisecond}}
+	a := &routing.Session{Principal: "application:a"}
+	took := func(addr string) bool {
+		_, ok := h.take(context.Background(), a, h.sources("["+addr+"]:443"), func(error) {})
+		return ok
+	}
+	// One /64: 2.
+	if !took("2001:db8:0:1::1") || !took("2001:db8:0:1::2") || took("2001:db8:0:1::3") {
+		t.Fatal("one /64 is not capped at 2")
+	}
+	// Another /64 of the same /56: 2 more, then the /56 (4) is full.
+	if !took("2001:db8:0:2::1") || !took("2001:db8:0:2::2") || took("2001:db8:0:3::1") {
+		t.Fatal("one /56 is not capped at 4")
+	}
+	// Another /56 of the same /48: 4 more, then the /48 (8) is full.
+	if !took("2001:db8:0:100::1") || !took("2001:db8:0:100::2") || !took("2001:db8:0:101::1") || !took("2001:db8:0:101::2") {
+		t.Fatal("a second /56 of the /48 was refused")
+	}
+	if took("2001:db8:0:200::1") {
+		t.Fatal("one /48 is not capped at 8")
+	}
+	if !took("2001:db8:1::1") {
+		t.Fatal("another /48 was refused")
+	}
+	if got := h.sources("192.0.2.1:443"); len(got) != 1 || got[0] != "192.0.2.1" {
+		t.Fatalf("IPv4 keys: %v", got)
+	}
+}
+
+type countingWriter struct {
+	http.ResponseWriter
+	writes int
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) { w.writes++; return len(p), nil }
+
+// A write or flush after the request ended does not wait: it fails at once.
+func TestAWriteAfterTheEndFailsAtOnce(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	inner := &countingWriter{ResponseWriter: httptest.NewRecorder()}
+	h := &Handler{}
+	w := &meteredWriter{ctx: ctx, ResponseWriter: inner, rc: http.NewResponseController(inner), m: h.meter(time.Now().Add(time.Minute)), prog: &progress{}, window: time.Second}
+	if _, err := w.Write([]byte("x")); err == nil || inner.writes != 0 {
+		t.Fatalf("a write after the end: err %v, %d writes", err, inner.writes)
+	}
+	if err := w.FlushError(); err == nil {
+		t.Fatal("a flush after the end succeeded")
 	}
 }

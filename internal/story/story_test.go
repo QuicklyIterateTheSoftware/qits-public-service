@@ -1184,7 +1184,7 @@ func TestForwardedRequestsAreCapped(t *testing.T) {
 // says so in its SETTINGS, and refuses a 17th stream. Frames are written by
 // hand, so no client library keeps to the limit on its own.
 func TestAnHTTP2ConnectionCarriesAtMost16Streams(t *testing.T) {
-	e := start(t, options{maxRequests: 64, maxPerSession: 64})
+	e := start(t, options{maxRequests: 64, maxPerSession: 64, maxPerSource: 16})
 	b := &blocker{release: make(chan struct{})}
 	defer close(b.release)
 	c := e.dial(t, "qits-onboarding-service")

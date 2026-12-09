@@ -41,7 +41,7 @@ func TestDefaults(t *testing.T) {
 		c.SummaryInterval != 5*time.Minute || c.MaxRegistering != 64 || c.HandshakeTimeout != 10*time.Second ||
 		c.SlotWait != 5*time.Second || c.CertTimeout != 3*time.Second || c.MaxPending != 512 ||
 		c.MaxHandshakes != 256 || c.MaxConnections != 256 || c.MaxRequests != 64 || c.MaxRequestsPerSession != 16 || c.MaxRequestsPerPrincipal != 32 ||
-		c.BodyTimeout != 30*time.Second || c.MaxConnectionsPerSource != 32 || c.MaxRequestsPerSource != 16 ||
+		c.BodyTimeout != 30*time.Second || c.MaxConnectionsPerSource != 32 || c.MaxRequestsPerSource != 8 ||
 		c.MaxRequestDuration != 5*time.Minute || c.MinTransferRate != 1024 || c.SharedSources ||
 		c.FirstClaimTimeout != 10*time.Second || c.MaxSessions != 128 || c.MaxSessionsPerPrincipal != 16 {
 		t.Fatalf("defaults: %+v", c)

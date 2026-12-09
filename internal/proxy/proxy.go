@@ -128,12 +128,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var stream net.Conn
 	var pl *place
 	full := false
-	source := h.source(r.RemoteAddr)
+	sources := h.sources(r.RemoteAddr)
 	// cancel ends the request if it is evicted for another (see take).
 	ctx, cancel := context.WithCancelCause(r.Context())
 	defer cancel(nil)
 	for range 3 {
-		if pl, ok = h.take(r.Context(), sess, source, cancel); !ok {
+		if pl, ok = h.take(r.Context(), sess, sources, cancel); !ok {
 			full = true
 			break
 		}
@@ -189,8 +189,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = stream.SetDeadline(time.Unix(1, 0))
-		// A read of the request body waiting for the client ends too.
+		// A read of the request body or a write of the answer waiting for
+		// the client ends too.
 		_ = rc.SetReadDeadline(time.Unix(1, 0))
+		_ = rc.SetWriteDeadline(time.Unix(1, 0))
 	})
 	defer func() {
 		stopEnd()
@@ -208,7 +210,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		r.Body = &meteredBody{ctx: ctx, ReadCloser: r.Body, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}
 	}
-	h.forward(&meteredWriter{ResponseWriter: w, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}, r, prefix, sess, stream, &pl.prog)
+	h.forward(&meteredWriter{ctx: ctx, ResponseWriter: w, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}, r, prefix, sess, stream, &pl.prog)
 }
 
 func (h *Handler) retryAfter() string {

@@ -275,7 +275,9 @@ worst case fits it:
 - Every forwarded request ends 5 minutes after it started (`QITS_PUBLIC_MAX_REQUEST_DURATION`),
   WebSockets and server-sent events included; their clients connect again.
 - Forwarded requests at once: 64 in all, 32 per application (always below the total), 16 per
-  claiming session, 16 per client address. A request past a cap waits up to 2 s for a place, with
+  claiming session, 8 per client address (an IPv6 /64; its /56 may hold 16 and its /48 32). 8 of
+  64: a browser rarely has more than 6 requests in flight to one host, and 8 addresses are needed
+  to fill every place. A request past a cap waits up to 2 s for a place, with
   at most 64 waiting, then answers 503 with `Retry-After`. While it waits it may end one running
   request, and only one **stalled on its client**: over the last 10 s it spent at least half the
   time waiting inside a read of its request body or a write of its answer, and moved less than
@@ -290,9 +292,15 @@ worst case fits it:
   place the waiter can then take: in its session when the session is full, in its application when
   that is full; when only the total is full, in the waiter's own application, or in an application
   above its share (64 over the applications holding places) while the waiter's is below it. A
-  waiter blocked by its own client address's cap ends nothing. At most one request is ended per
-  100 ms, and per second for the waiters of one client address. The ended request answers 503 with
-  `Retry-After` if its answer had not started (logged `evicted`, `stalled`, at most once per 10 s;
+  waiter blocked by its own client address's cap ends nothing. When no stalled request can be
+  ended, an address above its share has no protection: a waiter whose address (IPv4, or an IPv6 /48)
+  holds less than its share (64 over the addresses holding places, its own counted) ends the newest
+  request of the address holding the most, if that is above its share, whatever the request does.
+  The waiter takes the ended request's place at once; the ended request's writes and reads stop at
+  once too, even a write waiting on a client that grants no HTTP/2 window. At most one request is
+  ended per 100 ms, and per second for the waiters of one client address. The ended request answers
+  503 with `Retry-After` if its answer had not started (logged `evicted` with reason `stalled` or
+  `over-share`, at most once per 10 s;
   counted `requestsEvicted`). So slow uploads cannot hold a service's places, no application holds
   more than its share of stalled places while another waits, and a flood of new requests cannot
   end a healthy one; its client
@@ -353,7 +361,7 @@ scripts. A claimant that needs pages needs its own origin, which this design doe
 | `QITS_PUBLIC_MAX_REQUEST_DURATION` | `5m`, at most `1h` | Every forwarded request ends then. |
 | `QITS_PUBLIC_CLIENT_ADDRESSES` | `own` | `own`: each client shows its own address and the per-address caps apply. `shared-ingress`, only for a deployment in swarm's ingress mode: every client shows the mesh's address; the per-address caps do not act. |
 | `QITS_PUBLIC_MAX_CONNECTIONS_PER_SOURCE` | `32`, at most `4096` | Public connections of one client address (IPv6: one /64). |
-| `QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE` | `16`, at most `1024` | Forwarded requests of one client address (IPv6: one /64). |
+| `QITS_PUBLIC_MAX_REQUESTS_PER_SOURCE` | `8`, at most `1024` | Forwarded requests of one client address (IPv6: one /64; its /56 twice, its /48 four times as many). |
 | `QITS_PUBLIC_HANDSHAKE_TIMEOUT` | `10s`, at most `1m` | A public (browser) TLS handshake. |
 | `QITS_PUBLIC_SUMMARY_INTERVAL` | `5m` | How often the `summary` line is written. |
 | `QITS_PUBLIC_FIRST_CLAIM_TIMEOUT` | `10s`, at most `1m` | A session with no granted claim by then ends. |

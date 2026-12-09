@@ -4,6 +4,7 @@ go 1.27.0
 
 require (
 	github.com/hashicorp/yamux v0.1.2
+	golang.org/x/net v0.60.0
 	qits.wohlben.eu/qits-integrations-golib v0.20261208.213217
 )
 
@@ -18,7 +19,6 @@ require (
 	github.com/spf13/cobra v1.10.2 // indirect
 	github.com/spf13/pflag v1.0.9 // indirect
 	github.com/ulikunitz/xz v0.5.17 // indirect
-	golang.org/x/net v0.60.0 // indirect
 	golang.org/x/sys v0.48.0 // indirect
 	golang.org/x/text v0.42.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260819154853-08b0e4226688 // indirect

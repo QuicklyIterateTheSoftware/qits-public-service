@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,8 +22,14 @@ import (
 type Limits struct {
 	// MaxStreams caps the requests forwarded at once (default 64),
 	// MaxStreamsPerSession those on one claiming session (default 16) and
-	// MaxStreamsPerSource those from one client address (default 16). Each
-	// forwarded request can hold a yamux receive window (256 KiB).
+	// MaxStreamsPerSource those from one client address (default 8; an
+	// IPv6 address counts by its /64, and its /56 and /48 may hold twice
+	// and four times as many). Each forwarded request can hold a yamux
+	// receive window (256 KiB).
+	//
+	// 8 of 64: a browser rarely has more than 6 requests in flight to one
+	// host, so 8 serves one user, and 8 addresses are needed to fill every
+	// place. Past that no address is protected beyond its share (see take).
 	//
 	// Past a cap a request waits for a place up to QueueWait (default 2 s),
 	// with at most MaxStreams requests waiting, then answers 503. While it
@@ -89,17 +96,35 @@ func orDefaultInt(n, def int) int {
 	return def
 }
 
-// source is the per-source key of a request's address, or "" when
-// sources are shared.
-func (h *Handler) source(remote string) string {
+// sources are the keys a request's address counts under, narrowest
+// first: an IPv4 address; an IPv6 address's /64, /56 and /48. The last is
+// its unit for the fair share. None when sources are shared.
+func (h *Handler) sources(remote string) []string {
 	if h.SharedSources {
-		return ""
+		return nil
 	}
 	host, _, err := net.SplitHostPort(remote)
 	if err != nil {
 		host = remote
 	}
-	return server.SourceKey(host)
+	ip, err := netip.ParseAddr(host)
+	if err != nil || ip.Unmap().Is4() {
+		return []string{server.SourceKey(host)}
+	}
+	keys := make([]string, 0, 3)
+	for _, bits := range []int{64, 56, 48} {
+		p, _ := ip.Prefix(bits)
+		keys = append(keys, p.String())
+	}
+	return keys
+}
+
+// unit is the fair-share key of sources, or "".
+func unit(sources []string) string {
+	if len(sources) == 0 {
+		return ""
+	}
+	return sources[len(sources)-1]
 }
 
 // slots counts the forwarded requests.
@@ -109,7 +134,8 @@ type slots struct {
 	waiting      int
 	perSess      map[*routing.Session]int
 	perPrincipal map[string]int
-	perSource    map[string]int
+	perSource    map[string]int // every key of every place's sources
+	perUnit      map[string]int // the fair-share unit of every place
 	places       map[*place]bool
 	freed        chan struct{} // closed and replaced when a place frees
 	lastWarn     time.Time
@@ -121,12 +147,14 @@ type slots struct {
 // place is one forwarded request's hold on a forwarding place.
 type place struct {
 	sess     *routing.Session
-	source   string
+	sources  []string
 	start    time.Time
 	prog     progress
 	cancel   context.CancelCauseFunc
-	evicting bool // guarded by slots.mu
-	done     bool // the request ended; the place waits for its stream (guarded by slots.mu)
+	evicting bool   // guarded by slots.mu
+	done     bool   // the request ended; the place waits for its stream (guarded by slots.mu)
+	given    bool   // the counts no longer hold it (guarded by slots.mu)
+	why      string // why it was ended: stalled or over-share (guarded by slots.mu)
 }
 
 // errEvicted ends a stalled request to make room for another (see take).
@@ -142,21 +170,31 @@ const (
 // take reserves a forwarding place on sess for source, waiting up to
 // QueueWait, or reports false. cancel ends the request if it is evicted.
 //
-// When no place is free, the waiting request may end ONE running request,
-// and only one that is stalled on its own client (see stalled): a request
-// that moves its bytes, an idle server-sent events stream or a WebSocket is
-// never ended. The stalled request must hold a place that the waiter can
-// then take, so it must be in every scope that blocks the waiter: the same
-// session when the session is full, the same application when that is full;
-// when only the total is full, it is in the waiter's own application, or in
-// an application above its share while the waiter's is below its share
-// (the share is all places over the applications holding any). A waiter
-// blocked by its own client address's cap ends nothing. Evictions are rate
-// limited in all and per waiter address.
-func (h *Handler) take(ctx context.Context, sess *routing.Session, source string, cancel context.CancelCauseFunc) (*place, bool) {
+// When no place is free, the waiting request may end ONE running request
+// and takes its place at once. The ended request must hold a place that the
+// waiter can then take, so it must be in every scope that blocks the
+// waiter: the same session when the session is full, the same application
+// when that is full. Two kinds may be ended:
+//
+//   - one stalled on its own client (see stalled); a request that moves its
+//     bytes, an idle server-sent events stream or a WebSocket is not. When
+//     only the total is full, it is in the waiter's own application, or in
+//     an application above its share while the waiter's is below its share
+//     (the share is all places over the applications holding any);
+//   - else, when the waiter's address (its unit: an IPv4 address or an IPv6
+//     /48) holds less than its share of all places (all places over the
+//     units holding any, the waiter's counted), the newest request of the
+//     unit holding the most places, if that unit is above its share,
+//     whatever the request does. An address above its share has no
+//     protection.
+//
+// A waiter blocked by its own address's cap ends nothing. Evictions are
+// rate limited in all and per waiter address.
+func (h *Handler) take(ctx context.Context, sess *routing.Session, sources []string, cancel context.CancelCauseFunc) (*place, bool) {
 	maxAll := orDefaultInt(h.MaxStreams, 64)
 	maxSess := orDefaultInt(h.MaxStreamsPerSession, 16)
-	maxSource := orDefaultInt(h.MaxStreamsPerSource, 16)
+	maxSource := orDefaultInt(h.MaxStreamsPerSource, 8)
+	source := unit(sources)
 	maxPrincipal := orDefaultInt(h.MaxStreamsPerPrincipal, max(1, maxAll/2))
 	window := h.evictWindow()
 	floor := 8 * orDefaultInt64(h.MinRate, 1024)
@@ -167,65 +205,90 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, source string
 			timer.Stop()
 		}
 	}()
-	waited, evicted := false, false
-	// pick takes a victim for this waiter if one may be ended now. The
-	// caller holds mu.
-	pick := func(sourceFull bool) *place {
-		if evicted || sourceFull || !s.mayEvict(source, time.Now()) {
-			return nil
-		}
-		victim := s.victim(sess, maxAll, maxPrincipal, maxSess, window, floor)
-		if victim != nil {
-			victim.evicting, evicted = true, true
-			now := time.Now()
-			s.lastEvicted = now
-			if source != "" {
-				s.evictedFor[source] = now
+	waited := false
+	// fits tells whether a place is free for this waiter. The caller
+	// holds mu.
+	fits := func() bool {
+		for i, k := range sources {
+			if s.perSource[k] >= maxSource<<i {
+				return false
 			}
 		}
-		return victim
+		return s.running < maxAll && s.perSess[sess] < maxSess && s.perPrincipal[sess.Principal] < maxPrincipal
+	}
+	// taken books a place for this waiter. The caller holds mu.
+	taken := func() *place {
+		pl := &place{sess: sess, sources: sources, start: time.Now(), cancel: cancel}
+		pl.prog.last = pl.start
+		s.places[pl] = true
+		s.running++
+		s.perSess[sess]++
+		s.perPrincipal[sess.Principal]++
+		for _, k := range sources {
+			s.perSource[k]++
+		}
+		if source != "" {
+			s.perUnit[source]++
+		}
+		if waited {
+			s.waiting--
+		}
+		return pl
+	}
+	// steal ends a victim, if one may be ended now, and takes its place.
+	// The caller holds mu.
+	steal := func() (*place, *place) {
+		if !s.sourcesFree(sources, maxSource, maxAll) || !s.mayEvict(source, time.Now()) {
+			return nil, nil
+		}
+		victim := s.victim(sess, source, maxAll, maxPrincipal, maxSess, window, floor)
+		if victim == nil {
+			return nil, nil
+		}
+		victim.evicting = true
+		now := time.Now()
+		s.lastEvicted = now
+		if source != "" {
+			s.evictedFor[source] = now
+		}
+		s.giveLocked(victim)
+		if !fits() { // cannot be: the victim was in every full scope
+			s.broadcast()
+			return nil, victim
+		}
+		return taken(), victim
 	}
 	for {
 		s.mu.Lock()
 		if s.perSess == nil {
 			s.perSess, s.perSource = map[*routing.Session]int{}, map[string]int{}
 			s.perPrincipal, s.places = map[string]int{}, map[*place]bool{}
-			s.evictedFor = map[string]time.Time{}
+			s.evictedFor, s.perUnit = map[string]time.Time{}, map[string]int{}
 		}
-		sourceFull := source != "" && s.perSource[source] >= maxSource
-		if s.running < maxAll && s.perSess[sess] < maxSess && s.perPrincipal[sess.Principal] < maxPrincipal && !sourceFull {
-			pl := &place{sess: sess, source: source, start: time.Now(), cancel: cancel}
-			pl.prog.last = pl.start
-			s.places[pl] = true
-			s.running++
-			s.perSess[sess]++
-			s.perPrincipal[sess.Principal]++
-			if source != "" {
-				s.perSource[source]++
-			}
-			if waited {
-				s.waiting--
-			}
+		if fits() {
+			pl := taken()
 			s.mu.Unlock()
 			return pl, true
 		}
-		var victim *place
+		pl, victim := steal()
+		if pl != nil {
+			s.mu.Unlock()
+			h.evict(victim, sess)
+			return pl, true
+		}
 		if !waited {
-			// A full queue answers 503 at once, unless this waiter can end
-			// a stalled request: then it waits for that place.
+			// A full queue answers 503 at once.
 			if s.waiting >= maxAll {
-				if victim = pick(sourceFull); victim == nil {
-					s.mu.Unlock()
-					h.refused(sess, maxAll, maxSess, maxSource)
-					return nil, false
+				s.mu.Unlock()
+				if victim != nil {
+					h.evict(victim, sess)
 				}
+				h.refused(sess, maxAll, maxSess, maxSource)
+				return nil, false
 			}
 			s.waiting++
 			waited = true
 			timer = time.NewTimer(orDefault(h.QueueWait, 2*time.Second))
-		}
-		if victim == nil {
-			victim = pick(sourceFull)
 		}
 		if s.freed == nil {
 			s.freed = make(chan struct{})
@@ -235,15 +298,22 @@ func (h *Handler) take(ctx context.Context, sess *routing.Session, source string
 		if victim != nil {
 			h.evict(victim, sess)
 		}
+		// Woken by a freed place, or by the eviction rate limit passing.
+		retry := time.NewTimer(evictEvery)
 		select {
+		case <-retry.C:
+			continue
 		case <-freed:
+			retry.Stop()
 		case <-timer.C:
+			retry.Stop()
 			s.mu.Lock()
 			s.waiting--
 			s.mu.Unlock()
 			h.refused(sess, maxAll, maxSess, maxSource)
 			return nil, false
 		case <-ctx.Done():
+			retry.Stop()
 			s.mu.Lock()
 			s.waiting--
 			s.mu.Unlock()
@@ -271,9 +341,71 @@ func (s *slots) mayEvict(source string, now time.Time) bool {
 	return true
 }
 
-// victim picks the stalled request whose place the waiter of sess can take
-// (see take), or nil. The caller holds mu.
-func (s *slots) victim(sess *routing.Session, maxAll, maxPrincipal, maxSess int, window time.Duration, floor int64) *place {
+// sourcesFree tells whether none of sources is at its cap. The caller
+// holds mu.
+func (s *slots) sourcesFree(sources []string, maxSource, maxAll int) bool {
+	for i, k := range sources {
+		if s.perSource[k] >= maxSource<<i {
+			return false
+		}
+	}
+	return true
+}
+
+// victim picks the request whose place the waiter of sess from the unit
+// source can take (see take), or nil. The caller holds mu.
+func (s *slots) victim(sess *routing.Session, source string, maxAll, maxPrincipal, maxSess int, window time.Duration, floor int64) *place {
+	if p := s.stalledVictim(sess, maxAll, maxPrincipal, maxSess, window, floor); p != nil {
+		p.why = "stalled"
+		return p
+	}
+	p := s.fairVictim(sess, source, maxAll, maxPrincipal, maxSess)
+	if p != nil {
+		p.why = "over-share"
+	}
+	return p
+}
+
+// fairVictim is the newest request of the unit holding the most places,
+// when that unit is above its share and the waiter's unit source below it,
+// among the requests whose place the waiter can take. The caller holds mu.
+func (s *slots) fairVictim(sess *routing.Session, source string, maxAll, maxPrincipal, maxSess int) *place {
+	if source == "" {
+		return nil
+	}
+	holders := len(s.perUnit)
+	if s.perUnit[source] == 0 {
+		holders++
+	}
+	share := max(1, maxAll/holders)
+	if s.perUnit[source] >= share {
+		return nil
+	}
+	sessFull := s.perSess[sess] >= maxSess
+	principalFull := s.perPrincipal[sess.Principal] >= maxPrincipal
+	var pick *place
+	most := share
+	for p := range s.places {
+		u := unit(p.sources)
+		switch {
+		case p.evicting, p.done, u == "", u == source:
+			continue
+		case sessFull && p.sess != sess:
+			continue
+		case principalFull && p.sess.Principal != sess.Principal:
+			continue
+		}
+		n := s.perUnit[u]
+		if n > most || n == most && pick != nil && unit(pick.sources) == u && p.start.After(pick.start) {
+			pick, most = p, n
+		}
+	}
+	return pick
+}
+
+// stalledVictim picks the stalled request whose place the waiter of sess
+// can take (see take), or nil. The caller holds mu.
+func (s *slots) stalledVictim(sess *routing.Session, maxAll, maxPrincipal, maxSess int, window time.Duration, floor int64) *place {
 	principal := sess.Principal
 	sessFull := s.perSess[sess] >= maxSess
 	principalFull := s.perPrincipal[principal] >= maxPrincipal
@@ -312,7 +444,7 @@ func (s *slots) victim(sess *routing.Session, maxAll, maxPrincipal, maxSess int,
 		if s.perPrincipal[p.sess.Principal] > max(1, maxAll/max(1, len(s.perPrincipal))) {
 			over++
 		}
-		if p.source != "" && s.perSource[p.source] > max(1, maxAll/max(1, len(s.perSource))) {
+		if u := unit(p.sources); u != "" && s.perUnit[u] > max(1, maxAll/max(1, len(s.perUnit))) {
 			over++
 		}
 		switch {
@@ -325,7 +457,8 @@ func (s *slots) victim(sess *routing.Session, maxAll, maxPrincipal, maxSess int,
 	return pick
 }
 
-// evict ends victim and logs it, at most once per 10 s.
+// evict ends victim, whose place the waiter already took, and logs it, at
+// most once per 10 s.
 func (h *Handler) evict(victim *place, waiting *routing.Session) {
 	victim.cancel(errEvicted)
 	h.Stats.RequestEvicted()
@@ -335,10 +468,10 @@ func (h *Handler) evict(victim *place, waiting *routing.Session) {
 	if warn {
 		s.lastEvict = time.Now()
 	}
-	running := s.running
+	running, why := s.running, victim.why
 	s.mu.Unlock()
 	if warn {
-		h.log().Warn("ended a request stalled on its client to make room", "event", "evicted", "reason", "stalled",
+		h.log().Warn("ended a request to make room: it stalled on its client, or its address held more than its share", "event", "evicted", "reason", why,
 			"principal", victim.sess.Principal, "session", victim.sess.ID, "age", time.Since(victim.start).Round(time.Millisecond).String(),
 			"for", waiting.Principal, "running", running)
 	}
@@ -511,6 +644,26 @@ func (h *Handler) give(p *place) {
 	s := &h.slots
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.giveLocked(p) {
+		s.broadcast()
+	}
+}
+
+// broadcast wakes every waiter. The caller holds mu.
+func (s *slots) broadcast() {
+	if s.freed != nil {
+		close(s.freed)
+		s.freed = nil
+	}
+}
+
+// giveLocked takes p out of the counts, once, and tells whether it did.
+// The caller holds mu.
+func (s *slots) giveLocked(p *place) bool {
+	if p.given {
+		return false
+	}
+	p.given = true
 	delete(s.places, p)
 	s.running--
 	if s.perSess[p.sess]--; s.perSess[p.sess] <= 0 {
@@ -519,15 +672,17 @@ func (h *Handler) give(p *place) {
 	if s.perPrincipal[p.sess.Principal]--; s.perPrincipal[p.sess.Principal] <= 0 {
 		delete(s.perPrincipal, p.sess.Principal)
 	}
-	if p.source != "" {
-		if s.perSource[p.source]--; s.perSource[p.source] <= 0 {
-			delete(s.perSource, p.source)
+	for _, k := range p.sources {
+		if s.perSource[k]--; s.perSource[k] <= 0 {
+			delete(s.perSource, k)
 		}
 	}
-	if s.freed != nil {
-		close(s.freed)
-		s.freed = nil
+	if u := unit(p.sources); u != "" {
+		if s.perUnit[u]--; s.perUnit[u] <= 0 {
+			delete(s.perUnit, u)
+		}
 	}
+	return true
 }
 
 // errTooSlow ends a transfer slower than MinRate or past MaxDuration.
@@ -613,6 +768,7 @@ func (b *meteredBody) Read(p []byte) (int, error) {
 // hijacked (WebSocket) connection carries no deadline afterwards; the
 // request's context ends it at MaxDuration.
 type meteredWriter struct {
+	ctx context.Context // when it ends, no write waits again
 	http.ResponseWriter
 	rc     *http.ResponseController
 	m      *meter
@@ -620,13 +776,33 @@ type meteredWriter struct {
 	window time.Duration
 }
 
+// armed sets the write deadline d unless the request has ended; the
+// request's end sets a deadline in the past, and this order never covers
+// it with d.
+func (w *meteredWriter) armed(d time.Time) error {
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
+	_ = w.rc.SetWriteDeadline(d)
+	if err := w.ctx.Err(); err != nil {
+		_ = w.rc.SetWriteDeadline(time.Unix(1, 0))
+		return err
+	}
+	return nil
+}
+
 func (w *meteredWriter) Write(p []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
 	now := time.Now()
 	d, err := w.m.deadline(now)
 	if err != nil {
 		return 0, err
 	}
-	_ = w.rc.SetWriteDeadline(d)
+	if err := w.armed(d); err != nil {
+		return 0, err
+	}
 	w.prog.begin(writing, now)
 	n, err := w.ResponseWriter.Write(p)
 	w.prog.end(writing, time.Now(), n, w.window)
@@ -638,12 +814,17 @@ func (w *meteredWriter) Write(p []byte) (int, error) {
 // FlushError is what http.ResponseController.Flush calls, so the flush,
 // where an HTTP/1.1 write blocks, is metered too.
 func (w *meteredWriter) FlushError() error {
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
 	now := time.Now()
 	d, err := w.m.deadline(now)
 	if err != nil {
 		return err
 	}
-	_ = w.rc.SetWriteDeadline(d)
+	if err := w.armed(d); err != nil {
+		return err
+	}
 	w.prog.begin(writing, now)
 	err = w.rc.Flush()
 	w.prog.end(writing, time.Now(), 0, w.window)
