@@ -43,8 +43,8 @@ type Limits struct {
 	MaxStreamsPerSession int
 	MaxStreamsPerSource  int
 	QueueWait            time.Duration
-	// MaxDuration ends every forwarded request, a WebSocket or server-sent
-	// events included, this long after it started (default 5 min).
+	// MaxDuration ends every forwarded request, server-sent events
+	// included, this long after it started (default 5 min).
 	MaxDuration time.Duration
 	// BodyTimeout is the longest one read of a request body or one write of
 	// a response may wait (default 30 s).
@@ -177,8 +177,8 @@ const (
 // When no place is free, the waiting request may end ONE running request
 // that is stalled on its own client (see stalled) and takes its place at
 // once; nothing healthy is ever ended for a waiter. A request that moves
-// its bytes, a long poll, an idle server-sent events stream and a
-// WebSocket are not stalled, nor is a POST or PATCH whose body the service
+// its bytes, a long poll, and an idle server-sent events stream
+// are not stalled, nor is a POST or PATCH whose body the service
 // has in full while it waits for the service's answer. The ended request must hold a place that the waiter
 // can then take, so it must be in every scope that blocks the waiter: the
 // same session when the session is full, the same application when that
@@ -472,7 +472,7 @@ type progress struct {
 	wait      [2]float64 // seconds per direction, decayed
 	bytes     float64    // decayed
 	blocked   [2]time.Time
-	streaming atomic.Bool // an event stream or an upgraded connection
+	streaming atomic.Bool // an event stream
 	// acted: a POST or PATCH, which the service may have acted on once it
 	// has the whole body.
 	acted atomic.Bool
@@ -549,8 +549,7 @@ const (
 // It may when it spent at least half the window waiting for its client and
 // moved less than floor bytes per second meanwhile (onClient); or, the
 // fallback (movesLittle), when it is older than three windows, moved less
-// than minRate bytes per second over the window, is no event stream or
-// upgraded connection, and does not now wait for the service (a long poll).
+// than minRate bytes per second over the window, is no event stream, and does not now wait for the service (a long poll).
 // A request that moves its bytes, and an idle event stream, may not.
 func (p *progress) stalled(now time.Time, age, window time.Duration, floor, minRate int64) int {
 	p.mu.Lock()
@@ -769,9 +768,7 @@ func (b *meteredBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// meteredWriter holds a response's writes and flushes to the meter. A
-// hijacked (WebSocket) connection carries no deadline afterwards; the
-// request's context ends it at MaxDuration.
+// meteredWriter holds a response's writes and flushes to the meter.
 type meteredWriter struct {
 	ctx context.Context // when it ends, no write waits again
 	http.ResponseWriter

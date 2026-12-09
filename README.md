@@ -212,17 +212,46 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   Added: `X-Forwarded-Proto: https`, `X-Forwarded-Host: <QITS_PUBLIC_HOST>`,
   `X-Qits-Public-Prefix: <prefix>`, `Forwarded: for="_hidden";proto=https`: the client's
   address is not passed on.
-- `Set-Cookie` passes only with a `Path` inside the prefix and no `Domain`; others are dropped.
-  The first dropped cookie of a session and the first of each dropped origin header are logged
-  (WARN, a cookie name cut to 64 bytes); the rest are counted in the session's `session-end` line
-  (`droppedCookies`, `droppedHeaders`). Nothing is kept per name a service chose.
-- Every public answer carries `Content-Security-Policy: frame-ancestors 'none'`, beside any policy
-  the service sends, and qits-public's own `Strict-Transport-Security: max-age=31536000`.
-- Response headers that act on the whole origin are dropped, because every claimant shares it:
-  `Clear-Site-Data`, the service's `Strict-Transport-Security`, `Service-Worker-Allowed` unless its
-  scope is inside the claimed prefix, and `Access-Control-Allow-Origin: *` together with
-  `Access-Control-Allow-Credentials: true` (both dropped).
-- WebSocket upgrades and server-sent events pass (`httputil.ReverseProxy`).
+- qits-public never passes a service's header line on. It parses each value and writes a new line
+  from what it parsed, for the allowlist below only; every other header is dropped. (A browser
+  parses more leniently than Go, so a line Go reads as harmless can mean more to a browser.)
+  - Content: `Content-Type`, `Content-Disposition` (`inline` or `attachment`), `Content-Encoding`,
+    `Content-Language`, `Content-Length`, `Content-Range`, `Accept-Ranges`.
+  - Caching: `Cache-Control`, `Pragma`, `Expires` (an invalid date is written as 1970: expired),
+    `ETag`, `Last-Modified`, `Age`, `Vary`.
+  - `Location`: on this origin only a path under the claimed prefix (a relative one is resolved
+    against the request); else an absolute `https` URL of another host, without user information.
+  - `Retry-After`, `Allow`; `WWW-Authenticate` with the `Bearer` scheme only (Basic, Digest and
+    Negotiate make a browser keep credentials for the whole origin).
+  - CORS: `Access-Control-Allow-Origin` (`*` or one origin, never `null`), `-Allow-Methods`,
+    `-Allow-Headers`, `-Expose-Headers`, `-Max-Age`. Never `Access-Control-Allow-Credentials`: no
+    other origin may read an answer made with the public host's cookies.
+  - Restrictions of the service's own page: `Content-Security-Policy` (without `report-uri` and
+    `report-to`; qits-public adds its own policy last, and a browser enforces both),
+    `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Cross-Origin-Resource-Policy`,
+    `-Opener-Policy`, `-Embedder-Policy` (known values only).
+  - Dropped, among all others: `Clear-Site-Data`, `Link` (preload, service worker), `Refresh`,
+    `Alt-Svc`, `Strict-Transport-Security`, `Public-Key-Pins`, `Set-Login`, `Origin-Agent-Cluster`,
+    `Reporting-Endpoints`, `NEL`, `Report-To`, every `Sec-*`, `Service-Worker-Allowed`,
+    `Permissions-Policy`, `X-Frame-Options`, `Content-Security-Policy-Report-Only`, `Accept-CH`,
+    and trailers. A value with a byte outside visible ASCII is dropped; at most 16 lines per header.
+- `Set-Cookie` is written anew: `name=value; Path=<the claimed prefix>; HttpOnly; Secure;
+  SameSite=Lax` (or `Strict` if the service said so), with the parsed `Max-Age` and `Expires`. The
+  service cannot choose the Path or a Domain. Refused: a line with anything Go leaves unparsed, a
+  name or value outside RFC 6265's grammar, `SameSite=None`, the `__Host-` and `__Secure-` names, a
+  cookie of more than 4 KiB; at most 16 cookies per answer.
+- A service worker's scope stays inside the prefix: `Service-Worker-Allowed` is never sent, and a
+  service worker script (the browser's `Service-Worker: script` request) at the prefix itself
+  answers 403, since the directory of `/b` is `/`.
+- 1xx answers of a service (such as 103 Early Hints) are not forwarded. qits-public's own
+  `Content-Security-Policy: frame-ancestors 'none'` and `Strict-Transport-Security:
+  max-age=31536000` are set last, on every answer.
+- The first dropped cookie and the first dropped header of a session are logged (WARN, the name cut
+  to 64 bytes); the rest are counted in the session's `session-end` line (`droppedCookies`,
+  `droppedHeaders`). `Date`, `Server` and the service's `Strict-Transport-Security` are dropped
+  without a count. Nothing is kept per name a service chose.
+- No protocol upgrades: the `Upgrade` header never reaches a service, and a service that answers
+  101 anyway gets a 502. Server-sent events pass (see the end-to-end limits below).
 - A path under a granted prefix with no session answers 503 with `Retry-After`: a claimer that
   stopped, also after a qits-public restart, since the table says whose path it is. For its first
   30 s a new task holds such a request for up to 10 s first, so a qits-public redeploy loses nothing

@@ -161,6 +161,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// A service worker's scope is at most its script's directory. A script
+	// at the prefix itself ("/b") has the directory "/", every claimant's
+	// paths; so a browser's service worker script must lie below the prefix.
+	// (Service-Worker-Allowed, which could widen the scope, is never sent.)
+	if r.Header.Get("Service-Worker") != "" && !strings.HasPrefix(p, prefix+"/") {
+		h.Stats.BadRequest()
+		http.Error(w, "403 a service worker script must lie below the claimed prefix", http.StatusForbidden)
+		return
+	}
 	// A session whose connection just ended fails to open a stream; try the
 	// next one.
 	var stream net.Conn
@@ -215,7 +224,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Busy for eviction only now, while it holds a forwarding place.
 	defer server.Forwarding(r.Context())()
 	h.Stats.Served(prefix)
-	// The whole request, a WebSocket included, ends at MaxDuration.
+	// The whole request ends at MaxDuration.
 	end := time.Now().Add(h.maxDuration())
 	ctx, stop := context.WithDeadline(ctx, end)
 	defer stop()
@@ -248,7 +257,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(ctx)
 	// The server's ReadTimeout is for requests that are not forwarded; a
 	// forwarded one is bound by MaxDuration and the meters instead, so a
-	// WebSocket is not cut by it.
+	// long upload or event stream is not cut by it.
 	_ = rc.SetReadDeadline(time.Time{})
 	if r.Body == nil || r.Body == http.NoBody {
 		pl.prog.bodyDone.Store(true)
@@ -361,6 +370,10 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 			// build links or decisions on a name the client chose.
 			pr.Out.Host = h.PublicHost
 			strip(pr.Out.Header)
+			// No protocol upgrades (WebSocket): an upgraded connection would
+			// carry bytes past every rule here.
+			pr.Out.Header.Del("Upgrade")
+			pr.Out.Header.Del("Connection")
 			// No request trailers: they would carry headers past strip.
 			pr.Out.Trailer = nil
 			pr.Out.Header.Set("X-Forwarded-Proto", "https")
@@ -371,18 +384,19 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 		Transport:     transport,
 		FlushInterval: -1,
 		ModifyResponse: func(res *http.Response) error {
-			// An event stream or an upgraded connection may idle for long:
-			// the eviction's fallback spares it.
-			if res.StatusCode == http.StatusSwitchingProtocols ||
-				strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "text/event-stream") {
+			// An event stream may idle for long: the eviction's fallback
+			// spares it.
+			if strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "text/event-stream") {
 				prog.streaming.Store(true)
 			}
 			prog.headers.Store(true)
-			if res.Body != nil && res.StatusCode != http.StatusSwitchingProtocols {
+			if res.Body != nil {
 				res.Body = &serviceBody{ReadCloser: res.Body, prog: prog}
 			}
-			h.originHeaders(res.Header, prefix, sess)
-			h.cookies(res.Header, prefix, sess)
+			if res.StatusCode == http.StatusSwitchingProtocols {
+				return errUpgrade
+			}
+			// The headers are built in answerWriter, at the final status.
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -400,8 +414,13 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
-	rp.ServeHTTP(w, r)
+	rp.ServeHTTP(&answerWriter{ResponseWriter: w, h: h, sess: sess,
+		a: answer{prefix: prefix, reqURL: r.URL, publicHost: h.PublicHost}}, r)
 }
+
+// errUpgrade ends an answer that switches protocols although the request
+// asked for none (502).
+var errUpgrade = errors.New("the service switched protocols; qits-public forwards no upgrades")
 
 // strip removes what a public client may not tell the service: forwarding
 // headers, the platform's own X-Qits-* headers (caller, user, roles,
@@ -414,64 +433,6 @@ func strip(h http.Header) {
 		if lower == "forwarded" || strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-qits-") ||
 			strings.Contains(lower, "_") {
 			delete(h, name)
-		}
-	}
-}
-
-// originHeaders drops the response headers that act on the whole origin.
-// Every claimant shares the one origin public.qits.<domain>, so no claimant
-// may clear another's storage, set the origin's HSTS (qits-public sets it),
-// widen a service worker's scope beyond its prefix, or allow every origin
-// with credentials.
-func (h *Handler) originHeaders(header http.Header, prefix string, sess *routing.Session) {
-	drop := func(name string, kind uint32, why string) {
-		if header.Get(name) == "" {
-			return
-		}
-		header.Del(name)
-		sess.DroppedHeader()
-		if sess.FirstWarning(kind) {
-			h.log().Warn("dropped a response header that acts on the whole origin; later ones of this session are counted in its session-end line",
-				"session", sess.ID, "serial", sess.Serial, "prefix", prefix, "header", name, "why", why)
-		}
-	}
-	drop("Clear-Site-Data", routing.WarnClearSiteData, "it would clear every claimant's storage")
-	// No warning: qits-public sets its own HSTS on every answer.
-	header.Del("Strict-Transport-Security")
-	if v := header.Get("Service-Worker-Allowed"); v != "" && !routing.Covers(prefix, strings.TrimSuffix(strings.TrimSpace(v), "/")) {
-		drop("Service-Worker-Allowed", routing.WarnServiceWorker, "its scope reaches outside the claimed prefix")
-	}
-	if strings.TrimSpace(header.Get("Access-Control-Allow-Origin")) == "*" &&
-		strings.EqualFold(strings.TrimSpace(header.Get("Access-Control-Allow-Credentials")), "true") {
-		drop("Access-Control-Allow-Origin", routing.WarnCORS, "a wildcard origin with credentials")
-		header.Del("Access-Control-Allow-Credentials")
-	}
-}
-
-// cookies keeps only the Set-Cookie headers that stay inside the prefix: a
-// Path inside it and no Domain. It drops the others, counts them on the
-// session and warns once per session, naming the first cookie (cut to 64
-// bytes): nothing is kept per name the service chose.
-func (h *Handler) cookies(header http.Header, prefix string, sess *routing.Session) {
-	all := header.Values("Set-Cookie")
-	if len(all) == 0 {
-		return
-	}
-	header.Del("Set-Cookie")
-	for _, line := range all {
-		c, err := http.ParseSetCookie(line)
-		if err == nil && c.Domain == "" && c.Path != "" && routing.Covers(prefix, c.Path) {
-			header.Add("Set-Cookie", line)
-			continue
-		}
-		sess.DroppedCookie()
-		if sess.FirstWarning(routing.WarnCookie) {
-			name := "?"
-			if c != nil {
-				name = cut(c.Name, 64)
-			}
-			h.log().Warn("dropped a Set-Cookie outside the claimed prefix; a cookie needs a Path inside the prefix and no Domain; later ones of this session are counted in its session-end line",
-				"session", sess.ID, "serial", sess.Serial, "prefix", prefix, "cookie", name)
 		}
 	}
 }

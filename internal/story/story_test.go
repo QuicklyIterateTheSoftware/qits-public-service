@@ -605,18 +605,17 @@ func TestANewTaskHoldsRequestsForGrantedPrefixes(t *testing.T) {
 	}
 }
 
-// Cookies: only those with a Path inside the prefix and no Domain pass.
-func TestOnlyCookiesInsideThePrefixPass(t *testing.T) {
+// Cookies are written anew: Path is the claimed prefix, never a Domain,
+// always Secure and HttpOnly (internal/proxy answer_test has the details).
+func TestCookiesAreWrittenForThePrefix(t *testing.T) {
 	e := start(t, options{})
 	c := e.dial(t, "qits-onboarding-service")
 	c.Serve(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		for _, line := range []string{
 			"inside=1; Path=/onboarding/api/redeem; Secure; HttpOnly",
-			"deeper=1; Path=/onboarding/api/redeem/x",
 			"root=1; Path=/",
-			"nopath=1",
-			"domain=1; Path=/onboarding/api/redeem; Domain=qits.example.test",
-			"sibling=1; Path=/onboarding/api/redeemx",
+			"domain=1; Domain=qits.example.test",
+			"__Host-x=1; Path=/; Secure",
 		} {
 			w.Header().Add("Set-Cookie", line)
 		}
@@ -624,27 +623,26 @@ func TestOnlyCookiesInsideThePrefixPass(t *testing.T) {
 	}))
 	mustClaim(t, c, "/onboarding/api/redeem")
 	res, _ := e.get(t, "/onboarding/api/redeem", nil)
-	var names []string
+	var got []string
 	for _, ck := range res.Cookies() {
-		names = append(names, ck.Name)
+		got = append(got, ck.Name+" "+ck.Path+" "+ck.Domain)
 	}
-	if strings.Join(names, ",") != "inside,deeper" {
-		t.Errorf("cookies passed: %v", names)
+	if strings.Join(got, ",") != "inside /onboarding/api/redeem ,root /onboarding/api/redeem ,domain /onboarding/api/redeem " {
+		t.Errorf("cookies: %q", got)
 	}
 	if csp := res.Header.Values("Content-Security-Policy"); len(csp) != 2 {
 		t.Errorf("Content-Security-Policy: %q, want the service's and frame-ancestors", csp)
 	}
 }
 
-// A WebSocket upgrade passes end to end: the 101 and then raw bytes both ways.
-func TestAWebSocketUpgradePasses(t *testing.T) {
+// No protocol upgrade passes: the service never sees the Upgrade header,
+// and a service that switches protocols anyway answers 502.
+func TestAWebSocketUpgradeIsNotForwarded(t *testing.T) {
 	e := start(t, options{})
 	c := e.dial(t, "qits-onboarding-service")
+	sawUpgrade := make(chan string, 4)
 	c.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-			http.Error(w, "upgrade required", http.StatusUpgradeRequired)
-			return
-		}
+		sawUpgrade <- r.Header.Get("Upgrade")
 		conn, rw, err := http.NewResponseController(w).Hijack()
 		if err != nil {
 			return
@@ -652,14 +650,7 @@ func TestAWebSocketUpgradePasses(t *testing.T) {
 		defer conn.Close()
 		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: test\r\n\r\n")
 		_ = rw.Flush()
-		for {
-			line, err := rw.ReadString('\n')
-			if err != nil {
-				return
-			}
-			_, _ = rw.WriteString("echo " + line)
-			_ = rw.Flush()
-		}
+		_, _ = rw.ReadString('\n')
 	}))
 	mustClaim(t, c, "/onboarding/api/redeem")
 
@@ -672,21 +663,15 @@ func TestAWebSocketUpgradePasses(t *testing.T) {
 	defer conn.Close()
 	_, _ = io.WriteString(conn, "GET /onboarding/api/redeem/ws HTTP/1.1\r\nHost: "+publicHost+"\r\n"+
 		"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGVzdA==\r\nSec-WebSocket-Version: 13\r\n\r\n")
-	br := bufio.NewReader(conn)
-	res, err := http.ReadResponse(br, nil)
+	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.StatusCode != http.StatusSwitchingProtocols {
-		t.Fatalf("answered %d", res.StatusCode)
+	if res.StatusCode != http.StatusBadGateway {
+		t.Errorf("answered %d, want 502", res.StatusCode)
 	}
-	for _, msg := range []string{"hello\n", "again\n"} {
-		_, _ = io.WriteString(conn, msg)
-		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		got, err := br.ReadString('\n')
-		if err != nil || got != "echo "+msg {
-			t.Fatalf("got %q %v", got, err)
-		}
+	if up := <-sawUpgrade; up != "" {
+		t.Errorf("the service saw Upgrade: %q", up)
 	}
 }
 
@@ -734,7 +719,8 @@ func TestServerSentEventsArriveAsTheyAreSent(t *testing.T) {
 
 // Headers that act on the whole origin are dropped: one claimant may not
 // clear the others' storage, set the origin's HSTS, widen a service worker
-// beyond its prefix, or allow every origin with credentials.
+// beyond its prefix, or grant another origin credentials. Only an allowlist
+// passes (internal/proxy answer_test has the whole list).
 func TestHeadersThatActOnTheWholeOriginAreDropped(t *testing.T) {
 	e := start(t, options{})
 	c := e.dial(t, "qits-onboarding-service")
@@ -744,33 +730,21 @@ func TestHeadersThatActOnTheWholeOriginAreDropped(t *testing.T) {
 		h.Set("Strict-Transport-Security", "max-age=0")
 		h.Set("Access-Control-Allow-Origin", "*")
 		h.Set("Access-Control-Allow-Credentials", "true")
-		switch r.URL.Path {
-		case "/onboarding/api/redeem/sw-wide":
-			h.Set("Service-Worker-Allowed", "/")
-		case "/onboarding/api/redeem/sw-inside":
-			h.Set("Service-Worker-Allowed", "/onboarding/api/redeem/")
-		case "/onboarding/api/redeem/cors-plain":
-			h.Del("Access-Control-Allow-Credentials")
-		}
+		h.Set("Service-Worker-Allowed", "/onboarding/api/redeem/")
 	}))
 	mustClaim(t, c, "/onboarding/api/redeem")
 
-	res, _ := e.get(t, "/onboarding/api/redeem/sw-wide", nil)
-	for _, name := range []string{"Clear-Site-Data", "Service-Worker-Allowed", "Access-Control-Allow-Origin", "Access-Control-Allow-Credentials"} {
+	res, _ := e.get(t, "/onboarding/api/redeem/x", nil)
+	for _, name := range []string{"Clear-Site-Data", "Service-Worker-Allowed", "Access-Control-Allow-Credentials"} {
 		if v := res.Header.Values(name); len(v) != 0 {
 			t.Errorf("%s passed: %q", name, v)
 		}
 	}
+	if v := res.Header.Get("Access-Control-Allow-Origin"); v != "*" {
+		t.Errorf("a wildcard origin (no credentials) was dropped: %q", v)
+	}
 	if v := res.Header.Values("Strict-Transport-Security"); len(v) != 1 || v[0] != server.HSTS {
 		t.Errorf("Strict-Transport-Security %q, want qits-public's alone", v)
-	}
-	res, _ = e.get(t, "/onboarding/api/redeem/sw-inside", nil)
-	if v := res.Header.Get("Service-Worker-Allowed"); v != "/onboarding/api/redeem/" {
-		t.Errorf("a scope inside the prefix was dropped: %q", v)
-	}
-	res, _ = e.get(t, "/onboarding/api/redeem/cors-plain", nil)
-	if v := res.Header.Get("Access-Control-Allow-Origin"); v != "*" {
-		t.Errorf("a wildcard origin without credentials was dropped: %q", v)
 	}
 	res, _ = e.get(t, "/nobody", nil)
 	if v := res.Header.Get("Strict-Transport-Security"); v != server.HSTS {

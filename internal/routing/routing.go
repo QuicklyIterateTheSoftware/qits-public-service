@@ -109,9 +109,7 @@ type Session struct {
 // The kinds of a session's first warning.
 const (
 	WarnCookie uint32 = 1 << iota
-	WarnClearSiteData
-	WarnServiceWorker
-	WarnCORS
+	WarnHeader
 )
 
 // FirstWarning tells whether the warning of kind is the session's first.

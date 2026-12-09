@@ -39,12 +39,21 @@ func NotFound() http.Handler {
 // a claiming service's own HSTS would act on every claimant's paths.
 const HSTS = "max-age=31536000"
 
+// FramePolicy is qits-public's own Content-Security-Policy.
+const FramePolicy = "frame-ancestors 'none'"
+
 // SecurityHeaders sets what every public answer carries: no page of the
 // public host may be framed, and HSTS. The frame policy is added beside any
 // policy the service sent; a browser enforces every policy, so the service
-// cannot loosen it.
+// cannot loosen it. Calling it again adds nothing twice.
 func SecurityHeaders(h http.Header) {
-	h.Add("Content-Security-Policy", "frame-ancestors 'none'")
+	var csp []string
+	for _, v := range h.Values("Content-Security-Policy") {
+		if v != FramePolicy {
+			csp = append(csp, v)
+		}
+	}
+	h["Content-Security-Policy"] = append(csp, FramePolicy)
 	h.Set("Strict-Transport-Security", HSTS)
 }
 

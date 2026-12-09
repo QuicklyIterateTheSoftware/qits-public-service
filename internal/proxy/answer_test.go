@@ -1,0 +1,298 @@
+package proxy
+
+import (
+	"bufio"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"qits.wohlben.eu/qits-public-service/internal/claims"
+	"qits.wohlben.eu/qits-public-service/internal/routing"
+)
+
+// answerProxy puts one service (application:b) at /b behind the real
+// Handler. Ported from the sixth review.
+func answerProxy(t *testing.T, service http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	reg := routing.NewRegistry()
+	table := &claims.Table{Claims: []claims.Claim{{Principal: "application:b", Prefix: "/b"}}}
+	reg.SetTable(1, func(p, x string) bool { return table.Granted(p, x) })
+	sess := &routing.Session{ID: "b#1", Principal: "application:b", Serial: "1",
+		Open: func() (net.Conn, error) {
+			a, z := net.Pipe()
+			go (&http.Server{Handler: service}).Serve(&oneConn{c: z, done: make(chan struct{})})
+			return a, nil
+		}}
+	if _, _, ok := reg.Claim(sess, []string{"/b"}); !ok {
+		t.Fatal("claim")
+	}
+	h := &Handler{Registry: reg, Table: func() *claims.Table { return table }, PublicHost: "public.qits.example",
+		Started: time.Now().Add(-time.Hour)}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+type oneConn struct {
+	c     net.Conn
+	given bool
+	done  chan struct{}
+}
+
+func (l *oneConn) Accept() (net.Conn, error) {
+	if l.given {
+		<-l.done
+		return nil, net.ErrClosed
+	}
+	l.given = true
+	return l.c, nil
+}
+func (l *oneConn) Close() error   { return nil }
+func (l *oneConn) Addr() net.Addr { return l.c.LocalAddr() }
+
+func getB(t *testing.T, srv *httptest.Server, path string, header http.Header) *http.Response {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+path, nil)
+	for k, v := range header {
+		req.Header[k] = v
+	}
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, res.Body)
+	res.Body.Close()
+	return res
+}
+
+// Sixth review, finding 1: Go does not trim attribute names ("Path =/"),
+// Chrome does and would store Path=/ and a parent Domain. qits-public writes
+// every cookie anew: Path is the claimed prefix, never a Domain.
+func TestCookiesAreWrittenAnew(t *testing.T) {
+	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		for _, line := range []string{
+			"plain=1; Path=/; Domain=qits.example",
+			"sid=evil; Path=/b; Path =/; Domain =qits.example", // Go leaves "Path =/" unparsed
+			"deep=2; Path=/b/x/y; Max-Age=60; SameSite=Strict",
+			"gone=; Max-Age=0",
+			"lax=3; SameSite=Bogus; Expires=Wed, 21 Oct 2037 07:28:00 GMT",
+			"none=4; SameSite=None; Secure",
+			"__Host-a=5; Path=/; Secure",
+			"__secure-b=6; Secure",
+			"sp ace=7",
+			`quote="x"; Path=/b`,
+			"bad=a,b",
+			"big=" + strings.Repeat("x", 4097),
+			"partitioned=8; Partitioned",
+		} {
+			w.Header().Add("Set-Cookie", line)
+		}
+	})
+	res := getB(t, srv, "/b/x", nil)
+	got := res.Header.Values("Set-Cookie")
+	want := []string{
+		"plain=1; Path=/b; HttpOnly; Secure; SameSite=Lax",
+		"deep=2; Path=/b; Max-Age=60; HttpOnly; Secure; SameSite=Strict",
+		"gone=; Path=/b; Max-Age=0; HttpOnly; Secure; SameSite=Lax",
+		"lax=3; Path=/b; Expires=Wed, 21 Oct 2037 07:28:00 GMT; HttpOnly; Secure; SameSite=Lax",
+		`quote="x"; Path=/b; HttpOnly; Secure; SameSite=Lax`,
+		"partitioned=8; Path=/b; HttpOnly; Secure; SameSite=Lax",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("Set-Cookie:\n got %q\nwant %q", got, want)
+	}
+}
+
+// At most 16 cookies per answer.
+func TestCookiesPerAnswerAreCapped(t *testing.T) {
+	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		for i := range 40 {
+			w.Header().Add("Set-Cookie", "c"+strings.Repeat("x", i)+"=1")
+		}
+	})
+	if n := len(getB(t, srv, "/b/x", nil).Header.Values("Set-Cookie")); n != 16 {
+		t.Errorf("%d cookies passed, want 16", n)
+	}
+}
+
+// Sixth review, finding 2: "Service-Worker-Allowed: /b/.." passed and Chrome
+// registered scope "/". It is never sent; a script at the prefix itself
+// ("/b", whose directory is "/") is refused as a service worker script.
+func TestServiceWorkersStayInsideThePrefix(t *testing.T) {
+	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/javascript")
+		w.Header().Set("Service-Worker-Allowed", "/b/..")
+	})
+	sw := http.Header{"Service-Worker": {"script"}}
+	if res := getB(t, srv, "/b/sw.js", sw); res.StatusCode != 200 || res.Header.Get("Service-Worker-Allowed") != "" {
+		t.Errorf("/b/sw.js: %d, Service-Worker-Allowed %q", res.StatusCode, res.Header.Get("Service-Worker-Allowed"))
+	}
+	if res := getB(t, srv, "/b", sw); res.StatusCode != http.StatusForbidden {
+		t.Errorf("a service worker script at the prefix itself answered %d, want 403", res.StatusCode)
+	}
+	if res := getB(t, srv, "/b", nil); res.StatusCode != 200 {
+		t.Errorf("an ordinary request at the prefix answered %d", res.StatusCode)
+	}
+}
+
+// Sixth review, finding 3: a 103 carried headers past every rule, and its
+// clear() wiped HSTS and CSP from the final answer.
+func TestInformationalAnswersAreSwallowed(t *testing.T) {
+	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Set-Cookie", "sid=evil; Path=/; Domain=qits.example")
+		w.Header().Set("Clear-Site-Data", `"*"`)
+		w.Header().Set("Link", "</c/x>; rel=preload")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Del("Set-Cookie")
+		w.Header().Del("Clear-Site-Data")
+		w.Header().Del("Link")
+		io.WriteString(w, "ok")
+	})
+	var got []int
+	req, _ := http.NewRequest("GET", srv.URL+"/b/x", nil)
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		Got1xxResponse: func(code int, h textproto.MIMEHeader) error {
+			got = append(got, code)
+			return nil
+		}}))
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if len(got) != 0 {
+		t.Errorf("1xx answers reached the client: %v", got)
+	}
+	if res.Header.Get("Strict-Transport-Security") == "" || res.Header.Get("Content-Security-Policy") == "" {
+		t.Errorf("final answer lost the security headers: %v", res.Header)
+	}
+}
+
+// Sixth review, finding 4: only the allowlist passes, each value written
+// anew from what was parsed.
+func TestOnlyAllowlistedHeadersPass(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		// Dropped always.
+		{"Clear-Site-Data", `"*"`, ""},
+		{"Link", "</c/x>; rel=preload", ""},
+		{"Refresh", "0; url=https://evil.example/", ""},
+		{"Alt-Svc", `h3=":443"`, ""},
+		{"Public-Key-Pins", `pin-sha256="x"; max-age=1`, ""},
+		{"Set-Login", "logged-in", ""},
+		{"Origin-Agent-Cluster", "?1", ""},
+		{"Reporting-Endpoints", `a="https://evil.example/"`, ""},
+		{"Nel", `{"report_to":"a"}`, ""},
+		{"Report-To", `{"group":"a"}`, ""},
+		{"Sec-Websocket-Accept", "x", ""},
+		{"Service-Worker-Allowed", "/b/", ""},
+		{"Access-Control-Allow-Credentials", "true", ""},
+		{"Access-Control-Allow-Private-Network", "true", ""},
+		{"Content-Security-Policy-Report-Only", "default-src 'none'", ""},
+		{"X-Frame-Options", "ALLOWALL", ""},
+		{"Permissions-Policy", "camera=*", ""},
+		{"Accept-Ch", "Sec-CH-UA-Model", ""},
+		{"X-Powered-By", "x", ""},
+		{"Trailer", "X-Late", ""},
+		// Written anew.
+		{"Content-Type", `text/html;charset="utf-8"`, "text/html; charset=utf-8"},
+		{"Content-Type", "text/html; charset=utf-8; x", ""},
+		{"Content-Disposition", `attachment; filename="a b.txt"`, `attachment; filename="a b.txt"`},
+		{"Content-Disposition", "evil", ""},
+		{"Cache-Control", `No-Store ,private="a, b",max-age=60`, `no-store, private="a, b", max-age=60`},
+		{"Cache-Control", "max-age=6 0", ""},
+		{"Vary", "Accept,  Origin", "Accept, Origin"},
+		{"Etag", `W/"abc"`, `W/"abc"`},
+		{"Etag", `abc`, ""},
+		{"Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT", "Wed, 21 Oct 2015 07:28:00 GMT"},
+		{"Expires", "0", "Thu, 01 Jan 1970 00:00:00 GMT"},
+		{"Age", "12", "12"},
+		{"Retry-After", "120", "120"},
+		{"Access-Control-Allow-Origin", "*", "*"},
+		{"Access-Control-Allow-Origin", "https://App.Example:8443", "https://app.example:8443"},
+		{"Access-Control-Allow-Origin", "null", ""},
+		{"Access-Control-Allow-Methods", "GET, POST", "GET, POST"},
+		{"Content-Security-Policy", "default-src 'self'; report-uri https://evil.example/; Report-To a", "default-src 'self'"},
+		{"X-Content-Type-Options", "nosniff", "nosniff"},
+		{"Referrer-Policy", "no-referrer", "no-referrer"},
+		{"Referrer-Policy", "evil", ""},
+		{"Cross-Origin-Opener-Policy", "same-origin", "same-origin"},
+		{"Www-Authenticate", `Bearer realm="api", error="invalid_token"`, `Bearer realm="api", error="invalid_token"`},
+		{"Www-Authenticate", `Basic realm="x"`, ""},
+		// Location: the own prefix on this origin, or https elsewhere.
+		{"Location", "/b/y?q=1#f", "/b/y?q=1#f"},
+		{"Location", "y", "/b/y"},
+		{"Location", "../c/x", ""},
+		{"Location", "/c/x", ""},
+		{"Location", "/b/..;/c", ""},
+		{"Location", "https://public.qits.example/b/z", "/b/z"},
+		{"Location", "https://public.qits.example/c", ""},
+		{"Location", "https://idp.example/login?x=1", "https://idp.example/login?x=1"},
+		{"Location", "//idp.example/login", "https://idp.example/login"},
+		{"Location", "http://idp.example/", ""},
+		{"Location", "javascript:alert(1)", ""},
+		{"Location", "https://u:p@idp.example/", ""},
+	}
+	for _, c := range cases {
+		srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set(c.name, c.in)
+			if c.name == "Location" {
+				w.WriteHeader(http.StatusFound)
+			}
+		})
+		res := getB(t, srv, "/b/x", nil)
+		got := res.Header.Values(c.name)
+		if c.name == "Content-Security-Policy" && len(got) > 0 {
+			got = got[:len(got)-1] // qits-public's own, always last
+		}
+		if c.name == "Content-Type" && c.want == "" {
+			// Go's server sniffs a type for an answer that has none.
+			got = slices.DeleteFunc(got, func(v string) bool { return strings.HasPrefix(v, "text/plain") })
+		}
+		if c.want == "" && len(got) != 0 || c.want != "" && (len(got) != 1 || got[0] != c.want) {
+			t.Errorf("%s: %q gave %q, want %q", c.name, c.in, got, c.want)
+		}
+	}
+}
+
+// The service's policy stays beside qits-public's; a browser enforces both.
+func TestTheHostsSecurityHeadersWin(t *testing.T) {
+	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "frame-ancestors *")
+		w.Header().Set("Strict-Transport-Security", "max-age=0")
+	})
+	res := getB(t, srv, "/b/x", nil)
+	if v := res.Header.Values("Content-Security-Policy"); !slices.Equal(v, []string{"frame-ancestors *", "frame-ancestors 'none'"}) {
+		t.Errorf("Content-Security-Policy %q", v)
+	}
+	if v := res.Header.Values("Strict-Transport-Security"); !slices.Equal(v, []string{"max-age=31536000"}) {
+		t.Errorf("Strict-Transport-Security %q", v)
+	}
+}
+
+// Trailers would carry headers past the allowlist after the status.
+func TestTrailersAreNotSent(t *testing.T) {
+	srv := answerProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Trailer", "Set-Cookie")
+		io.WriteString(w, "ok")
+		w.Header().Set("Set-Cookie", "late=1; Path=/")
+		w.Header().Set(http.TrailerPrefix+"Clear-Site-Data", `"*"`)
+	})
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	io.WriteString(conn, "GET /b/x HTTP/1.1\r\nHost: a\r\nTE: trailers\r\nConnection: close\r\n\r\n")
+	raw, _ := io.ReadAll(bufio.NewReader(conn))
+	if s := string(raw); strings.Contains(s, "late=1") || strings.Contains(s, "Clear-Site-Data") || strings.Contains(s, "Trailer:") {
+		t.Errorf("a trailer passed:\n%s", s)
+	}
+}
