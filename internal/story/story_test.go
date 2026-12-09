@@ -169,6 +169,23 @@ func (e *env) dialAs(t *testing.T, name, instance string) *testclient.Client {
 	return c
 }
 
+// refusedDial dials name and tells whether the registration was refused:
+// the dial failed (closed before yamux) or the session closes.
+func (e *env) refusedDial(t *testing.T, name, prefix string) bool {
+	t.Helper()
+	c, err := testclient.Dial(t, testclient.Options{
+		Addr: e.addr, Cert: e.anchors.Application(t, envName, name),
+		Roots: e.publicCA.Pool(), ServerName: publicHost,
+	})
+	if err != nil {
+		return true
+	}
+	if m, err := c.Claim(prefix); err == nil && m.Op == "claimed" {
+		return false
+	}
+	return closes(c, 3*time.Second)
+}
+
 func mustClaim(t *testing.T, c *testclient.Client, prefixes ...string) {
 	t.Helper()
 	m, err := c.Claim(prefixes...)
@@ -916,7 +933,9 @@ func (l *logLines) events(event string) []map[string]any {
 // A second task of the same application joining a held prefix is a
 // hand-over, logged at INFO; a second session of the same task is not; a
 // session of another application is refused and logged at WARN with its
-// reason. Every registration and session end is one line.
+// reason. Every registration that changes the application's claim and
+// every session end is one line; the second session of task-a repeats the
+// claim, so it is not logged again.
 func TestHandOversAndRefusalsAreLogged(t *testing.T) {
 	lines := &logLines{}
 	e := start(t, options{log: slog.New(slog.NewJSONHandler(lines, nil))})
@@ -944,7 +963,7 @@ func TestHandOversAndRefusalsAreLogged(t *testing.T) {
 	if len(r) != 1 || r[0]["level"] != "WARN" || r[0]["reason"] != routing.HeldByOther || r[0]["principal"] != onboarding {
 		t.Fatalf("refusal lines: %v", r)
 	}
-	if reg := lines.events("registered"); len(reg) != 3 {
+	if reg := lines.events("registered"); len(reg) != 2 {
 		t.Fatalf("registration lines: %v", reg)
 	}
 	_ = b.Session.Close()
@@ -1053,16 +1072,14 @@ func TestSessionsAreCapped(t *testing.T) {
 	if !claimed(a2, "/githost/public") {
 		t.Fatal("the second session of a principal was refused")
 	}
-	a3 := e.dial(t, "qits-githost-goservice")
-	if claimed(a3, "/githost/public") || !closes(a3, 3*time.Second) {
+	if !e.refusedDial(t, "qits-githost-goservice", "/githost/public") {
 		t.Fatal("a third session of one principal was taken")
 	}
 	b1 := e.dial(t, "qits-onboarding-service")
 	if !claimed(b1, "/onboarding/api/redeem") {
 		t.Fatal("another principal's first session was refused")
 	}
-	b2 := e.dial(t, "qits-onboarding-service")
-	if claimed(b2, "/onboarding/api/redeem") || !closes(b2, 3*time.Second) {
+	if !e.refusedDial(t, "qits-onboarding-service", "/onboarding/api/redeem") {
 		t.Fatal("a session past the total cap was taken")
 	}
 	reasons := map[any]int{}
@@ -1075,8 +1092,7 @@ func TestSessionsAreCapped(t *testing.T) {
 	_ = a1.Session.Close()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		b3 := e.dial(t, "qits-onboarding-service")
-		if claimed(b3, "/onboarding/api/redeem") {
+		if !e.refusedDial(t, "qits-onboarding-service", "/onboarding/api/redeem") {
 			break
 		}
 		if time.Now().After(deadline) {

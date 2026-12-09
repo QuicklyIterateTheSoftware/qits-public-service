@@ -10,6 +10,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"qits.wohlben.eu/qits-public-service/internal/testclient"
 )
 
 // countWriter counts the log's lines and bytes.
@@ -112,5 +115,58 @@ func TestBrokenOffRequestsAreCountedNotLoggedEach(t *testing.T) {
 	wg.Wait()
 	if lines := cw.lines.Load() - l0; lines > 3 {
 		t.Fatalf("400 broken-off requests wrote %d log lines", lines)
+	}
+}
+
+// A registered service that reconnects in a loop: registrations of one
+// application are limited per time, sessions shorter than 10 s are
+// summarised, and an unchanged claim is not logged again. A changed claim
+// still is.
+func TestAReconnectLoopDoesNotFloodTheLog(t *testing.T) {
+	cw := &countWriter{}
+	lines := &logLines{}
+	e := start(t, options{log: slog.New(slog.NewJSONHandler(io.MultiWriter(cw, lines), nil))})
+	cert := e.anchors.Application(t, envName, "qits-onboarding-service")
+	l0 := cw.lines.Load()
+	began := time.Now()
+	var wg sync.WaitGroup
+	var n atomic.Int64
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for time.Since(began) < 2*time.Second {
+				c, err := testclient.Dial(t, testclient.Options{Addr: e.addr, Cert: cert, Roots: e.publicCA.Pool(),
+					ServerName: publicHost, Instance: "task-1"})
+				if err != nil {
+					continue
+				}
+				_, _ = c.Claim("/onboarding/api/redeem")
+				c.Session.Close()
+				n.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	time.Sleep(200 * time.Millisecond)
+	if got := cw.lines.Load() - l0; got > 40 {
+		t.Fatalf("%d reconnects in 2 s wrote %d log lines", n.Load(), got)
+	}
+	// A changed claim (another task) is logged even now.
+	before := len(lines.events("registered"))
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		other, err := testclient.Dial(t, testclient.Options{Addr: e.addr, Cert: cert, Roots: e.publicCA.Pool(),
+			ServerName: publicHost, Instance: "task-2"})
+		if err == nil {
+			if m, err := other.Claim("/onboarding/api/redeem"); err == nil && m.Op == "claimed" {
+				break
+			}
+		}
+		if time.Now().After(end) {
+			t.Fatal("a registration after the loop was never taken")
+		}
+	}
+	if len(lines.events("registered")) == before {
+		t.Fatal("the changed claim of another task was not logged")
 	}
 }

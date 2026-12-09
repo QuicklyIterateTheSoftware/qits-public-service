@@ -86,7 +86,7 @@ ruling of 2026-12-08). Every line has `event` where an operator needs to find it
 | `registered` | INFO | a claim is granted | `principal`, `instance`, `serial`, `service`, `version`, `prefixes`, `session` |
 | `handover` | INFO | a task of an application joins a prefix another of its tasks holds | `principal`, `prefix`, `from`, `to` (instances), `fromSerial`, `toSerial` |
 | `refused` | WARN | a claim is refused | `reason` (`not-declared`, `held-by-other`, `reserved`, `draining`), `principal`, `instance`, `serial`, `prefix` |
-| `refused` | WARN | a registration is closed before yamux, or a session ends with no claim or by the frame guard | `reason` (`bad-identity`, `too-many-sessions`, `too-many-sessions-of-principal`, `no-claim`, `ping-flood`, `stream-opened`, `bad-label`, `control-flood`), `principal`, `serial` |
+| `refused` | WARN | a registration is closed before yamux, or a session ends with no claim or by the frame guard | `reason` (`bad-identity`, `too-many-sessions`, `too-many-sessions-of-principal`, `no-claim`, `ping-flood`, `stream-opened`, `bad-label`, `control-flood`, `too-many-registrations`), `principal`, `serial` |
 | `refused` | INFO, limited per address | a registration handshake fails | `reason: handshake`, `remote`, `error` |
 | `release` | INFO | a service releases its prefixes | `principal`, `instance`, `serial` |
 | `evicted` | WARN, at most once per 10 s | a request stalled on its client is ended to make room (see Memory limits) | `reason: stalled`, `principal`, `session`, `age`, `for`, `running` |
@@ -155,6 +155,11 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   the certificate's serial stands for the task. It tells a hand-over from a second session.
   `instance`, `service` and `version` are at most 128 bytes of `A-Z a-z 0-9 . _ : -`; a claim with
   anything else ends the session (logged `refused`, `bad-label`). A claim with no prefix is refused.
+- An application registers at most 32 times at once, then once per second; past that a
+  registration is closed before yamux starts (logged `refused`, `too-many-registrations`, at most
+  once per 10 s). A session's first claim that repeats the application's last logged claim (a task
+  that reconnects) is not logged again; a changed claim is. Sessions that end within 10 s of their
+  start are summarised: one `session-end` line per 10 s per application with their count.
 - A session cannot flood the log. Lines that change what a session holds (`registered`,
   `handover`, `release`) are always logged; a claim identical to the one held is not. Other lines
   about one session (refused claims, unknown ops): 5 at once, then one per 10 s; the rest are

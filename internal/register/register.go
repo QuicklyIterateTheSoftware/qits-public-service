@@ -97,6 +97,85 @@ type Server struct {
 	draining bool
 	ids      atomic.Int64
 	lastRare map[string]time.Time
+	// Per principal (bounded at maxPrincipals entries): registrations
+	// allowed (a token bucket), the last claim logged, and sessions shorter
+	// than shortSession not yet summarised.
+	regs map[string]*regState
+}
+
+type regState struct {
+	tokens    float64
+	at        time.Time
+	lastClaim string
+	short     int
+}
+
+// Registrations of one application: regBurst at once, then one per
+// regEvery. A start-first deploy of 8 replicas registers 16 sessions at
+// once; the client libraries dial again with backoff from 0.5 s.
+const (
+	regBurst      = 32
+	regEvery      = time.Second
+	maxPrincipals = 1024
+	shortSession  = 10 * time.Second
+)
+
+// regFor returns principal's state, creating it. The caller holds mu.
+func (s *Server) regFor(principal string, now time.Time) *regState {
+	if s.regs == nil || len(s.regs) >= maxPrincipals && s.regs[principal] == nil {
+		s.regs = map[string]*regState{}
+	}
+	r := s.regs[principal]
+	if r == nil {
+		r = &regState{tokens: regBurst, at: now}
+		s.regs[principal] = r
+	}
+	return r
+}
+
+// admitRegistration takes a registration token of principal.
+func (s *Server) admitRegistration(principal string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	r := s.regFor(principal, now)
+	r.tokens = min(regBurst, r.tokens+now.Sub(r.at).Seconds()/regEvery.Seconds())
+	r.at = now
+	if r.tokens < 1 {
+		return false
+	}
+	r.tokens--
+	return true
+}
+
+// newClaim tells whether claim differs from the last claim logged for
+// principal, and records it.
+func (s *Server) newClaim(principal, claim string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.regFor(principal, time.Now())
+	if r.lastClaim == claim {
+		return false
+	}
+	r.lastClaim = claim
+	return true
+}
+
+// shortEnded counts a session of principal that lived under shortSession
+// and returns how many to summarise now (0: not yet; one line per 10 s).
+func (s *Server) shortEnded(principal string) int {
+	s.mu.Lock()
+	r := s.regFor(principal, time.Now())
+	r.short++
+	n := r.short
+	s.mu.Unlock()
+	if !s.rare("short\x00" + principal) {
+		return 0
+	}
+	s.mu.Lock()
+	r.short = 0
+	s.mu.Unlock()
+	return n
 }
 
 type conn struct {
@@ -199,6 +278,9 @@ const (
 	// than a keepalive does, or opens a stream of its own.
 	PingFlood    = "ping-flood"
 	StreamOpened = "stream-opened"
+	// TooManyRegistrations refuses a registration of an application that
+	// registers faster than regBurst at once, then one per regEvery.
+	TooManyRegistrations = "too-many-registrations"
 	// BadLabel ends a session whose claim names itself (instance, service,
 	// version) with anything but a short token; ControlFlood one that sent
 	// maxStrikes refused, unknown or release lines.
@@ -344,6 +426,14 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		_ = tc.Close()
 		return
 	}
+	if !s.admitRegistration(principal) {
+		if s.rare(TooManyRegistrations + "\x00" + principal) {
+			s.log().Warn(fmt.Sprintf("refused a registration: the application registers more than %d times at once or once per %s", regBurst, regEvery),
+				"event", "refused", "reason", TooManyRegistrations, "principal", principal, "serial", serial)
+		}
+		_ = tc.Close()
+		return
+	}
 	if reason := s.reserve(principal); reason != "" {
 		if !s.rare(reason + "\x00" + principal) {
 			_ = tc.Close()
@@ -401,6 +491,7 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		},
 	}
 	sess.SetLabel(routing.Label{Instance: "serial:" + serial})
+	opened := time.Now()
 	c := &conn{session: sess, yamux: ys, control: control}
 	s.mu.Lock()
 	if s.closed {
@@ -422,6 +513,15 @@ func (s *Server) ServeConn(tc *tls.Conn) {
 		s.guarded(g, sess.ID, sess.Principal, sess.Serial)
 		l := sess.Label()
 		cookies, headers := sess.Dropped()
+		if time.Since(opened) < shortSession && cookies == 0 && headers == 0 && c.suppressed == 0 {
+			// A reconnect loop must not log two lines a session.
+			if n := s.shortEnded(sess.Principal); n > 0 {
+				s.log().Info("claiming sessions ended within 10 s of their start (summarised, at most one line per 10 s per application)",
+					"event", "session-end", "principal", sess.Principal, "sessions", n, "session", sess.ID,
+					"serial", sess.Serial, "instance", l.Instance)
+			}
+			return
+		}
 		s.log().Info("a claiming session ended", "event", "session-end", "session", sess.ID,
 			"principal", sess.Principal, "instance", l.Instance, "serial", sess.Serial, "service", l.Service,
 			"logLinesSuppressed", c.suppressed, "droppedCookies", cookies, "droppedHeaders", headers)
@@ -536,7 +636,17 @@ func (s *Server) claim(c *conn, m Message) bool {
 	key := slices.Sorted(slices.Values(prefixes))
 	held := strings.Join(key, ",") + "\x00" + label.Service + "\x00" + label.Version + "\x00" + label.Instance
 	if held != c.held {
+		first := c.held == ""
 		c.held = held
+		// A session's first claim that repeats the application's last
+		// logged claim (a task that reconnects) is not logged again.
+		if first && !s.newClaim(sess.Principal, held) {
+			c.granted.Store(true)
+			return c.send(Message{Op: "claimed", Prefixes: orEmpty(prefixes), Task: s.TaskID}) == nil
+		}
+		if !first {
+			s.newClaim(sess.Principal, held)
+		}
 		s.log().Info("a service claimed prefixes", "event", "registered", "session", sess.ID,
 			"principal", sess.Principal, "instance", label.Instance, "serial", sess.Serial, "service", label.Service,
 			"version", label.Version, "prefixes", strings.Join(prefixes, ","))
@@ -694,4 +804,11 @@ func (s *Server) streamRoom(ys *yamux.Session, principal string) bool {
 		}
 	}
 	return total < maxAll && own < maxPrincipal
+}
+
+func orEmpty(p []string) []string {
+	if p == nil {
+		return []string{}
+	}
+	return p
 }
