@@ -189,15 +189,16 @@ func run(log *slog.Logger) error {
 // lockEgress is the first stage, as root with CAP_NET_ADMIN: install the
 // rules that drop every new outbound connection, check that they block,
 // then give up root and every capability for good and execute this program
-// again (package egress). Only the container's first process does it: run
-// as root anywhere else, the rules would land in the host's network
-// namespace.
+// again (package egress). Only in a container's own namespaces, as its
+// first process or as the child of its init (swarm's Init: true runs
+// docker-init first): anywhere else the rules would land in the host's
+// network namespace (egress.InContainer).
 func lockEgress(log *slog.Logger) error {
 	if os.Geteuid() == 0 {
 		return fmt.Errorf("started as root; the image runs as %d:%d and gains NET_ADMIN from the binary's file capability", egress.UID, egress.GID)
 	}
-	if os.Getpid() != 1 {
-		return errors.New("started with NET_ADMIN but not as the container's first process; the egress lock is only installed in a container")
+	if err := egress.InContainer(); err != nil {
+		return fmt.Errorf("started with NET_ADMIN outside a container's own namespaces; the egress lock is only installed in a container: %w", err)
 	}
 	if err := egress.Install(); err != nil {
 		if errors.Is(err, syscall.EPERM) {

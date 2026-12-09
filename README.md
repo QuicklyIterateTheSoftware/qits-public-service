@@ -21,8 +21,13 @@ network), and it routes out through the host. So the service locks itself (qits-
    nothing in the image is writable by group 0 alone. The binary carries one file capability,
    `cap_net_admin+ep`, and the deployment grants it with `cap_add: NET_ADMIN` (without the grant the
    binary does not start: "operation not permitted"). So only this binary, at its start, holds
-   `NET_ADMIN`; the health check's `curl` and any other exec run as 1001 with no capability. Only
-   as the container's first process (pid 1) does it go on; as root it refuses to start.
+   `NET_ADMIN`; the health check's `curl` and any other exec run as 1001 with no capability. It goes
+   on only in a container's own namespaces; as root it refuses to start. "In a container" means
+   all of: the PID namespace is not the host's; the process is the container's first process, or
+   the child of the container's init (`docker-init` or `tini`: swarm tasks run with `Init: true`);
+   and no network interface but `lo` is a device or a bridge (a host has both, a container's
+   namespace only `lo` and its veth). The swarm task of 2026.1209.183109 failed here: it ran under
+   `docker-init`, and the check then demanded pid 1.
 2. It installs nftables rules in its own network namespace (table `inet qits_public`, chain
    `output`, policy drop): packets of existing connections pass (the answers to inbound requests),
    and new connections over loopback to `127.0.0.1` or `::1` pass (the container's health check).
@@ -668,8 +673,8 @@ has no idp client.
 
 ## Building and tests
 
-The service starts only as a container's first process, as root with `NET_ADMIN` (see "No
-connection out"); `go run .` on a workstation refuses to start. The tests do not need it.
+The service starts only in a container's own namespaces, as 1001 with `NET_ADMIN` from its file
+capability (see "No connection out"); `go run .` on a workstation refuses to start. The tests do not need it.
 
     go vet ./... && go test ./...
 
@@ -681,7 +686,7 @@ connection out"); `go run .` on a workstation refuses to start. The tests do not
   workstation and fail in a CI step (where `QITS_CI_SHA` is set), so CI cannot pass without them.
   Chrome runs with `--no-sandbox` (a step container has no user namespace and sets
   no_new_privs; the pages are the test's own, on loopback), in a process group of its own that is
-  killed and reaped after each page; a page that takes 30 s is tried once more. Every other test
+  killed and reaped after each page; a page that takes 30 s, or whose load fails with `ERR_NETWORK_CHANGED`, is tried once more. Every other test
   runs or fails.
 - `internal/story` runs the whole service in one process: the handed-over table and anchors, the
   one public listener, two CAs (the public certificate's issuer and the anchors), and small claiming
