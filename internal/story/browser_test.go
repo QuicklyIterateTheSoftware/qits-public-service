@@ -25,8 +25,8 @@ import (
 
 // The seventh review's checks in headless Chrome. The public host shares
 // its site, and the platform session cookie's Domain (example.test here),
-// with the private hosts. Skipped where no browser is installed, except in
-// CI.
+// with the private hosts. Without a browser they fail, on a workstation as
+// in CI: a check that skips proves nothing.
 
 // browserBinary is Chrome's headless shell, the build of Chrome that
 // Playwright runs headless: chrome-headless-shell on PATH, else the newest
@@ -35,8 +35,7 @@ import (
 // --headless=new --dump-dom never prints the page nor exits, on a
 // workstation as in the CI image (Chrome 151 does), so every check timed
 // out in CI. The shell is the same Blink and network stack. Without it the
-// test skips on a workstation and fails in a CI step (QITS_CI_SHA set), so
-// CI never passes without the browser checks.
+// test fails.
 func browserBinary(t *testing.T) string {
 	t.Helper()
 	if bin, err := exec.LookPath("chrome-headless-shell"); err == nil {
@@ -59,10 +58,8 @@ func browserBinary(t *testing.T) string {
 			}
 		}
 	}
-	if os.Getenv("QITS_CI_SHA") != "" {
-		t.Fatal("no chrome-headless-shell (PATH, PLAYWRIGHT_BROWSERS_PATH): in CI the browser checks must run")
-	}
-	t.Skip("no chrome-headless-shell (PATH, PLAYWRIGHT_BROWSERS_PATH, ~/.cache/ms-playwright): the browser checks need one")
+	t.Fatal("no chrome-headless-shell (PATH, PLAYWRIGHT_BROWSERS_PATH, ~/.cache/ms-playwright): the browser checks must run; " +
+		"install it with `npx playwright install chromium-headless-shell`")
 	return ""
 }
 

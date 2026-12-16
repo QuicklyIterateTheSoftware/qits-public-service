@@ -3,12 +3,15 @@ package server_test
 import (
 	"bufio"
 	"crypto/tls"
+	"errors"
+	"io"
 	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -204,11 +207,9 @@ func stallFlood(addr string) error {
 // (a real TLS 1.3 client behind delayProxy, with and without 1 % of
 // chunks split as by a lost segment) under 600 connections at once that
 // send a valid certificate and withhold CertificateVerify, dialing again
-// when closed, at most 3000 a second. (a) From 200 other addresses it goes through. (b) From its
-// own address it is delayed, not locked out: its flight comes whole, so
-// it is not taken for a stalled one once its certificate is in, but
-// before that it waits among the flood's registrations for a place of the
-// source's reserve.
+// when closed, at most 3000 a second. From 200 other addresses it goes
+// through. From the flood's own address:
+// TestAFarRegistrationFromTheStallFloodsAddressGetsThrough.
 func TestAFarRegistrationUnderAStallFlood(t *testing.T) {
 	for _, c := range []struct {
 		name           string
@@ -218,8 +219,6 @@ func TestAFarRegistrationUnderAStallFlood(t *testing.T) {
 	}{
 		{"from 200 other addresses", 200, 20, 0, 20, 19},
 		{"from 200 other addresses, 1% loss", 200, 20, 0.01, 20, 19},
-		{"from its own address", 1, 2, 0, 40, 1},
-		{"from its own address, 1% loss", 1, 2, 0.01, 40, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := startLimited(t, 0, func(f *server.Front) {
@@ -253,5 +252,147 @@ func TestAFarRegistrationUnderAStallFlood(t *testing.T) {
 				t.Errorf("registrations 100 ms away %d of %d, want at least %d", ok, tries, c.want)
 			}
 		})
+	}
+}
+
+// Review notes on 65f2fd9 and 6ad1c7b, from the flood's own address: a
+// registration 100 ms away (a real TLS 1.3 client behind delayProxy) is
+// delayed, not locked out. Before its certificate it waits among the
+// flood's registrations, in a place of the source's reserve. Once its
+// certificate is in it holds a place of the certified reserve, and its
+// flight comes whole, so it is not taken for a stalled one.
+//
+// With a live flood (600 connections at 3000 a second) a try got through
+// by chance, and 1 of 40 was asked for (qits-4023). Here the server's
+// clock stands still and the flood comes one connection at a time, each
+// awaited or checked by the server before the next:
+//  1. The source's places are full: 32 certified registrations that
+//     withhold CertificateVerify, then 64 that sent only a ClientHello.
+//  2. The clock moves WaitProtected (more than FlightGap and
+//     CheckedGrace): every one of them waited long enough to be closed.
+//  3. The far registration's ClientHello comes; it waits after its
+//     ServerHello while 4 times the waiting cap of ClientHellos come.
+//  4. It sends its whole flight and is held in its certificate check while
+//     4 times the certified cap of stalling registrations come.
+//  5. Its check ends, and it must register.
+func TestAFarRegistrationFromTheStallFloodsAddressGetsThrough(t *testing.T) {
+	e := startLimited(t, 0, func(f *server.Front) {
+		f.MaxHandshakesPerSource, f.MaxPendingPerSource, f.MaxPending, f.MaxHandshakes = 16, 64, 512, 256
+		f.CertTimeout = 30 * time.Second // every wait here is on the test
+	})
+	server.SetAfterCheck(e.front, 30*time.Second)
+	var mu sync.Mutex
+	now := time.Now()
+	server.SetClock(e.front, func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
+	checked := make(chan struct{}, 1024)
+	server.SetChecked(e.front, func() { checked <- struct{}{} })
+	var armed atomic.Bool
+	inCheck, release := make(chan struct{}), make(chan struct{})
+	server.SetHold(e.front, func() {
+		if armed.CompareAndSwap(true, false) {
+			close(inCheck)
+			<-release
+		}
+	})
+	const from = "127.0.0.2"
+	var held []net.Conn
+	t.Cleanup(func() {
+		for _, c := range held {
+			c.Close()
+		}
+	})
+	dial := func() net.Conn {
+		t.Helper()
+		d := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}
+		c, err := d.Dial("tcp", e.addr)
+		resetOnClose(c, err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+		return c
+	}
+	// hellos sends n registration ClientHellos, each awaited before the next.
+	hello := helloOf("qits-public/1")
+	hellos := func(n int) {
+		t.Helper()
+		for range n {
+			c := dial()
+			if _, err := c.Write(hello); err != nil {
+				t.Fatal(err)
+			}
+			_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+			if _, err := c.Read(make([]byte, 1)); err != nil && !errors.Is(err, io.EOF) && !isReset(err) {
+				t.Fatal(err)
+			}
+		}
+	}
+	// stalls sends n registrations that withhold CertificateVerify, each
+	// checked before the next.
+	stalls := func(n int) {
+		t.Helper()
+		for range n {
+			c := tls.Client(&cutConn{Conn: dial()}, &tls.Config{InsecureSkipVerify: true, ServerName: "public.qits.example.test",
+				NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{e.good}})
+			_ = c.SetDeadline(time.Now().Add(30 * time.Second))
+			go func() { _ = c.Handshake() }()
+			select {
+			case <-checked:
+			case <-time.After(10 * time.Second):
+				t.Fatal("a stalling registration was not checked")
+			}
+		}
+	}
+
+	stalls(32)
+	hellos(64)
+	mu.Lock()
+	now = now.Add(server.WaitProtected)
+	mu.Unlock()
+
+	proxy := newDelayProxy(t, e.addr, from, 100*time.Millisecond, 0)
+	raw, err := net.Dial("tcp", proxy.ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	held = append(held, raw)
+	afterHello := make(chan struct{})
+	g := &gatedConn{Conn: raw, reached: make(chan struct{}), release: afterHello}
+	registered := make(chan bool, 1)
+	go func() {
+		c := tls.Client(g, &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test",
+			NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{e.good}})
+		_ = c.SetDeadline(time.Now().Add(30 * time.Second))
+		line, err := bufio.NewReader(c).ReadString('\n')
+		registered <- err == nil && line == "registered\n"
+	}()
+	select {
+	case <-g.reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the server did not answer the far registration's ClientHello")
+	}
+	hellos(4 * 64)
+	armed.Store(true)
+	close(afterHello)
+	select {
+	case <-inCheck:
+	case r := <-registered:
+		t.Fatalf("the far registration ended before its check (registered %v)", r)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the far registration's certificate was not checked")
+	}
+	stalls(4 * 32)
+	close(release)
+	ok := <-registered
+	shed := e.counts.Take().HandshakesShed
+	t.Logf("a far registration from the stall flood's address: registered %v; the flood (%d ClientHellos, %d stalling registrations) closed %d",
+		ok, 64+4*64, 32+4*32, shed)
+	// Past the caps every newcomer closes one: at least 3 of the 4 caps
+	// sent in steps 3 and 4.
+	if shed < 3*64+3*32 {
+		t.Errorf("the flood closed %d, want at least %d: it did not press on the places", shed, 3*64+3*32)
+	}
+	if !ok {
+		t.Error("a far registration from the stall flood's address was closed")
 	}
 }

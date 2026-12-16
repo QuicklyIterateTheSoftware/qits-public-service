@@ -127,10 +127,13 @@ type Front struct {
 	perSource   map[string]int
 	warned      map[string]time.Time
 	hold        func()           // tests: runs inside a verification slot
-	now         func() time.Time // tests: the clock of the reserve's wait times (waitSince); nil is time.Now
+	checked     func()           // tests: runs after checkedAt is set
+	afterCheck  time.Duration    // tests: replaces the const afterCheck
+	now         func() time.Time // tests: the clock of waitSince and checkedAt; nil is time.Now
 }
 
-// clock is the time for the wait of a registration before its certificate.
+// clock is the time of a registration's waits: for its certificate
+// (waitSince) and after its check (checkedAt).
 func (f *Front) clock() time.Time {
 	if f.now != nil {
 		return f.now()
@@ -819,7 +822,7 @@ func (f *Front) certify(r *registration) bool {
 	// (flightStalled), of r's own source first.
 	for i, k := range r.keys {
 		if l := f.ctSources[k]; l != nil && l.Len() >= perSource<<i {
-			if v := flightStalledIn(l); v != nil {
+			if v := f.flightStalledIn(l); v != nil {
 				f.dropCertifiedLocked(v)
 				shed = append(shed, v)
 			}
@@ -828,12 +831,12 @@ func (f *Front) certify(r *registration) bool {
 	if f.certified.Len() >= all {
 		var v *registration
 		for _, k := range r.keys {
-			if v = flightStalledIn(f.ctSources[k]); v != nil {
+			if v = f.flightStalledIn(f.ctSources[k]); v != nil {
 				break
 			}
 		}
 		if v == nil {
-			v = flightStalledIn(f.certified)
+			v = f.flightStalledIn(f.certified)
 		}
 		if v != nil {
 			f.dropCertifiedLocked(v)
@@ -859,7 +862,7 @@ func (f *Front) certify(r *registration) bool {
 			case n < reserve:
 				r.ctReserve = true
 			default:
-				if v = longestStalledWhere(l, checkedGrace, func(e *registration) bool { return e.ctReserve }); v != nil {
+				if v = f.longestStalledWhere(l, checkedGrace, func(e *registration) bool { return e.ctReserve }); v != nil {
 					r.ctReserve = true
 				}
 			}
@@ -877,7 +880,7 @@ func (f *Front) certify(r *registration) bool {
 			continue
 		}
 		if l != nil && l.Len() >= perSource<<i {
-			v := longestStalled(l, checkedGrace)
+			v := f.longestStalled(l, checkedGrace)
 			if v == nil {
 				v = oldestWhere(l, func(e *registration) bool { return !e.ctReserve })
 			}
@@ -941,19 +944,19 @@ const flightGap = 100 * time.Millisecond
 // flightStalled tells whether e's handshake has not ended gap after its
 // check. A registration leaves the certified set when its handshake ends,
 // so one still in it has not ended.
-func flightStalled(e *registration, gap time.Duration) bool {
-	return !e.checkedAt.IsZero() && time.Since(e.checkedAt) >= gap
+func (f *Front) flightStalled(e *registration, gap time.Duration) bool {
+	return !e.checkedAt.IsZero() && f.clock().Sub(e.checkedAt) >= gap
 }
 
 // flightStalledIn is a registration of l whose flight stalled flightGap,
 // the one certified first, or nil.
-func flightStalledIn(l *list.List) *registration {
+func (f *Front) flightStalledIn(l *list.List) *registration {
 	// l is in the order of certify, about that of the checks.
 	if l == nil {
 		return nil
 	}
 	for el := l.Front(); el != nil; el = el.Next() {
-		if e := el.Value.(*registration); flightStalled(e, flightGap) {
+		if e := el.Value.(*registration); f.flightStalled(e, flightGap) {
 			return e
 		}
 	}
@@ -967,20 +970,20 @@ const checkedGrace = 250 * time.Millisecond
 
 // longestStalled is the registration of l whose check returned first
 // among those whose flight stalled at least grace (flightStalled), or nil.
-func longestStalled(l *list.List, grace time.Duration) *registration {
-	return longestStalledWhere(l, grace, func(*registration) bool { return true })
+func (f *Front) longestStalled(l *list.List, grace time.Duration) *registration {
+	return f.longestStalledWhere(l, grace, func(*registration) bool { return true })
 }
 
 // longestStalledWhere is longestStalled among the registrations ok
 // accepts.
-func longestStalledWhere(l *list.List, grace time.Duration, ok func(*registration) bool) *registration {
+func (f *Front) longestStalledWhere(l *list.List, grace time.Duration, ok func(*registration) bool) *registration {
 	if l == nil {
 		return nil
 	}
 	var v *registration
 	for el := l.Front(); el != nil; el = el.Next() {
 		e := el.Value.(*registration)
-		if !ok(e) || !flightStalled(e, grace) {
+		if !ok(e) || !f.flightStalled(e, grace) {
 			continue
 		}
 		if v == nil || e.checkedAt.Before(v.checkedAt) {
@@ -1083,7 +1086,7 @@ func (f *Front) certifiedVictimLocked(r *registration, all int) *registration {
 		}
 	}
 	if most != nil {
-		if v := longestStalled(most, 0); v != nil {
+		if v := f.longestStalled(most, 0); v != nil {
 			return v
 		}
 		if v := oldestWhere(most, func(e *registration) bool { return !e.ctReserve && e != r }); v != nil {
@@ -1093,7 +1096,7 @@ func (f *Front) certifiedVictimLocked(r *registration, all int) *registration {
 			return v
 		}
 	}
-	return longestStalled(f.certified, checkedGrace)
+	return f.longestStalled(f.certified, checkedGrace)
 }
 
 // dropCertifiedLocked takes old out of the certified registrations as
@@ -1166,11 +1169,14 @@ func (f *Front) TLSConfig(r *registration) *tls.Config {
 			err := f.verifyWorkload(raw)
 			<-f.slots()
 			f.mu.Lock()
-			r.checkedAt = time.Now()
+			r.checkedAt = f.clock()
 			f.mu.Unlock()
+			if f.checked != nil {
+				f.checked()
+			}
 			// CertificateVerify and Finished come in the same flight as
 			// the certificate.
-			_ = r.raw.SetDeadline(time.Now().Add(min(certTimeout, afterCheck)))
+			_ = r.raw.SetDeadline(time.Now().Add(min(certTimeout, orDefault(f.afterCheck, afterCheck))))
 			return err
 		},
 	}
