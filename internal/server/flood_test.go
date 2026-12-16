@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -198,30 +200,117 @@ func TestARegistrationFloodFromOneAddressShedsOnlyItsOwn(t *testing.T) {
 // (one node). Closing that source's oldest closed every honest
 // registration slower than the flood's turnover (64 places at 6000 a
 // second: 11 ms) before its certificate came: 0 of 20. Now half the
-// source's places are a reserve kept 250 ms each, so a slow registration
-// gets one with about its share of the arrivals (32 places per 250 ms
-// against 6000 a second: about 1 in 50, measured 3 to 5 in 100; the test
-// floods at floodRate) and
-// completes; a near one still mostly goes through the other half.
+// source's places are a reserve, each kept for WaitProtected, and a new
+// registration takes one only when one is free or its holder waited that
+// long. So a slow registration gets one with its share of the arrivals
+// (32 places per 500 ms against 6000 a second: about 1 in 94), and keeps
+// it until its certificate comes.
+//
+// The test controls time and order instead of measuring that share: with
+// a live flood one slow try in 94 gets through, and a run of 30 s failed
+// when none of its 240 tries did (qits-4023). Here the reserve's clock
+// stands still, the flood comes one ClientHello after the other (each
+// awaited by the server before the next), and each slow registration
+// waits, its ServerHello read, until the test lets it send its
+// certificate. Under the cap of 64 per source:
+//   - one that comes while no reserve place is free lands among the rest,
+//     and a flood of 64 more closes it (the test can fail);
+//   - one that comes when a reserve place waited WaitProtected takes it,
+//     and a flood of 4 times the cap does not close it.
 func TestARegistrationFloodFromTheSameAddressLocksNoneOut(t *testing.T) {
 	e := startLimited(t, 0, func(f *server.Front) {
 		f.HandshakeTimeout, f.MaxHandshakesPerSource, f.MaxPendingPerSource = 10*time.Second, 16, 64
+		f.CertTimeout = 30 * time.Second // the slow ones wait on the test, not on the clock
 	})
-	stop := flood(t, e.addr, helloOf("qits-public/1"), floodRate)
-	ok, near, tries := 0, 0, 0
-	for end := time.Now().Add(30 * time.Second); time.Now().Before(end) && (tries < 60 || ok == 0); {
-		tries++
-		if registersSlowly(e, "127.0.0.1", 30*time.Millisecond) {
-			ok++
+	var mu sync.Mutex
+	now := time.Now()
+	server.SetClock(e.front, func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
+	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+
+	hello := helloOf("qits-public/1")
+	var held []net.Conn
+	t.Cleanup(func() {
+		for _, c := range held {
+			c.Close()
 		}
-		if registersSlowly(e, "127.0.0.1", 0) {
-			near++
+	})
+	// flood sends n registration ClientHellos from 127.0.0.1, one at a
+	// time: the server's first answer (or its close) shows it awaited one.
+	flood := func(n int) {
+		t.Helper()
+		for range n {
+			c, err := net.Dial("tcp", e.addr)
+			resetOnClose(c, err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			held = append(held, c)
+			if _, err := c.Write(hello); err != nil {
+				t.Fatal(err)
+			}
+			_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+			if _, err := c.Read(make([]byte, 1)); err != nil && !errors.Is(err, io.EOF) && !isReset(err) {
+				t.Fatal(err)
+			}
 		}
 	}
-	sent := stop()
-	t.Logf("flood of %d registration ClientHellos from the same address: honest registrations %d of %d (30 ms a read), %d of %d (near)",
-		sent, ok, tries, near, tries)
-	if ok == 0 {
-		t.Errorf("honest registrations 0 of %d", tries)
+	// slow starts a registration from 127.0.0.1 that stops after the
+	// server's first flight until release closes; it returns once the
+	// server awaited it, and later whether it registered.
+	slow := func(release chan struct{}) (registered chan bool) {
+		t.Helper()
+		raw, err := net.Dial("tcp", e.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, raw)
+		g := &gatedConn{Conn: raw, reached: make(chan struct{}), release: release}
+		registered = make(chan bool, 1)
+		go func() {
+			c := tls.Client(g, &tls.Config{RootCAs: e.public.Pool(), ServerName: "public.qits.example.test",
+				NextProtos: []string{"qits-public/1"}, Certificates: []tls.Certificate{e.good}})
+			_ = c.SetDeadline(time.Now().Add(30 * time.Second))
+			line, err := bufio.NewReader(c).ReadString('\n')
+			registered <- err == nil && line == "registered\n"
+		}()
+		select {
+		case <-g.reached:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the server did not answer the slow registration's ClientHello")
+		}
+		return registered
+	}
+
+	release := make(chan struct{})
+	flood(64) // the reserve (32) and the rest (32), none of them stale
+	unprotected := slow(release)
+	flood(64)
+	advance(server.WaitProtected) // every reserve place is stale now
+	protected := slow(release)
+	flood(4 * 64)
+	close(release)
+	shed := e.counts.Take().HandshakesShed
+	t.Logf("flood of %d registration ClientHellos from the same address closed %d", 64+64+4*64, shed)
+	if <-unprotected {
+		t.Error("a slow registration without a reserve place survived a flood of 64: the test proves nothing")
+	}
+	if !<-protected {
+		t.Error("a slow registration in a reserve place was closed by a flood from its own address")
 	}
 }
+
+// gatedConn closes reached after the first read and returns from it only
+// when release closes: a client that waits after the server's first flight.
+type gatedConn struct {
+	net.Conn
+	once             sync.Once
+	reached, release chan struct{}
+}
+
+func (g *gatedConn) Read(p []byte) (int, error) {
+	n, err := g.Conn.Read(p)
+	g.once.Do(func() { close(g.reached); <-g.release })
+	return n, err
+}
+
+func isReset(err error) bool { return errors.Is(err, syscall.ECONNRESET) }

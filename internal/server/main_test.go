@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"runtime/debug"
@@ -11,8 +12,21 @@ import (
 // from its container (package memlimit). The floods here make tens of
 // thousands of handshakes; without it the heap's garbage grew to 2.6 GB
 // under -race (with it: 0.4 GB), past the 4 GB a test run may use.
+//
+// The test binary is also the client half of two tests, in a child process
+// so the parent's memory is the server's: stallClient when STALL_ADDR is
+// set, stallFlood when STALL_FLOOD_ADDR is. Then it runs no test.
 func TestMain(m *testing.M) {
 	debug.SetMemoryLimit(512 << 20)
+	for env, child := range map[string]func(string) error{"STALL_ADDR": stallClient, "STALL_FLOOD_ADDR": stallFlood} {
+		if addr := os.Getenv(env); addr != "" {
+			if err := child(addr); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			os.Exit(0)
+		}
+	}
 	os.Exit(m.Run())
 }
 

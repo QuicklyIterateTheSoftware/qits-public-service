@@ -126,7 +126,16 @@ type Front struct {
 	conns       map[net.Conn]*conn    // public connections after their handshake
 	perSource   map[string]int
 	warned      map[string]time.Time
-	hold        func() // tests: runs inside a verification slot
+	hold        func()           // tests: runs inside a verification slot
+	now         func() time.Time // tests: the clock of the reserve's wait times (waitSince); nil is time.Now
+}
+
+// clock is the time for the wait of a registration before its certificate.
+func (f *Front) clock() time.Time {
+	if f.now != nil {
+		return f.now()
+	}
+	return time.Now()
 }
 
 // warn logs a WARN line for key at most once every 10 s.
@@ -582,7 +591,7 @@ func (f *Front) await(r *registration) (kept bool) {
 	if f.pending == nil {
 		f.pending, f.pdSources = list.New(), map[string]*list.List{}
 	}
-	r.pending, r.waitSince = f.pending.PushBack(r), time.Now()
+	r.pending, r.waitSince = f.pending.PushBack(r), f.clock()
 	r.pdEls = pushSources(f.pdSources, r.keys, r)
 	max := f.MaxPending
 	if max <= 0 {
@@ -663,7 +672,7 @@ func (f *Front) sourceRoomLocked(r *registration, perSource int) []*registration
 		if n < reserve<<i {
 			continue
 		}
-		if time.Since(oldest.waitSince) < waitProtected {
+		if f.clock().Sub(oldest.waitSince) < waitProtected {
 			inReserve = false
 			break
 		}
@@ -737,7 +746,7 @@ func (f *Front) globalVictimLocked(r *registration) *registration {
 	if old == r {
 		old = f.pending.Front().Next().Value.(*registration)
 	}
-	if time.Since(old.waitSince) >= waitProtected {
+	if f.clock().Sub(old.waitSince) >= waitProtected {
 		return old
 	}
 	return r

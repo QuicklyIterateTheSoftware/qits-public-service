@@ -137,22 +137,18 @@ func registersVia(e *limitedEnv, p *delayProxy) bool {
 	return err == nil && line == "registered\n"
 }
 
-// TestStallFloodChild is the client half of
-// TestAFarRegistrationUnderAStallFlood, in a child process: STALL_WORKERS
-// connections at once, each sending a valid certificate and withholding
-// CertificateVerify, dialing again when closed, for STALL_FOR.
-func TestStallFloodChild(t *testing.T) {
-	addr := os.Getenv("STALL_FLOOD_ADDR")
-	if addr == "" {
-		t.Skip("the child half of TestAFarRegistrationUnderAStallFlood")
-	}
+// stallFlood is the client half of TestAFarRegistrationUnderAStallFlood,
+// in a child process (TestMain runs it when STALL_FLOOD_ADDR is set):
+// STALL_WORKERS connections at once, each sending a valid certificate and
+// withholding CertificateVerify, dialing again when closed, for STALL_FOR.
+func stallFlood(addr string) error {
 	workers, _ := strconv.Atoi(os.Getenv("STALL_WORKERS"))
 	sources, _ := strconv.Atoi(os.Getenv("STALL_SOURCES"))
 	first, _ := strconv.Atoi(os.Getenv("STALL_FIRST"))
 	run, _ := time.ParseDuration(os.Getenv("STALL_FOR"))
 	cert, err := tls.LoadX509KeyPair(os.Getenv("STALL_CERT"), os.Getenv("STALL_KEY"))
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	end := time.Now().Add(run)
 	// At most STALL_RATE dials a second in all, so the flood's rate, and
@@ -201,6 +197,7 @@ func TestStallFloodChild(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	return nil
 }
 
 // Review notes on 65f2fd9 and 6ad1c7b: a registration 100 ms away each way
@@ -229,7 +226,7 @@ func TestAFarRegistrationUnderAStallFlood(t *testing.T) {
 				f.MaxHandshakesPerSource, f.MaxPendingPerSource, f.MaxPending, f.MaxHandshakes = 16, 64, 512, 256
 			})
 			certFile, keyFile := testpki.WriteFiles(t, t.TempDir(), e.good)
-			cmd := exec.Command(os.Args[0], "-test.run=TestStallFloodChild$")
+			cmd := exec.Command(os.Args[0])
 			cmd.Env = append(os.Environ(), "STALL_FLOOD_ADDR="+e.addr, "STALL_WORKERS=600", "STALL_FOR=25s", "STALL_RATE=3000",
 				"STALL_SOURCES="+strconv.Itoa(c.sources), "STALL_FIRST="+strconv.Itoa(c.first),
 				"STALL_CERT="+certFile, "STALL_KEY="+keyFile)

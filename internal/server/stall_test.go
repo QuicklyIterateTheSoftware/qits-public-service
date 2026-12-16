@@ -20,18 +20,15 @@ import (
 )
 
 // stallClient is the client half of TestARegistrationStalledAfterItsCertificateStaysCounted,
-// in a child process, so the parent's memory is the server's. Each
-// connection sends a valid workload certificate and withholds
-// CertificateVerify (it signs nothing: certificate bytes are public).
-func TestStallClientChild(t *testing.T) {
-	addr := os.Getenv("STALL_ADDR")
-	if addr == "" {
-		t.Skip("the child half of TestARegistrationStalledAfterItsCertificateStaysCounted")
-	}
+// in a child process (TestMain runs it when STALL_ADDR is set), so the
+// parent's memory is the server's. Each connection sends a valid workload
+// certificate and withholds CertificateVerify (it signs nothing:
+// certificate bytes are public).
+func stallClient(addr string) error {
 	n, _ := strconv.Atoi(os.Getenv("STALL_N"))
 	cert, err := tls.LoadX509KeyPair(os.Getenv("STALL_CERT"), os.Getenv("STALL_KEY"))
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	var cut atomic.Int64
 	var flights sync.WaitGroup
@@ -66,6 +63,7 @@ func TestStallClientChild(t *testing.T) {
 	// The parent measures now.
 	fmt.Printf("STALL-READY %d\n", cut.Load())
 	time.Sleep(4 * time.Second)
+	return nil
 }
 
 // Tenth review, finding 1: a registration left the waiting list when its
@@ -83,7 +81,7 @@ func TestARegistrationStalledAfterItsCertificateStaysCounted(t *testing.T) {
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)
 	g0 := runtime.NumGoroutine()
-	cmd := exec.Command(os.Args[0], "-test.run=TestStallClientChild$")
+	cmd := exec.Command(os.Args[0])
 	cmd.Env = append(os.Environ(), "STALL_ADDR="+e.addr, "STALL_N=4000", "STALL_CERT="+certFile, "STALL_KEY="+keyFile)
 	out, err := cmd.StdoutPipe()
 	if err != nil {
