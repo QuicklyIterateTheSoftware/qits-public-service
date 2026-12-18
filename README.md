@@ -78,7 +78,7 @@ collector. Everything comes from the deployer at deploy time, through the Docker
 
 | What | How | Changes by |
 |---|---|---|
-| The public certificate | `tls: wildcard`: swarm secrets, `QITS_TLS_CERT_FILE`, `QITS_TLS_KEY_FILE` | a redeploy (`certificate_reload: restart`) |
+| The public certificate | `tls: own` (qits-3417): swarm secrets, `QITS_TLS_CERT_FILE`, `QITS_TLS_KEY_FILE` | a redeploy (`certificate_reload: restart`) |
 | The trust anchors | `QITS_TRUST_ANCHORS`, PEM CA certificates, injected into every service | a redeploy when the bundle changes |
 | The claim table | `QITS_PUBLIC_CLAIM_TABLE`, the body of contract C2, built from every service's `.config/qits/public.yml` | a redeploy when the table's version changes |
 
@@ -129,8 +129,8 @@ for `-`; `__Host-qits-device` already fails the name rule), or comes twice on on
 
 A claiming service dials `public.qits.<domain>:443` and keeps one session.
 
-- One name only. The node's other DNS names (`node.<domain>`, the apex) reach the same address and
-  the wildcard certificate covers them, so qits-public answers only for `QITS_PUBLIC_HOST`. A
+- One name only. The node's other DNS names (`node.<domain>`, the apex) reach the same address (the
+  wildcard certificate covered them before qits-3417), so qits-public answers only for `QITS_PUBLIC_HOST`. A
   ClientHello whose server name (lower-cased, one trailing dot dropped) is absent or another is
   refused in the handshake with the alert `unrecognized_name`: public clients and claiming
   services alike, on the one port (both client libraries dial the public name, so they send it).
@@ -139,7 +139,8 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   routed, counted per source or forwarded. Both are counted in the summary (`handshakesWrongName`,
   `misdirected`).
 
-- TLS 1.3 with ALPN `qits-public/1`. The server certificate is the public wildcard; the service
+- TLS 1.3 with ALPN `qits-public/1`. The server certificate is qits-public's own (`tls: own`, qits-3417), naming only
+  `public.qits.<domain>`; the service
   checks it as any public site. qits-public asks a registering client, and only it, for a client
   certificate: the service's workload certificate, verified offline against the handed-over anchors
   (never the system roots), with clientAuth, in its validity, and exactly one principal URI SAN
@@ -395,14 +396,11 @@ its name.
   against the browser's own user, who can copy cookies between their own browsers. Code running in
   qits-public could make cookies that pass, as it could read every request anyway.
 - **Who else holds the key:** whoever holds the certificate's private key can make cookies that
-  pass, for any claim and any browser whose `__Host-qpb` it knows or sets. Today that is the
-  wildcard certificate (`tls: wildcard`), which every service with that key holds: 15 at the
-  wrapper's checkout of 2026-12-09 (qits-artifacts, qits-certificates, qits-ci, qits-containers,
-  qits-deployments, qits-events, qits-idp, qits-mirror, qits-observability, qits-orchestrator,
-  qits-platform-access, qits-projects, qits-system, qits-toggles, qits-workspaces), and root on a
-  swarm manager, which can read swarm secrets. So a compromise of any of them lets an attacker
-  forge any claim cookie. A certificate of qits-public's own (another ticket) narrows this to
-  qits-public, qits-certificates and qits-deployments. A key no other service holds needs a
+  pass, for any claim and any browser whose `__Host-qpb` it knows or sets. qits-public declares
+  `tls: own` (qits-3417), so its certificate names only `public.qits.<domain>` and its key is held
+  by qits-public, qits-certificates (which orders it) and qits-deployments (which hands it over),
+  and by root on a swarm manager, which can read swarm secrets. No other service's compromise
+  forges a claim cookie any more. A key no other service holds needs a
   deployer feature that does not exist yet: a secret the deployer generates once per application,
   keeps across deploys and hands over as a swarm secret file (as it does a database password,
   without the database), with the previous value kept for one rotation.
@@ -436,7 +434,9 @@ has its own limits; the smaller one wins.
 
 ## The public certificate
 
-The deployment declares `tls: wildcard`. The deployer hands the wildcard certificate and its key out
+The deployment declares `tls: own` (qits-3417). The deployer registers qits-public's served host
+with qits-certificates and hands that certificate (a temporary platform-CA one until Let's Encrypt
+has issued it) and its key out
 as swarm secrets and names the files in `QITS_TLS_CERT_FILE` and `QITS_TLS_KEY_FILE`; it fetches
 them itself, so the service needs no network for them. The service never holds the ACME account
 key. A renewal reaches the service by a rolling redeploy; the service also reloads when either file
@@ -635,7 +635,7 @@ no site and no cookie scope with the platform. That is an owner decision, record
 |---|---|---|
 | `QITS_HTTP_ADDR` | `:8080` | The plain listener. |
 | `QITS_PUBLIC_ADDR` | `:8443` | The public port (published as 443). |
-| `QITS_TLS_CERT_FILE`, `QITS_TLS_KEY_FILE` | set by the deployer (`tls: wildcard`) | The public certificate chain and key, PEM. |
+| `QITS_TLS_CERT_FILE`, `QITS_TLS_KEY_FILE` | set by the deployer (`tls: own`) | The public certificate chain and key, PEM. |
 | `QITS_TLS_RELOAD_INTERVAL` | `1m` | How often the certificate files are checked. |
 | `QITS_PUBLIC_CLAIM_TABLE` | required, set by the deployer | The claim table, JSON of contract C2. |
 | `QITS_TRUST_ANCHORS` | required, set by the deployer | The platform's anchors, PEM CA certificates. |

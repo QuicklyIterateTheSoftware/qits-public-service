@@ -46,7 +46,7 @@ func TestTheDeploymentSharesNoNetworkWithAPrivateService(t *testing.T) {
 		// A host port has one binder: the old task stops first.
 		"update_order": "stop-first",
 		"public_name":  "true",
-		"tls":          "wildcard",
+		"tls":          "own",
 		// The egress lock (qits-3523): the process needs NET_ADMIN for its
 		// first moment, to block every outbound connection.
 		"cap_add": "NET_ADMIN",

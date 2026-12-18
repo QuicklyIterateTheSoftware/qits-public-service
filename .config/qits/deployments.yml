@@ -56,7 +56,8 @@ memory: 320m
 
 # No `resources:`: no idp client, no database. What qits-public needs comes from the deployer at
 # deploy time, through the Docker API, with no network:
-# - the public certificate (`tls: wildcard`, swarm secrets, QITS_TLS_CERT_FILE/QITS_TLS_KEY_FILE);
+# - its own public certificate (`tls: own`, qits-3417: public.qits.<domain> only, never the shared
+#   wildcard key; swarm secrets, QITS_TLS_CERT_FILE/QITS_TLS_KEY_FILE);
 # - the trust anchors (QITS_TRUST_ANCHORS, which the deployer injects into every service): a
 #   claiming service's workload certificate must chain to them;
 # - the claim table (QITS_PUBLIC_CLAIM_TABLE, contract C2's body), built from every service's
@@ -65,5 +66,5 @@ memory: 320m
 #
 # certificate_reload: restart. A swarm secret never changes inside a running task: the deployer
 # redeploys the service with the new certificate: a stop-first release, dark for a few seconds.
-tls: wildcard
+tls: own
 certificate_reload: restart
