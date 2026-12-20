@@ -51,7 +51,7 @@ const HSTS = "max-age=31536000"
 // and cannot read or write cookies or storage. So a claimant's page can
 // neither read a private API with a visitor's session nor plant cookies
 // for the parent domain.
-const HostPolicy = "frame-ancestors 'none'; sandbox allow-scripts allow-forms"
+const HostPolicy = "frame-ancestors 'none'; sandbox allow-scripts allow-forms allow-downloads"
 
 // SecurityHeaders sets what every public answer carries: HostPolicy and
 // HSTS. HostPolicy is added last, beside any policy the service sent; a

@@ -496,7 +496,7 @@ func TestChromeAppliesBothSandboxPolicies(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		w.Header().Add("Content-Security-Policy", "sandbox allow-scripts allow-same-origin")
-		w.Header().Add("Content-Security-Policy", "frame-ancestors 'none'; sandbox allow-scripts allow-forms")
+		w.Header().Add("Content-Security-Policy", "frame-ancestors 'none'; sandbox allow-scripts allow-forms allow-downloads")
 		fmt.Fprint(w, `<html><body>wait<script>document.body.textContent = "origin: " + self.origin;</script></body></html>`)
 	}))
 	defer srv.Close()

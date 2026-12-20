@@ -482,7 +482,7 @@ func TestEveryAnswerIsSandboxed(t *testing.T) {
 	})
 	for _, path := range []string{"/b/x", "/nobody"} {
 		v := getB(t, srv, path, nil).Header.Values("Content-Security-Policy")
-		if len(v) == 0 || v[len(v)-1] != "frame-ancestors 'none'; sandbox allow-scripts allow-forms" {
+		if len(v) == 0 || v[len(v)-1] != "frame-ancestors 'none'; sandbox allow-scripts allow-forms allow-downloads" {
 			t.Errorf("%s: Content-Security-Policy %q", path, v)
 		}
 		for _, p := range v[:max(len(v)-1, 0)] {

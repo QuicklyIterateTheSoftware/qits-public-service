@@ -331,7 +331,7 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   answers 403, since the directory of `/b` is `/`. (Under the sandbox below a page cannot register
   a service worker at all; the rule stays for a browser that ignores the sandbox.)
 - 1xx answers of a service (such as 103 Early Hints) are not forwarded. qits-public's own
-  `Content-Security-Policy: frame-ancestors 'none'; sandbox allow-scripts allow-forms` and
+  `Content-Security-Policy: frame-ancestors 'none'; sandbox allow-scripts allow-forms allow-downloads` and
   `Strict-Transport-Security: max-age=31536000` are set last, on every answer. A service's own
   `sandbox` directive is dropped, so qits-public's is the one that acts (and a browser enforces
   every policy: a second one cannot widen it, checked in Chrome).
@@ -600,7 +600,7 @@ qits-public closes what this would give a claimant, with two rules (checked in h
 
 - A claimant gets nothing of a visiting platform user: the browser sends the platform cookies to
   the public host, and qits-public forwards none of them (`Cookie` above).
-- Every page is sandboxed (`sandbox allow-scripts allow-forms`): its origin is opaque. Its
+- Every page is sandboxed (`sandbox allow-scripts allow-forms allow-downloads`): its origin is opaque. Its
   requests carry `Origin: null`; it cannot read or write cookies or storage; it gets no same-site
   cookies on its requests. So a claimant's page:
   - cannot read a private API with the visitor's session (the request carries no session, and no
@@ -611,6 +611,9 @@ qits-public closes what this would give a claimant, with two rules (checked in h
   - cannot read another claimant's answers, nor its cookies.
   - What it can still do: navigate its own window, submit forms and send requests without
     credentials, to any host, as any web page on the internet can.
+  - A page may also start a download of bytes it made itself (a blob) or of a link, which an
+    anonymous link to the public host could do anyway; nothing of the visitor's session is
+    reachable by it (`allow-downloads`).
 
 So public pages are forms and plain scripts:
 
@@ -620,7 +623,7 @@ So public pages are forms and plain scripts:
 - A form POST from a page arrives with `Origin: null` and without the claimant's cookies (the
   POST is cross-site, so `SameSite` Lax and Strict cookies stay home). A top-level GET (a link, a
   typed address) carries them. State a form needs goes into the form.
-- No popups, no downloads started from a page (no `allow-downloads`), no service workers.
+- No popups, no service workers. A page can start a download (`allow-downloads`).
 
 What stays: another host of the domain can still plant cookies and send requests to the public
 host; a planted claim cookie does not pass (see "Cookies"). A visitor's own cookies of other hosts
