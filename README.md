@@ -277,7 +277,10 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   service could read as another path answers 400 and never reaches it: dot or empty segments, any
   `;` (so `/a/..;/x`; the claim grammar holds none), a backslash, a control byte, an encoded
   slash or backslash (`%2F`, `%5C`), an encoded `%` (`%25`, so no double encoding such as
-  `%252e`), and bytes that are not valid UTF-8 (so no overlong forms such as `%c0%ae`).
+  `%252e`), and bytes that are not valid UTF-8 (so no overlong forms such as `%c0%ae`). A query
+  with a raw space, control byte or non-ASCII byte answers 400 as well. Otherwise the query goes
+  on unchanged, except that Go's proxy encodes anew one with a `;` or a `%` not followed by two
+  hex digits, and drops the parameters it cannot parse.
 - Sessions of one principal on one prefix take turns.
 - The service gets `Host: <QITS_PUBLIC_HOST>`, never the Host the client sent.
 - Removed from the public request: `Forwarded`, every `X-Forwarded-*` and every `X-Qits-*` header,
