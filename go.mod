@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	github.com/hashicorp/yamux v0.1.2
 	golang.org/x/net v0.60.0
-	qits.wohlben.eu/qits-integrations-golib v0.20261224.40016
+	qits.wohlben.eu/qits-integrations-golib v0.20261224.70607
 )
 
 require (
