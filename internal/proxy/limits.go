@@ -738,6 +738,12 @@ func (m *meter) moved(n int, took time.Duration) {
 }
 
 // meteredBody holds a request body's reads to the meter.
+//
+// A service may answer before it has read the whole body. Then the handler
+// returns while the transport's goroutine still reads here, and from then on
+// nothing may touch the response: over HTTP/2 that is a nil pointer in a
+// goroutine nobody recovers, which ends the process, and over HTTP/1.1 it
+// changes the deadline of the connection's next request.
 type meteredBody struct {
 	ctx context.Context // when it ends, no read waits again
 	io.ReadCloser
@@ -745,6 +751,29 @@ type meteredBody struct {
 	m      *meter
 	prog   *progress
 	window time.Duration
+
+	mu       sync.Mutex
+	returned bool // the handler has
+}
+
+// end is called when the handler returns. It waits for a deadline that is
+// being set, never for a read.
+func (b *meteredBody) end() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.returned = true
+}
+
+// setDeadline sets the read deadline, or reports false when the handler has
+// returned.
+func (b *meteredBody) setDeadline(d time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.returned {
+		return false
+	}
+	_ = b.rc.SetReadDeadline(d)
+	return true
 }
 
 func (b *meteredBody) Read(p []byte) (int, error) {
@@ -756,19 +785,23 @@ func (b *meteredBody) Read(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	_ = b.rc.SetReadDeadline(d)
+	if !b.setDeadline(d) {
+		return 0, http.ErrBodyReadAfterClose
+	}
 	b.prog.begin(reading, now)
 	n, err := b.ReadCloser.Read(p)
 	b.prog.end(reading, time.Now(), n, b.window)
 	if err != nil {
 		b.prog.bodyDone.Store(true)
 	}
-	_ = b.rc.SetReadDeadline(time.Time{})
+	b.setDeadline(time.Time{})
 	b.m.moved(n, time.Since(now))
 	return n, err
 }
 
-// meteredWriter holds a response's writes and flushes to the meter.
+// meteredWriter holds a response's writes and flushes to the meter. Only the
+// handler's own goroutine uses it: the reverse proxy flushes after each write
+// (FlushInterval -1), without a timer.
 type meteredWriter struct {
 	ctx context.Context // when it ends, no write waits again
 	http.ResponseWriter
