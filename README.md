@@ -390,10 +390,14 @@ is `open` until its `public.yml` says `access: key`.
   entries) and `{"op":"issuer-keys","keys":["<base64url 32-byte Ed25519 public key>", ...]}` (1 to
   4). The issuer sends its whole ended backlog first, then `issuer-keys`, then each key id as it
   ends (a token redeemed or revoked). A public key verifies only once it came in `issuer-keys`, so
-  after a restart of qits-public, which forgets everything, no used key verifies. Per issuer at most
-  8 public keys are held (the one seen longest ago goes first) and 4096 ended key ids (the nearest
-  `until` goes first; each is dropped once its `until` has passed, and an `until` in the past is
-  ignored). Both stay when the session ends, so keys keep verifying while the issuer dials again.
+  after a restart of qits-public, which forgets everything, no used key verifies. An accepted
+  `issuer-keys` line replaces the issuer's whole set of public keys with exactly the keys in the
+  line: a key left out stops verifying at once, so an issuer withdraws a leaked signing key by
+  rotating, and one that rotates sends the old key along with the new while keys signed by the old
+  one are still live. Per issuer at most 4096 ended key ids are held (the nearest `until` goes
+  first; each is dropped once its `until` has passed, and an `until` in the past is ignored). The
+  set and the ended ids stay when the session ends, so keys keep verifying while the issuer dials
+  again; a replacing line leaves the ended ids alone.
   A line from a non-issuer, before the first granted claim, or malformed (bad base64, wrong
   length, too many entries, an `until` that is no integer) changes nothing and is a strike (the ten
   strikes of "Registration"); an accepted line is none.

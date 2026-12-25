@@ -344,7 +344,7 @@ func (e *env) key(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.keys.AddKeys("application:test-issuer", []ed25519.PublicKey{pub})
+	e.keys.SetKeys("application:test-issuer", []ed25519.PublicKey{pub})
 	var id [16]byte
 	_, _ = rand.Read(id[:])
 	return keys.Sign(priv, id, time.Now().Add(time.Hour))

@@ -754,7 +754,7 @@ func (s *Server) issuerLine(c *conn, m Message) {
 			pubs = append(pubs, pub)
 			kids = append(kids, keys.Kid(pub))
 		}
-		s.Keys.AddKeys(sess.Principal, pubs)
+		s.Keys.SetKeys(sess.Principal, pubs)
 		if c.logs() {
 			s.log().Info("an issuer sent its public keys", "event", "issuer-keys", "session", sess.ID,
 				"principal", sess.Principal, "serial", sess.Serial, "kids", strings.Join(kids, ","))

@@ -31,7 +31,7 @@ const vectorKey = "qk1.Vkdap1RjR0w.EBESExQVFhcYGRobHB0eHwAAAAD0hlcA.rQxUIeKSfWHn
 
 func storeWith(priv ed25519.PrivateKey) *Store {
 	s := &Store{}
-	s.AddKeys(testIssuer, []ed25519.PublicKey{priv.Public().(ed25519.PublicKey)})
+	s.SetKeys(testIssuer, []ed25519.PublicKey{priv.Public().(ed25519.PublicKey)})
 	return s
 }
 
@@ -146,7 +146,7 @@ func TestARestartedStoreRefusesAnEndedKeyFromTheBacklog(t *testing.T) {
 	if s.Valid(unused, now) || s.Valid(used, now) {
 		t.Fatal("a key verifies before testIssuer-keys")
 	}
-	s.AddKeys(testIssuer, []ed25519.PublicKey{priv.Public().(ed25519.PublicKey)})
+	s.SetKeys(testIssuer, []ed25519.PublicKey{priv.Public().(ed25519.PublicKey)})
 	if s.Valid(used, now) {
 		t.Fatal("the ended key of the backlog verifies")
 	}
@@ -155,31 +155,60 @@ func TestARestartedStoreRefusesAnEndedKeyFromTheBacklog(t *testing.T) {
 	}
 }
 
-func TestAnIssuerHoldsAtMostEightKeys(t *testing.T) {
+func TestIssuerKeysReplaceTheSetAndADroppedKeyStopsVerifying(t *testing.T) {
 	s := &Store{}
-	privs := make([]ed25519.PrivateKey, 10)
-	for i := range privs {
+	priv := func(i byte) ed25519.PrivateKey {
 		seed := make([]byte, 32)
-		seed[0] = byte(i + 1)
-		privs[i] = ed25519.NewKeyFromSeed(seed)
-		s.AddKeys(testIssuer, []ed25519.PublicKey{privs[i].Public().(ed25519.PublicKey)})
-		if i == 0 {
-			// Seen again later: it stays.
-			continue
-		}
-		if i == 5 {
-			s.AddKeys(testIssuer, []ed25519.PublicKey{privs[0].Public().(ed25519.PublicKey)})
-		}
+		seed[0] = i
+		return ed25519.NewKeyFromSeed(seed)
 	}
-	if n, _ := s.Held(testIssuer); n != MaxIssuerKeys {
-		t.Fatalf("%d keys held", n)
-	}
+	a, b, c := priv(1), priv(2), priv(3)
+	pub := func(k ed25519.PrivateKey) ed25519.PublicKey { return k.Public().(ed25519.PublicKey) }
 	var id [16]byte
-	exp := time.Now().Add(time.Hour)
-	for i, want := range []bool{true, false, false, true, true, true, true, true, true, true} {
-		if got := s.Valid(Sign(privs[i], id, exp), time.Now()); got != want {
-			t.Errorf("key %d: valid %v, want %v", i, got, want)
+	now := time.Now()
+	exp := now.Add(time.Hour)
+	check := func(step string, want ...bool) {
+		t.Helper()
+		for i, k := range []ed25519.PrivateKey{a, b, c} {
+			if got := s.Valid(Sign(k, id, exp), now); got != want[i] {
+				t.Errorf("%s: key %d valid %v, want %v", step, i, got, want[i])
+			}
 		}
+	}
+	s.SetKeys(testIssuer, []ed25519.PublicKey{pub(a)})
+	check("first", true, false, false)
+	// Rotation: old and new together.
+	s.SetKeys(testIssuer, []ed25519.PublicKey{pub(a), pub(b)})
+	check("rotating", true, true, false)
+	// The old key is withdrawn: it stops at once, the set is exactly the line.
+	s.SetKeys(testIssuer, []ed25519.PublicKey{pub(b), pub(c)})
+	check("withdrawn", false, true, true)
+	if n, _ := s.Held(testIssuer); n != 2 {
+		t.Fatalf("%d keys held, want 2", n)
+	}
+}
+
+func TestTheSetOfKeysSurvivesTheEndOfTheSessionAndEndedListsAreUnaffected(t *testing.T) {
+	s := &Store{}
+	seed := make([]byte, 32)
+	seed[0] = 9
+	priv := ed25519.NewKeyFromSeed(seed)
+	now := time.Now()
+	var id, other [16]byte
+	other[0] = 1
+	s.SetKeys(testIssuer, []ed25519.PublicKey{priv.Public().(ed25519.PublicKey)})
+	s.End(testIssuer, []Ended{{ID: enc.EncodeToString(id[:]), Until: now.Add(time.Hour)}}, now)
+	// Nothing is called when a session ends: the store is all there is.
+	if !s.Valid(Sign(priv, other, now.Add(time.Hour)), now) {
+		t.Error("key stopped verifying")
+	}
+	if s.Valid(Sign(priv, id, now.Add(time.Hour)), now) {
+		t.Error("ended key verifies")
+	}
+	// A replacing line leaves the ended ids alone.
+	s.SetKeys(testIssuer, []ed25519.PublicKey{priv.Public().(ed25519.PublicKey)})
+	if s.Valid(Sign(priv, id, now.Add(time.Hour)), now) {
+		t.Error("ended key verifies after a replacing line")
 	}
 }
 

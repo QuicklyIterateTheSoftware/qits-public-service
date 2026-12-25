@@ -39,9 +39,6 @@ const (
 	idBytes      = 16
 	payloadBytes = idBytes + 8
 
-	// MaxIssuerKeys is how many public keys one issuer holds; the oldest
-	// seen goes first.
-	MaxIssuerKeys = 8
 	// MaxEnded is how many ended key ids one issuer holds; the one whose
 	// until is nearest goes first.
 	MaxEnded = 4096
@@ -142,7 +139,7 @@ type Store struct {
 }
 
 type issuer struct {
-	keys  []ed25519.PublicKey // oldest seen first
+	keys  []ed25519.PublicKey // as the last issuer-keys line sent them
 	kids  []string
 	ended endedSet
 }
@@ -159,26 +156,18 @@ func (s *Store) issuer(principal string) *issuer {
 	return is
 }
 
-// AddKeys trusts pubs as principal's from now on. A key seen again counts as
-// seen now; past MaxIssuerKeys the oldest seen goes. The keys stay when the
-// session that sent them ends.
-func (s *Store) AddKeys(principal string, pubs []ed25519.PublicKey) {
+// SetKeys makes pubs exactly the public keys principal is trusted with: it
+// replaces the set, so a key no longer in pubs stops verifying at once. The
+// set stays when the session that sent it ends.
+func (s *Store) SetKeys(principal string, pubs []ed25519.PublicKey) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	is := s.issuer(principal)
+	is.keys = make([]ed25519.PublicKey, 0, len(pubs))
+	is.kids = make([]string, 0, len(pubs))
 	for _, p := range pubs {
-		for i, k := range is.keys {
-			if k.Equal(p) {
-				is.keys = append(is.keys[:i], is.keys[i+1:]...)
-				is.kids = append(is.kids[:i], is.kids[i+1:]...)
-				break
-			}
-		}
 		is.keys = append(is.keys, append(ed25519.PublicKey(nil), p...))
 		is.kids = append(is.kids, Kid(p))
-		if len(is.keys) > MaxIssuerKeys {
-			is.keys, is.kids = is.keys[1:], is.kids[1:]
-		}
 	}
 }
 
