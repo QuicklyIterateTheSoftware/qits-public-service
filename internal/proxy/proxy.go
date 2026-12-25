@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"qits.wohlben.eu/qits-public-service/internal/claims"
+	"qits.wohlben.eu/qits-public-service/internal/keys"
 	"qits.wohlben.eu/qits-public-service/internal/routing"
 	"qits.wohlben.eu/qits-public-service/internal/server"
 	"qits.wohlben.eu/qits-public-service/internal/stats"
@@ -57,13 +58,18 @@ type Handler struct {
 	// RetryAfter is the Retry-After of a 503, in seconds.
 	RetryAfter string
 	Log        *slog.Logger
+	// Keys holds the issuers' public keys and ended key ids (package
+	// register fills it); a path not granted as open answers only to a
+	// valid key. Nil: no key is valid.
+	Keys *keys.Store
 	// Stats counts the answers for the summary line; nil counts nothing.
 	Stats *stats.Stats
 	// Limits bound what the forwarded requests hold (limits.go).
 	Limits
 
-	slots slots
-	rates addrRates
+	slots       slots
+	rates       addrRates
+	refusedKeys refusedRates
 
 	rateMu   sync.Mutex
 	rateLast time.Time
@@ -146,6 +152,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !canonical(r.URL) || !plainQuery(r.URL.RawQuery) {
 		h.Stats.BadRequest()
 		http.Error(w, "400 bad request", http.StatusBadRequest)
+		return
+	}
+	// Before the route lookup: a request without a valid key learns
+	// neither the table nor which service is up.
+	keyed, answered := h.checkKey(w, r, p, time.Now())
+	if answered {
 		return
 	}
 	prefix, sess, ok := h.Registry.Pick(p)
@@ -273,7 +285,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer body.end()
 		r.Body = body
 	}
-	h.forward(&meteredWriter{ctx: ctx, ResponseWriter: w, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}, r, prefix, sess, stream, &pl.prog)
+	h.forward(&meteredWriter{ctx: ctx, ResponseWriter: w, rc: rc, m: h.meter(end), prog: &pl.prog, window: h.evictWindow()}, r, prefix, sess, stream, &pl.prog, keyed)
 }
 
 func (h *Handler) retryAfter() string {
@@ -366,7 +378,7 @@ func plainQuery(q string) bool {
 // MaxResponseHeaderBytes caps the response headers of a service.
 const MaxResponseHeaderBytes = 64 << 10
 
-func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string, sess *routing.Session, stream net.Conn, prog *progress) {
+func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string, sess *routing.Session, stream net.Conn, prog *progress, keyed bool) {
 	var once sync.Once
 	transport := &http.Transport{
 		// One stream, one request (contract C3).
@@ -393,6 +405,8 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 			// build links or decisions on a name the client chose.
 			pr.Out.Host = h.PublicHost
 			strip(pr.Out.Header)
+			// No key reaches a service (keyed.go).
+			stripKeys(pr.Out)
 			// Only the claim's own cookies, renamed back (requestCookies).
 			if c := h.requestCookies(pr.In.Header.Values("Cookie"), prefix, time.Now()); c != "" {
 				pr.Out.Header["Cookie"] = []string{c}
@@ -444,7 +458,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, prefix string,
 		},
 	}
 	browser, renew := h.browserSecret(r.Header.Values("Cookie"))
-	rp.ServeHTTP(&answerWriter{ResponseWriter: w, h: h, sess: sess,
+	rp.ServeHTTP(&answerWriter{ResponseWriter: w, h: h, sess: sess, keyed: keyed,
 		a: answer{prefix: prefix, reqURL: r.URL, publicHost: h.PublicHost, browser: browser, renew: renew}}, r)
 }
 

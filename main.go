@@ -28,6 +28,7 @@ import (
 	"qits.wohlben.eu/qits-public-service/internal/claims"
 	"qits.wohlben.eu/qits-public-service/internal/config"
 	"qits.wohlben.eu/qits-public-service/internal/egress"
+	"qits.wohlben.eu/qits-public-service/internal/keys"
 	"qits.wohlben.eu/qits-public-service/internal/memlimit"
 	"qits.wohlben.eu/qits-public-service/internal/proxy"
 	"qits.wohlben.eu/qits-public-service/internal/register"
@@ -100,7 +101,10 @@ func run(log *slog.Logger) error {
 
 	registry := routing.NewRegistry()
 	registry.SetTable(1, cfg.Claims.Granted)
-	reg := &register.Server{Registry: registry, Table: cfg.Claims, TaskID: cfg.TaskID, Log: log,
+	// The issuers' public keys and ended key ids, sent over their sessions
+	// and read by the proxy's key check (qits-5197).
+	issued := &keys.Store{}
+	reg := &register.Server{Registry: registry, Table: cfg.Claims, TaskID: cfg.TaskID, Log: log, Keys: issued,
 		FirstClaimTimeout: cfg.FirstClaimTimeout, MaxSessions: cfg.MaxSessions,
 		MaxSessionsPerPrincipal: cfg.MaxSessionsPerPrincipal,
 		MaxStreams:              2 * cfg.MaxRequests, MaxStreamsPerSession: 2 * cfg.MaxRequestsPerSession,
@@ -117,6 +121,7 @@ func run(log *slog.Logger) error {
 	handler := &proxy.Handler{
 		CookieKeys: proxy.KeysFromCertificate(certs),
 		Registry:   registry,
+		Keys:       issued,
 		Table:      func() *claims.Table { return cfg.Claims },
 		PublicHost: cfg.PublicHost,
 		Started:    time.Now(),

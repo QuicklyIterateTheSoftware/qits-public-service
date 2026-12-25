@@ -113,6 +113,16 @@ func (c *Client) send(m register.Message) error {
 	return err
 }
 
+// Send sends one control line and waits for no answer (the issuer lines of
+// qits-5197 have none).
+func (c *Client) Send(m register.Message) error { return c.send(m) }
+
+// SendRaw sends line as it is, a newline added.
+func (c *Client) SendRaw(line string) error {
+	_, err := c.control.Write([]byte(line + "\n"))
+	return err
+}
+
 // Claim sends a claim and returns the answer.
 func (c *Client) Claim(prefixes ...string) (register.Message, error) {
 	if err := c.send(register.Message{Op: "claim", Prefixes: prefixes, Service: "test", Version: "0", Instance: c.instance}); err != nil {

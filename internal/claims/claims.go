@@ -26,7 +26,19 @@ type Claim struct {
 	// Cookies are the cookie names the service may set under this prefix
 	// (public.yml `cookies:`); qits-public drops every other name.
 	Cookies []string `json:"cookies,omitempty"`
+	// Access is who may ask under this prefix (qits-5197): AccessOpen
+	// (absent) anyone, AccessKey only a request with a valid download key.
+	Access string `json:"access,omitempty"`
 }
+
+// The access of a path (Table.Access). A path no claim covers is
+// AccessNone, which answers like AccessKey: only a key learns that nothing
+// is there.
+const (
+	AccessOpen = "open"
+	AccessKey  = "key"
+	AccessNone = "none"
+)
 
 // The cookie budget. A browser keeps about 180 cookies per registrable
 // domain (Chrome) and evicts the oldest past that, the platform's login
@@ -53,6 +65,9 @@ type Table struct {
 	Version int64     `json:"version"`
 	Claims  []Claim   `json:"claims"`
 	Refused []Refused `json:"refused,omitempty"`
+	// Issuers are the principals that may send issuer keys and ended key
+	// ids over their sessions (qits-5197); absent: none.
+	Issuers []string `json:"issuers,omitempty"`
 }
 
 var (
@@ -96,6 +111,11 @@ func Parse(raw string) (*Table, error) {
 	if t.Claims == nil {
 		return nil, errors.New(`claims: the claim table has no "claims" list`)
 	}
+	for _, p := range t.Issuers {
+		if !principalGrammar.MatchString(p) {
+			return nil, fmt.Errorf("claims: issuer %q is no application principal", p)
+		}
+	}
 	held := map[string]string{}
 	perApplication := map[string]int{}
 	total := 0
@@ -113,6 +133,11 @@ func Parse(raw string) (*Table, error) {
 			if owner != c.Principal && (p == c.Prefix || strings.HasPrefix(p, c.Prefix+"/") || strings.HasPrefix(c.Prefix, p+"/")) {
 				return nil, fmt.Errorf("claims: %s of %s overlaps %s of %s", c.Prefix, c.Principal, p, owner)
 			}
+		}
+		switch c.Access {
+		case "", AccessOpen, AccessKey:
+		default:
+			return nil, fmt.Errorf("claims: access %q of %s is neither open nor key", c.Access, c.Prefix)
 		}
 		held[c.Prefix] = c.Principal
 		seen := map[string]bool{}
@@ -183,4 +208,32 @@ func (t *Table) Declares(principal string) bool {
 // Granted tells whether the table gives prefix to principal.
 func (t *Table) Granted(principal, prefix string) bool {
 	return t.Holder(prefix) == principal && principal != ""
+}
+
+// Access is the access of path: that of the longest claimed prefix covering
+// it, whether or not a session holds it (AccessOpen or AccessKey), or
+// AccessNone when no claim covers it. Of two claims of one prefix, key wins.
+func (t *Table) Access(path string) string {
+	if t == nil {
+		return AccessNone
+	}
+	best, access := -1, AccessNone
+	for _, c := range t.Claims {
+		if !routing.Covers(c.Prefix, path) || len(c.Prefix) < best {
+			continue
+		}
+		a := AccessOpen
+		if c.Access == AccessKey {
+			a = AccessKey
+		}
+		if len(c.Prefix) > best || a == AccessKey {
+			best, access = len(c.Prefix), a
+		}
+	}
+	return access
+}
+
+// IsIssuer tells whether the table marks principal as an issuer.
+func (t *Table) IsIssuer(principal string) bool {
+	return t != nil && principal != "" && slices.Contains(t.Issuers, principal)
 }

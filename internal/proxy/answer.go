@@ -89,6 +89,9 @@ type answerWriter struct {
 	sess  *routing.Session
 	wrote bool
 	after http.Header
+	// keyed: the request carried a valid key; the answer gets keyedHeaders
+	// over the service's.
+	keyed bool
 }
 
 func (w *answerWriter) Header() http.Header {
@@ -116,6 +119,9 @@ func (w *answerWriter) WriteHeader(code int) {
 		hd[k] = v
 	}
 	server.SecurityHeaders(hd)
+	if w.keyed {
+		keyedHeaders(hd)
+	}
 	w.ResponseWriter.WriteHeader(code)
 }
 

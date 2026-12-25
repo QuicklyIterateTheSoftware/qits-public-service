@@ -208,3 +208,49 @@ func TestTheDeployersReservedPrefixesAreOurs(t *testing.T) {
 		t.Errorf("reserved here %v, by the deployer %v", ours, deployer)
 	}
 }
+
+// qits-5197: each claim says open or key (absent: open); the longest claimed
+// prefix decides, and a path no claim covers is none.
+func TestAccessIsTheLongestClaimsAndNoneWhereNoClaimCovers(t *testing.T) {
+	tab, err := Parse(`{"version":1,"issuers":["application:issuer"],"claims":[
+		{"principal":"application:a","prefix":"/a"},
+		{"principal":"application:a","prefix":"/a/b","access":"key"},
+		{"principal":"application:a","prefix":"/a/b/c","access":"open"},
+		{"principal":"application:k","prefix":"/k","access":"key"}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]string{
+		"/a": AccessOpen, "/a/": AccessOpen, "/a/x": AccessOpen, "/ab": AccessNone,
+		"/a/b": AccessKey, "/a/b/x": AccessKey, "/a/b/c/d": AccessOpen,
+		"/k": AccessKey, "/k/z": AccessKey, "/": AccessNone, "/z": AccessNone,
+	} {
+		if got := tab.Access(p); got != want {
+			t.Errorf("%s: %s, want %s", p, got, want)
+		}
+	}
+	if !tab.IsIssuer("application:issuer") || tab.IsIssuer("application:a") || tab.IsIssuer("") {
+		t.Fatal("issuers")
+	}
+	var none *Table
+	if none.Access("/a") != AccessNone || none.IsIssuer("application:issuer") {
+		t.Fatal("a nil table")
+	}
+	plain, _ := Parse(`{"version":1,"claims":[{"principal":"application:a","prefix":"/a"}]}`)
+	if plain.IsIssuer("application:a") || len(plain.Issuers) != 0 {
+		t.Fatal("a table without issuers names one")
+	}
+}
+
+func TestParseRefusesAnUnknownAccessOrABadIssuer(t *testing.T) {
+	for name, raw := range map[string]string{
+		"access":       `{"version":1,"claims":[{"principal":"application:a","prefix":"/a","access":"closed"}]}`,
+		"access case":  `{"version":1,"claims":[{"principal":"application:a","prefix":"/a","access":"Key"}]}`,
+		"issuer kind":  `{"version":1,"issuers":["project:p"],"claims":[]}`,
+		"issuer empty": `{"version":1,"issuers":[""],"claims":[]}`,
+	} {
+		if _, err := Parse(raw); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

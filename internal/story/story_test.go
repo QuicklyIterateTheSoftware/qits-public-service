@@ -10,6 +10,8 @@ package story_test
 import (
 	"bufio"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -27,6 +29,7 @@ import (
 	"qits.wohlben.eu/qits-public-service/internal/certsource"
 	"qits.wohlben.eu/qits-public-service/internal/claims"
 	"qits.wohlben.eu/qits-public-service/internal/config"
+	"qits.wohlben.eu/qits-public-service/internal/keys"
 	"qits.wohlben.eu/qits-public-service/internal/proxy"
 	"qits.wohlben.eu/qits-public-service/internal/register"
 	"qits.wohlben.eu/qits-public-service/internal/routing"
@@ -53,12 +56,16 @@ type env struct {
 	addr      string
 	public    *http.Client
 	handler   *proxy.Handler
+	// keys is what the issuers sent (qits-5197).
+	keys *keys.Store
 }
 
 type options struct {
 	holdWindow time.Duration
 	holdMax    time.Duration
 	claims     []claims.Claim
+	// issuers are the table's issuer principals (qits-5197).
+	issuers []string
 	// addr reuses an address: a restarted task.
 	addr string
 	// publicCA and anchors reuse the CAs of an earlier task.
@@ -95,10 +102,11 @@ func start(t *testing.T, o options) *env {
 			{Principal: githost, Prefix: "/githost/public", Cookies: []string{"own"}},
 		}
 	}
-	table := &claims.Table{Version: 1, Claims: o.claims}
+	table := &claims.Table{Version: 1, Claims: o.claims, Issuers: o.issuers}
+	issued := &keys.Store{}
 	registry := routing.NewRegistry()
 	registry.SetTable(1, table.Granted)
-	reg := &register.Server{Registry: registry, Table: table, TaskID: "task-1", Log: o.log,
+	reg := &register.Server{Registry: registry, Table: table, TaskID: "task-1", Log: o.log, Keys: issued,
 		FirstClaimTimeout: o.firstClaim, MaxSessions: o.maxSessions, MaxSessionsPerPrincipal: o.maxPerPrincipal,
 		MaxStreams: 2 * o.maxRequests, MaxStreamsPerSession: 2 * o.maxPerSession, StreamCloseTimeout: o.streamCloseTimeout,
 		MaxStreamsPerPrincipal: 2 * o.maxRequestsPerPrincipal}
@@ -112,7 +120,7 @@ func start(t *testing.T, o options) *env {
 		o.holdMax = 2 * time.Second
 	}
 	handler := &proxy.Handler{
-		Registry: registry, Table: func() *claims.Table { return table }, PublicHost: publicHost,
+		Registry: registry, Keys: issued, Table: func() *claims.Table { return table }, PublicHost: publicHost,
 		Started: time.Now(), HoldWindow: o.holdWindow, HoldMax: o.holdMax, MaxHeld: o.maxRequests, Log: o.log,
 		Limits: proxy.Limits{MaxStreams: o.maxRequests, MaxStreamsPerSession: o.maxPerSession, BodyTimeout: o.bodyTimeout,
 			MaxStreamsPerSource: o.maxPerSource, QueueWait: o.queueWait, MaxDuration: o.maxDuration, MinRate: o.minRate,
@@ -133,7 +141,7 @@ func start(t *testing.T, o options) *env {
 	srv := server.Public("", server.OnlyHost(publicHost, []string{port}, nil, handler), certs)
 	go front.Serve(ln, srv)
 	e := &env{
-		publicCA: o.publicCA, anchors: o.anchors, registry: registry, reg: reg, front: front, srv: srv, handler: handler,
+		publicCA: o.publicCA, anchors: o.anchors, registry: registry, reg: reg, front: front, srv: srv, handler: handler, keys: issued,
 		publicURL: "https://" + publicHost + ":" + port,
 		addr:      ln.Addr().String(),
 		public:    &http.Client{Transport: toListener(ln.Addr().String(), &tls.Config{RootCAs: o.publicCA.Pool(), ServerName: publicHost})},
@@ -308,19 +316,38 @@ func TestAClaimedPathAnswers(t *testing.T) {
 	}
 }
 
-// Criterion 2: a path nobody declared answers 404; so do the reserved paths,
-// a path that only shares a name start with a prefix, and an undeclared path
-// beside a claimed one.
+// Criterion 2: a path nobody declared answers 404 to a valid key, and 401
+// without one (qits-5197); so do the reserved paths, a path that only
+// shares a name start with a prefix, and an undeclared path beside a
+// claimed one.
 func TestAnUnclaimedPathAnswers404(t *testing.T) {
 	e := start(t, options{})
 	c := e.dial(t, "qits-onboarding-service")
 	c.Serve(echo("onboarding"))
 	mustClaim(t, c, "/onboarding/api/redeem")
+	key := e.key(t)
 	for _, p := range []string{"/", "/q/health", "/.well-known/acme-challenge/x", "/onboarding/api/redeemx", "/onboarding/api", "/nothing"} {
-		if res, _ := e.get(t, p, nil); res.StatusCode != http.StatusNotFound {
+		if res, _ := e.get(t, p, nil); res.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s answered %d without a key", p, res.StatusCode)
+		}
+		if res, _ := e.get(t, p, http.Header{"Qits-Key": {key}}); res.StatusCode != http.StatusNotFound {
 			t.Errorf("%s answered %d", p, res.StatusCode)
 		}
 	}
+}
+
+// key trusts a new issuer key in e's store, as an issuer's session would,
+// and returns a valid key of it.
+func (e *env) key(t *testing.T) string {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.keys.AddKeys("application:test-issuer", []ed25519.PublicKey{pub})
+	var id [16]byte
+	_, _ = rand.Read(id[:])
+	return keys.Sign(priv, id, time.Now().Add(time.Hour))
 }
 
 // raw sends one HTTP/1.1 request with the request line and headers exactly
@@ -622,7 +649,7 @@ func TestANewTaskHoldsRequestsForGrantedPrefixes(t *testing.T) {
 	if res.StatusCode != http.StatusServiceUnavailable || res.Header.Get("Retry-After") == "" {
 		t.Errorf("after the window: %d Retry-After %q", res.StatusCode, res.Header.Get("Retry-After"))
 	}
-	if res, _ := late.get(t, "/nobody", nil); res.StatusCode != http.StatusNotFound {
+	if res, _ := late.get(t, "/nobody", http.Header{"Qits-Key": {late.key(t)}}); res.StatusCode != http.StatusNotFound {
 		t.Errorf("an undeclared path: %d", res.StatusCode)
 	}
 }
@@ -801,7 +828,7 @@ func TestAStoppedClaimerAnswers503AndAnUnclaimedPath404(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if res, _ := e.get(t, "/nobody/claimed/this", nil); res.StatusCode != http.StatusNotFound {
+	if res, _ := e.get(t, "/nobody/claimed/this", http.Header{"Qits-Key": {e.key(t)}}); res.StatusCode != http.StatusNotFound {
 		t.Errorf("an unclaimed path answered %d", res.StatusCode)
 	}
 
@@ -810,7 +837,7 @@ func TestAStoppedClaimerAnswers503AndAnUnclaimedPath404(t *testing.T) {
 	if res, _ := restarted.get(t, "/githost/public/ping", nil); res.StatusCode != http.StatusServiceUnavailable {
 		t.Errorf("after a restart the stopped claimer's path answered %d", res.StatusCode)
 	}
-	if res, _ := restarted.get(t, "/nobody/claimed/this", nil); res.StatusCode != http.StatusNotFound {
+	if res, _ := restarted.get(t, "/nobody/claimed/this", http.Header{"Qits-Key": {restarted.key(t)}}); res.StatusCode != http.StatusNotFound {
 		t.Errorf("after a restart an unclaimed path answered %d", res.StatusCode)
 	}
 }
@@ -1554,7 +1581,7 @@ func TestARequestThatIsNotForwardedClosesItsConnection(t *testing.T) {
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	_, _ = conn.Write([]byte("POST /nothing HTTP/1.1\r\nHost: " + publicHost + "\r\nContent-Length: 100000\r\n\r\n0123"))
+	_, _ = conn.Write([]byte("POST /nothing HTTP/1.1\r\nHost: " + publicHost + "\r\nQits-Key: " + e.key(t) + "\r\nContent-Length: 100000\r\n\r\n0123"))
 	br := bufio.NewReader(conn)
 	res, err := http.ReadResponse(br, nil)
 	if err != nil {
