@@ -40,10 +40,11 @@ publish_mode: host
 # STOP-FIRST: a host port has one binder, so a new task cannot start beside the old one. The
 # release is dark: on SIGTERM the old task says goaway to every claiming session, stops taking
 # connections, and lets running requests finish for up to 10 s (QITS_PUBLIC_DRAIN_TIMEOUT); then
-# swarm starts the new task (the deployer pulled its image first), which locks its egress (under
-# 2.5 s) and listens. Dark time: the drain (0 to 10 s, it ends when no request runs) plus about 2 to
-# 5 s to start. A new task holds requests for a granted prefix up to 10 s in its first 30 s while
-# the services dial again. Downloads longer than the drain are cut.
+# swarm starts the new task (the deployer pulled its image first), which locks its egress and
+# listens. The lock runs its check twice, usually in milliseconds, at worst 2.5 s each. Dark time:
+# the drain (0 to 10 s, it ends when no request runs) plus about 2 to 5 s to start, at worst 5 s
+# more for the two checks. A new task holds requests for a granted prefix up to 10 s in its first
+# 30 s while the services dial again. Downloads longer than the drain are cut.
 update_order: stop-first
 stop_grace_period: 15s
 

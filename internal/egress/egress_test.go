@@ -3,13 +3,11 @@ package egress
 import (
 	"bytes"
 	"context"
-	"errors"
 	"log/slog"
 	"os"
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 )
 
 // The batch is one transaction: begin, the table made fresh, the output
@@ -62,35 +60,12 @@ func TestTheBatchHoldsTheRules(t *testing.T) {
 	}
 }
 
-func TestBlockedIsOnlyTheRulesAnswer(t *testing.T) {
-	for _, c := range []struct {
-		err  error
-		took time.Duration
-		want bool
-	}{
-		{syscall.EPERM, 0, true},
-		{syscall.EHOSTUNREACH, 10 * time.Millisecond, true},
-		{syscall.EHOSTUNREACH, 3 * time.Second, false},  // a real "no route", after the neighbour lookup
-		{syscall.EACCES, 10 * time.Millisecond, true},   // IPv6: the reject is "administratively prohibited"
-		{syscall.EACCES, 1010 * time.Millisecond, true}, // ... and arrives at the first SYN retransmission
-		{syscall.EACCES, 3 * time.Second, false},
-		{syscall.ECONNREFUSED, 0, false},
-		{syscall.ENETUNREACH, 0, false},
-		{errors.New("i/o timeout"), 2 * time.Second, false},
-		{nil, 0, false},
-	} {
-		if got := Blocked(c.err, c.took); got != c.want {
-			t.Errorf("%v after %s: blocked %v, want %v", c.err, c.took, got, c.want)
+func fakeProbe(open map[string]Answer) Probe {
+	return func(_ context.Context, _, addr string) Answer {
+		if a, ok := open[addr]; ok {
+			return a
 		}
-	}
-}
-
-func fakeDial(open map[string]error) Dial {
-	return func(_ context.Context, _, addr string) error {
-		if err, ok := open[addr]; ok {
-			return err
-		}
-		return syscall.EPERM
+		return Answer{Blocked: true}
 	}
 }
 
@@ -102,18 +77,20 @@ func TestTheSelfCheckFailsReadinessWhenAConnectionPasses(t *testing.T) {
 		t.Fatalf("targets %v", targets)
 	}
 	var log strings.Builder
-	open := map[string]error{}
-	w := &Watch{Dial: fakeDial(open), Targets: func() []Target { return targets }, Log: slog.New(slog.NewJSONHandler(&log, nil))}
+	open := map[string]Answer{}
+	w := &Watch{Probe: fakeProbe(open), Targets: func() []Target { return targets }, Log: slog.New(slog.NewJSONHandler(&log, nil))}
 	if w.Ready(context.Background()) == nil {
 		t.Fatal("ready before any check")
 	}
 	if err := w.Once(context.Background()); err != nil || w.Ready(context.Background()) != nil {
 		t.Fatalf("all blocked: %v", err)
 	}
-	open["172.18.0.1:2377"] = nil
-	open["192.0.2.1:443"] = syscall.ECONNREFUSED
+	open["172.18.0.1:2377"] = Answer{Heard: "connected"}
+	open["192.0.2.1:443"] = Answer{Heard: "nothing heard in 10 attempts"}
 	err := w.Once(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "172.18.0.1:2377") || !strings.Contains(err.Error(), "192.0.2.1:443") {
+	if err == nil || !strings.HasPrefix(err.Error(), "outbound connections are not blocked: ") ||
+		!strings.Contains(err.Error(), "tcp 172.18.0.1:2377 (the host's swarm manager port, through the gateway): connected after ") ||
+		!strings.Contains(err.Error(), "tcp 192.0.2.1:443 (an address beyond the default route): nothing heard in 10 attempts after ") {
 		t.Fatalf("an open connection passed the check: %v", err)
 	}
 	if w.Ready(context.Background()) == nil {
@@ -130,7 +107,7 @@ func TestTheSelfCheckFailsReadinessWhenAConnectionPasses(t *testing.T) {
 // workstation) is refused; one that holds nothing (a CI step container:
 // user 1001, no capability, no_new_privs) is not, and that is right.
 func TestAnUnlockedProcessWouldNotStart(t *testing.T) {
-	if err := Check(context.Background(), DialNet, Targets(DefaultGateway())); err == nil {
+	if err := Check(context.Background(), ProbeNet, Targets(DefaultGateway())); err == nil {
 		t.Fatal("the self-check passed without the rules")
 	}
 	f, err := os.Open("/proc/self/status")

@@ -20,9 +20,9 @@
 //
 // Everything else that leaves the namespace and starts a connection, TCP,
 // UDP or ICMP, to the host, the routing mesh or the internet, is stopped:
-// a TCP connect fails at once with EHOSTUNREACH (rejected with ICMP
-// admin-prohibited, which goes only to the local socket), anything else is
-// dropped and the kernel answers the send with EPERM.
+// TCP is rejected with ICMP "administratively prohibited", which goes only
+// to the local socket and ends its connect; anything else is dropped and the
+// kernel answers the send with EPERM.
 package egress
 
 import (
@@ -206,10 +206,10 @@ func Rules() [][]byte {
 		accept(),
 	}
 	// TCP is rejected, not dropped: a dropped SYN makes connect() wait for
-	// its timeout, while a reject ends it at once with "no route to host"
-	// (EHOSTUNREACH), which the self-check can tell from any real answer.
-	// Everything else is dropped by the chain's policy; the kernel answers
-	// a send with EPERM.
+	// its timeout, while a reject ends it. The self-check knows the reject
+	// by its ICMP code and its sender, this container's own address
+	// (icmpError.fromRules). Everything else is dropped by the chain's
+	// policy; the kernel answers a send with EPERM.
 	rejectTCP := [][]byte{
 		meta(nftMetaL4proto), cmpEq([]byte{ipprotoTCP}),
 		expr("reject", attr(nftaRejectType, be32(nftRejectIcmpxUnreach)),

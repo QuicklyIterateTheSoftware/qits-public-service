@@ -63,7 +63,7 @@ func run(log *slog.Logger) error {
 	if err := egress.SelfUnprivileged(); err != nil {
 		return fmt.Errorf("refusing to start: %w", err)
 	}
-	egressWatch := &egress.Watch{Dial: egress.DialNet, Interval: time.Minute, Log: log,
+	egressWatch := &egress.Watch{Probe: egress.ProbeNet, Interval: time.Minute, Log: log,
 		Targets: func() []egress.Target { return egress.Targets(egress.DefaultGateway()) }}
 	if err := egressWatch.Once(ctx); err != nil {
 		return fmt.Errorf("refusing to start: %w", err)
@@ -211,7 +211,7 @@ func lockEgress(log *slog.Logger) error {
 		}
 		return err
 	}
-	if err := egress.Check(context.Background(), egress.DialNet, egress.Targets(egress.DefaultGateway())); err != nil {
+	if err := egress.Check(context.Background(), egress.ProbeNet, egress.Targets(egress.DefaultGateway())); err != nil {
 		return err
 	}
 	log.Info("installed the egress rules; giving up every capability", "event", "egress-rules",

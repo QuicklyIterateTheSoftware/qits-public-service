@@ -37,9 +37,14 @@ network), and it routes out through the host. So the service locks itself (qits-
    blocked too: no name lookups.
 3. It checks that forbidden connections fail: to the default gateway on the swarm port 2377 and on
    22, DNS at the gateway and at `127.0.0.11`, an address beyond the default route (`192.0.2.1`),
-   and over IPv6 when there is an IPv6 default route. A TCP connection counts as blocked when it
-   fails with "no route to host" within 1 s (IPv4) or "permission denied" within 2.5 s (IPv6: the
-   same reject arrives at the first SYN retransmission, 1 s after the connect).
+   and over IPv6 when there is an IPv6 default route. A TCP connection counts as blocked only when
+   the rules' own reject ends it: the ICMP error "administratively prohibited" (IPv4 type 3 code 13,
+   IPv6 type 1 code 1), sent by the container's own address, read from the socket's error queue. A
+   real "no route" has another code, a firewall further on another sender. The kernel limits how
+   many ICMP errors it sends, so a reject can be lost: an attempt that hears nothing in 250 ms is
+   made again with a new socket, up to 10 times. Any other answer, or silence in every attempt,
+   counts as not blocked. A UDP send counts as blocked only when it fails with EPERM. The check
+   usually takes milliseconds, at worst 2.5 s.
 4. It clears its ambient, inheritable, permitted and effective capabilities, sets no_new_privs and
    executes itself again. With no_new_privs the binary's file capability grants nothing, and no
    set-uid binary does either. Code that runs later, even with full control of the process, cannot
@@ -489,8 +494,8 @@ has its own limits; the smaller one wins.
 - On SIGTERM qits-public says `goaway` to every session, stops taking connections, and lets the
   running public requests finish for up to 10 s, then ends the sessions.
 - A release is stop-first and dark (host port, one binder): the drain (0 to 10 s) plus about 2 to
-  5 s for the new task to start and lock its egress. Then the hold above covers the services that
-  dial again.
+  5 s for the new task to start and lock its egress (at worst 5 s more, when both checks of the lock
+  take their full 2.5 s). Then the hold above covers the services that dial again.
 
 ## The public certificate
 
