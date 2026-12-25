@@ -1,7 +1,8 @@
 # qits-public-service
 
 The platform's one public host, `public.qits.<domain>` (epic qits-3262). It serves only paths that a
-service has claimed. Every other path answers 404.
+service has claimed. Every other path answers 404, and only to a request with a valid download key
+(see "Download keys").
 
 It deploys as the application `qits-public` (image `qits/qits-public`).
 
@@ -92,13 +93,15 @@ ruling of 2026-12-08). Every line has `event` where an operator needs to find it
 |---|---|---|---|
 | `registered` | INFO | a claim is granted | `principal`, `instance`, `serial`, `service`, `version`, `prefixes`, `session` |
 | `handover` | INFO | a task of an application joins a prefix another of its tasks holds | `principal`, `prefix`, `from`, `to` (instances), `fromSerial`, `toSerial` |
+| `issuer-keys` | INFO | an issuer sends its public keys (limited per session like the other lines) | `principal`, `session`, `serial`, `kids` |
+| `refused` | WARN | an issuer line is ignored | `reason` (`issuer-line-not-issuer`, `issuer-line-before-claim`, `issuer-line-malformed`), `op`, `principal`, `session`, `serial` |
 | `refused` | WARN | a claim is refused | `reason` (`not-declared`, `held-by-other`, `reserved`, `draining`, `certificate-expired`), `principal`, `instance`, `serial`, `prefix` |
 | `refused` | WARN | a registration is closed before yamux, or a session ends with no claim or by the frame guard | `reason` (`bad-identity`, `too-many-sessions`, `too-many-sessions-of-principal`, `no-claim`, `ping-flood`, `stream-opened`, `bad-label`, `control-flood`, `too-many-registrations`), `principal`, `serial` |
 | `refused` | INFO, limited per address | a registration handshake fails | `reason: handshake`, `remote`, `error` |
 | `release` | INFO | a service releases its prefixes | `principal`, `instance`, `serial` |
 | `evicted` | WARN, at most once per 10 s | a request stalled on its client is ended to make room (see Memory limits) | `reason: stalled`, `principal`, `session`, `age`, `for`, `running` |
 | `session-end` | INFO | a session ends | `principal`, `instance`, `serial`, `service` |
-| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait, or no room among the registrations with a certificate), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one), `handshakesShed`, `handshakesWrongName` (another or no server name), `misdirected` (421), `handshakesTooLarge`, `requestsEvicted`, `rateLimited` (429), `forwardsFailed` (502 or 504: a client or service broke off; logged at most once per 10 s with the count), `connectionsEvicted`, `connectionsRefused`, `requestsRefusedFull` (the memory limits below) |
+| `summary` | INFO | every 5 minutes (`QITS_PUBLIC_SUMMARY_INTERVAL`) and at shutdown | `served` (requests per claimed prefix), `notFound`, `unavailable` (503), `badRequest`, `registrationHandshakesFailed`, `registrationHandshakesBusy` (no check slot within the wait, or no room among the registrations with a certificate), `registrationHandshakeLogsSuppressed`, `registrationHandshakesStalled` (no certificate within the deadline), `registrationHandshakesShed` (closed for a newer one), `handshakesShed`, `handshakesWrongName` (another or no server name), `misdirected` (421), `handshakesTooLarge`, `requestsEvicted`, `rateLimited` (429), `keysRefused` (401, no valid download key), `keysLimited` (429, too many refused keys), `forwardsFailed` (502 or 504: a client or service broke off; logged at most once per 10 s with the count), `connectionsEvicted`, `connectionsRefused`, `requestsRefusedFull` (the memory limits below) |
 
 `instance` is what the client sent; `serial` is its workload certificate's serial (hex), which the
 client cannot choose. A line about a session carries both.
@@ -255,7 +258,8 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   answers 503 and the session stays. A backstop gives a place back after the longest a request
   can run (5 min plus 35 s) whatever happens to it.
 - Control stream, service to qits-public: `{"op":"claim","prefixes":["/a"],"service":"<app>","version":"<calver>","instance":"<host name>"}`,
-  `{"op":"release"}`.
+  `{"op":"release"}`; from an issuer only, `{"op":"ended",...}` and `{"op":"issuer-keys",...}` (see
+  "Download keys").
 - qits-public to service: `{"op":"claimed","prefixes":[...],"task":"<task id>"}`,
   `{"op":"refused","reason":"not-declared|held-by-other|reserved|draining|certificate-expired","prefix":"/a"}`,
   `{"op":"goaway"}`.
@@ -344,6 +348,55 @@ A claiming service dials `public.qits.<domain>:443` and keeps one session.
   without a count. Nothing is kept per name a service chose.
 - No protocol upgrades: the `Upgrade` header never reaches a service, and a service that answers
   101 anyway gets a 502. Server-sent events pass (see "What works end to end").
+
+## Download keys
+
+qits-5197: no public path is to answer a stranger. A path the claim table does not grant as `open`
+answers only to a request that carries a valid download key. This step closes nothing: every claim
+is `open` until its `public.yml` says `access: key`.
+
+- **The key.** `qk1.<kid>.<payload>.<sig>`, unpadded base64url, 135 characters: `kid` is the first
+  8 bytes of the sha256 of the issuer's Ed25519 public key; `payload` the key id (16 bytes) and the
+  expiry (8 bytes, big-endian Unix seconds); `sig` the Ed25519 signature over
+  `qits-download-key/1\n<kid>.<payload>`. An issuer (qits-onboarding) signs it and puts it into its
+  join token (`<prefix><key>~<secret>`), so a key alone joins nobody. qits-public checks it offline
+  (`internal/keys`): it dials nothing to ask.
+- **Which paths.** The claim table gives each claim `"access": "open" | "key"` (absent: `open`;
+  anything else stops the start) and a top-level `"issuers": ["application:<name>"]`. The longest
+  claimed prefix covering the path decides, whether or not a session holds it. A path no claim
+  covers needs a key too: so a stranger learns neither the table nor which service is up.
+- **When.** After the TLS and HTTP checks (server name, 421, 405, the address rate's 429, the 400 of
+  a non-canonical path) and before the route lookup: without a valid key a request gets neither a
+  404 nor a 503 nor a forward, and no service is asked.
+- **Where it is read**, first found wins: the header `Qits-Key`, the password of basic auth (any
+  user), the query parameter `k`. All three are removed from every request before it is forwarded,
+  open paths too: the `Qits-Key` header, an `Authorization` of the `Basic` scheme (another scheme
+  stays), every `k` pair of the query (the rest of the query goes on unchanged). A key is never
+  logged, nor is a query.
+- **The answers.** Every answer to a request with a valid key, on an open path too, carries
+  `Referrer-Policy: no-referrer` and `Cache-Control: private, no-store`, over the service's own. A
+  wrong key on an open path is no refusal: the request goes on as without one. Every refusal (missing,
+  malformed, unknown kid, bad signature, expired, ended) gets the same `401` with
+  `Content-Type: text/plain; charset=utf-8`, the body `401 a valid key is required` and the constant
+  `WWW-Authenticate: Basic realm="qits"` (docker and curl send basic auth only after it).
+- **The limit of refusals.** 10 refused keys per address a minute (an IPv4 address or an IPv6 /64,
+  a token bucket with a burst of 10); past it that address's requests without a valid key answer
+  `429` (`Retry-After: 6`) until the bucket refills. A valid key spends nothing and still passes. At
+  most 30 000 addresses are held, as for the request rate: past them new addresses share one
+  bucket, and an address still limited is never forgotten to make room.
+- **How the keys arrive.** Over the registration session of a principal the table names as an
+  issuer, after the session's first granted claim, two control lines:
+  `{"op":"ended","ended":[{"id":"<22-character key id>","until":<Unix seconds>}, ...]}` (1 to 256
+  entries) and `{"op":"issuer-keys","keys":["<base64url 32-byte Ed25519 public key>", ...]}` (1 to
+  4). The issuer sends its whole ended backlog first, then `issuer-keys`, then each key id as it
+  ends (a token redeemed or revoked). A public key verifies only once it came in `issuer-keys`, so
+  after a restart of qits-public, which forgets everything, no used key verifies. Per issuer at most
+  8 public keys are held (the one seen longest ago goes first) and 4096 ended key ids (the nearest
+  `until` goes first; each is dropped once its `until` has passed, and an `until` in the past is
+  ignored). Both stay when the session ends, so keys keep verifying while the issuer dials again.
+  A line from a non-issuer, before the first granted claim, or malformed (bad base64, wrong
+  length, too many entries, an `until` that is no integer) changes nothing and is a strike (the ten
+  strikes of "Registration"); an accepted line is none.
 
 ## Cookies
 
